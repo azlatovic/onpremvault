@@ -24,6 +24,36 @@ follows in phase 2.
 See [`docs/concept-hr.md`](docs/concept-hr.md) (Croatian) for the full design and
 [`docs/PHASE1.md`](docs/PHASE1.md) for the current plan.
 
+## Development
+
+Requires Python 3.13.
+
+```bash
+git clone https://github.com/azlatovic/onpremvault.git
+cd onpremvault
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -e ".[dev]"
+opv --version
+```
+
+Run the same checks as CI before every commit:
+
+```bash
+ruff check
+ruff format --check
+pytest
+```
+
+Local settings for a test tenant go in `.env`:
+
+```bash
+cp .env.example .env
+```
+
+`.env` is git-ignored and must never be committed. Keep the certificate's private key
+outside the repository and outside `/data`.
+
 ## License
 
 [MIT](LICENSE) © Aleksandar Zlatović
