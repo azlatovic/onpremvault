@@ -38,15 +38,17 @@ Format: `docs/adr/0001-storage-format.md`.
 - `store/` writer: temp file + atomic rename, read-only after write, never overwrite;
   new versions as new files (`.versions/` for SharePoint)
 - Run lifecycle: `runs/<YYYY-MM-DD_HHMM>/manifest.jsonl.gz`, `changes.jsonl`,
-  optional `added/` (hardlinks only, no copies)
+  optional `added/` (hardlinks only, no copies), `run.json` (makes the run finished)
 - Group commit: content is durable on disk before its line is written to `changes.jsonl`
 - One writer at a time (lock file)
 - Deletions recorded, not executed
 - SQLite index (tables `items`, `runs`, `delta`; valid-from/valid-to per item)
 - `opv reindex`: rebuild the index from `store/` + `runs/` only
 - `opv view <date> <target-dir>`: materialise the state at a date (hardlinks or copies)
-- Run retention: daily 30, weekly 52, monthly forever; prunes manifests, never content
-- `opv gc`: lists content no manifest refers to; removes it only with `--delete`
+- Run retention: daily 30, weekly 52, monthly forever; prunes manifests and
+  `added/`; `run.json`, `changes.jsonl` and content are kept
+- `opv gc`: reports content that no manifest and no change list references (deleting it
+  with `--delete` is a separate pull request after M3)
 - `.system/`: `install.json`, `config/`, last 7 index copies (SQLite online backup);
   never secrets
 
@@ -54,7 +56,8 @@ Format: `docs/adr/0001-storage-format.md`.
 the next manifest; a changed file keeps its old version; `reindex` reproduces the same
 index; `view` reproduces the state of an earlier run; works with hardlinks disabled;
 a crash in the middle of a batch loses nothing already recorded; a mail moved between
-folders is never recorded as deleted; pruning runs leaves `store/` untouched.
+folders is never recorded as deleted; pruning runs leaves `store/` and
+the index untouched.
 
 ## M4 — Mail and PIM
 

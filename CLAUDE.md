@@ -15,10 +15,10 @@ Full concept (Croatian): `docs/concept-hr.md`. Current work plan: `docs/PHASE1.m
    Never request a permission "just in case". Ask before adding any new permission.
 4. **No secrets in the repo, in logs, or on the data disk.** Private keys live outside
    `/data` (dev: `~/.config/onpremvault/`). Tenant ID and Client ID are not secrets.
-5. **Never delete or modify archived content.** Files in `store/` are written once
-   (temp file + atomic rename) and then made read-only. A new version is a new file.
-   Deletions in M365 are recorded in manifests, never executed on disk. The only exception
-   is `opv gc --delete`, run explicitly by the user (`docs/adr/0001-storage-format.md`).
+5. **Never delete or modify archived content**, except opv gc --delete, which removes
+   only content that no manifest and no change list references. Files in `store/` are
+   written once (temp file + atomic rename) and then made read-only. A new version is a
+   new file. Deletions in M365 are recorded in manifests, never executed on disk.
 6. **Filesystem independent.** History comes from per-run manifests, not from filesystem
    snapshots. Hardlinks are an optional optimisation with a copy fallback. Must work on
    ext4, XFS, ZFS, Btrfs and NFS.

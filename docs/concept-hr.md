@@ -109,7 +109,8 @@ Povijest arhive vodi sam alat, ne datotečni sustav. Sadržaj se sprema jednom u
 │   └── 2026-12-22_0030/            ← vrijeme početka u UTC-u
 │       ├── manifest.jsonl.gz       ← potpuno stanje M365 u tom trenutku: što postoji, gdje, hash
 │       ├── changes.jsonl           ← dodano, promijenjeno i obrisano u tom pokretanju
-│       └── added/                  ← hardlinkovi na novo (samo ako FS podržava hardlinkove)
+│       ├── added/                  ← hardlinkovi na novo (samo ako FS podržava hardlinkove)
+│       └── run.json                ← zaglavlje, zapisuje se zadnje: s njim je pokretanje završeno
 ├── exports/                        ← MBOX/ZIP/PST izvozi na zahtjev
 └── logs/
 ```
@@ -118,9 +119,9 @@ Povijest arhive vodi sam alat, ne datotečni sustav. Sadržaj se sprema jednom u
 
 1. **Svaka verzija zapisuje se jednom i nikad se ne mijenja.** Datoteke u `store/` su samo za čitanje. Nova verzija SharePoint datoteke je nova datoteka, a prethodna se premješta u `.versions/`. Preimenovanje u M365 mijenja samo putanju u manifestu, a datoteka u `store/` ostaje gdje je.
 2. **Brisanje u M365 se bilježi, ne izvršava.** Stavka ostaje u `store/`, a nestaje iz manifesta sljedećeg pokretanja i zapisuje se u `changes.jsonl`.
-3. **Pogled na datum** je manifest najbližeg pokretanja prije tog datuma. Admin sučelje ga prikazuje kao virtualno stablo mapa. Naredba `opv view <datum> <mapa>` gradi stvarnu mapu za pregled ili restore: od hardlinkova gdje ih datotečni sustav podržava, inače od kopija.
+3. **Pogled na datum** je manifest najbližeg pokretanja prije tog datuma koje još ima manifest. Admin sučelje ga prikazuje kao virtualno stablo mapa. Naredba `opv view <datum> <mapa>` gradi stvarnu mapu za pregled ili restore: od hardlinkova gdje ih datotečni sustav podržava, inače od kopija.
 4. **Mapa `added/`** po pokretanju je praktičan pregled novog, ali nije nužna. Ista informacija je u `changes.jsonl`. Nastaje samo ako rade hardlinkovi, nikad od kopija.
-5. **Zadržavanje pokretanja:** čuva se zadnjih 30 dnevnih, 52 tjedna i sva mjesečna pokretanja (podesivo). Brisanje starog pokretanja briše samo njegov manifest i `changes.jsonl`, nikad sadržaj. Sadržaj koji ne spominje nijedan preostali manifest uklanja samo zasebna naredba `opv gc --delete`, nikad automatski.
+5. **Zadržavanje pokretanja:** čuva se zadnjih 30 dnevnih, 52 tjedna i sva mjesečna pokretanja (podesivo). Kod starijih pokretanja brišu se samo manifest i `added/`, a `run.json`, `changes.jsonl` i sadržaj ostaju zauvijek, pa indeks i dalje zna cijelu povijest. `opv view` radi za pokretanja koja još imaju manifest. Sadržaj koji ne spominje nijedan manifest ni popis promjena prijavljuje `opv gc`, a uklanja samo `opv gc --delete`, nikad automatski.
 6. **Indeks i konfiguracija** su uvijek na lokalnom disku, nikad na mrežnom, jer SQLite ne podnosi mrežne datotečne sustave.
 7. **Vlasništvo:** worker piše kao vlastiti korisnik, grupa `opv`. Mape su 0750, a datoteke u `store/` 0444, pa admin kontejner preko grupe može čitati arhivu, ali ne i pisati.
 

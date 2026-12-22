@@ -28,9 +28,10 @@ Two problems shape the format:
 │   ├── mail/ pim/ sharepoint/ sharepoint-lists/
 │   └── <any folder>/.versions/  superseded versions of files in that folder
 ├── runs/<run id>/
-│   ├── changes.jsonl            appended during the run
-│   ├── added/                   optional hardlinks to new content
-│   └── manifest.jsonl.gz        written last; its presence makes the run finished
+│   ├── changes.jsonl            appended during the run, kept forever
+│   ├── added/                   optional hardlinks to new content; removed by pruning
+│   ├── manifest.jsonl.gz        full state; removed by pruning
+│   └── run.json                 written last; its presence makes the run finished
 └── .system/
     ├── lock
     ├── install.json             format and tool version, tenant ID, client ID
@@ -53,10 +54,26 @@ Two problems shape the format:
   gets the suffix `-02`, `-03` and so on. IDs therefore sort in time order, also when
   daylight saving time ends.
 - A run does not start if the clock is earlier than the newest existing run.
-- A run is finished if and only if `manifest.jsonl.gz` exists. `reindex` and `view` ignore
-  all other run folders.
+- A run is finished if and only if `run.json` exists. `reindex` and `view` ignore all other
+  run folders.
+- A finished run without `manifest.jsonl.gz` has been pruned: its history is complete, but
+  its full state can no longer be shown by `view`.
 - A run in which some items failed can still finish. The header records the number of
   errors, and failed items keep their previous state.
+
+### run.json
+
+A small file, written atomically when the run finishes and kept forever:
+
+```json
+{"format": 1, "tool": "0.1.0", "run": "2026-12-22_0030",
+ "started": "2026-12-22T00:30:00Z", "finished": "2026-12-22T00:41:12Z",
+ "items": 48210, "added": 112, "changed": 9, "deleted": 3, "errors": 0,
+ "changes_lines": 124, "changes_sha256": "5feceb66ffc8..."}
+```
+
+The last two fields reveal a damaged or shortened `changes.jsonl`, which has no checksum of
+its own.
 
 ### Manifest
 
@@ -148,8 +165,8 @@ the old one.
   journal. The next run reads the change lists of unfinished runs newer than the last
   finished one, ignoring an incomplete last line. If the caller reports the same key and
   `source_version`, the stored content is used without a download. This solves problem 2.
-- Unused leftovers of unfinished runs stay in `store/` and are reported by `reindex`. Only
-  `.tmp-*` files are removed, at the start of the first run after an interruption.
+- Content of unfinished runs stays in `store/` even if it is not reused. Only `.tmp-*` files
+  are removed, at the start of the first run after an interruption.
 - Content stored earlier for the same key and `source_version`, also before a deletion, is
   reused the same way. If a mail's new folder fails in the run that reports its removal from
   the old one, the mail is missing from that run and returns in the next without a download.
@@ -159,11 +176,11 @@ the old one.
 1. Commit the last batch, decide and append the deletions, fsync `changes.jsonl`, and
    create `added/`.
 2. Write the manifest to a temporary file, fsync, rename, fsync the folder.
-   **The run now counts.**
-3. Apply the manifest and the new delta links to the index in one transaction.
-4. Prune old runs (below), update `.system/` and back up the index.
+3. Write `run.json` the same way. **The run now counts.**
+4. Apply the change list and the new delta links to the index in one transaction.
+5. Prune old runs (below), update `.system/` and back up the index.
 
-After a crash between 2 and 3, opening the index applies the finished runs it lacks. The old
+After a crash between 3 and 4, opening the index applies the finished runs it lacks. The old
 delta links are then still in place, so the next run repeats some changes. That is harmless;
 new links with an old state would lose data, and this order makes that impossible.
 
@@ -174,20 +191,21 @@ Runs are kept by a grandfather-father-son policy: the newest finished run of eac
 `OPV_KEEP_MONTHLY` change this (a number or `all`). Only periods that contain runs count, so
 a pause in backups does not remove history, and the newest finished run is always kept.
 
-- Pruning a run deletes its `changes.jsonl` and then its `manifest.jsonl.gz`, and nothing
-  else. **It never touches `store/`.** If it is interrupted between the two, the run is still
-  valid and the next pruning completes it. The folder is removed if it is then empty.
-- The index is changed to what a `reindex` of the remaining runs would give: validity moves
-  to the nearest later kept run, and rows that no kept run contains are removed.
+- Pruning a run deletes only its `added/` hardlinks and then its `manifest.jsonl.gz`. **It
+  never touches `store/`, `changes.jsonl` or `run.json`.** An interrupted pruning is
+  completed by the next one.
+- **Pruning does not change the index.** The change lists contain the complete history, so no
+  row disappears and all content remains reachable.
 - Unfinished runs are not pruned.
 
-Removing content is a separate, explicit command. **`opv gc` never runs automatically.**
+**`opv gc`** reports content in `store/` that nothing refers to, for example a file left by a
+crash between steps 3 and 4 of a batch. Content that any manifest or any `changes.jsonl`
+refers to, including those of unfinished runs, is never reported or removed.
 
-- It finds content in `store/` that no remaining manifest refers to, and `added/` folders of
-  pruned runs. It only lists them, unless called with `--delete`.
-- Content in the change list of an interrupted run that can still be continued is kept.
-- It takes the writer lock, and stops without deleting anything if any manifest is
-  unreadable.
+- It stops with an error if any manifest or change list is unreadable or damaged. An
+  incomplete last line in the change list of an unfinished run is normal.
+- It only reports. A later `opv gc --delete` may remove exactly this content; it will never
+  run automatically.
 
 ### Index
 
@@ -195,13 +213,16 @@ Removing content is a separate, explicit command. **`opv gc` never runs automati
 - One generic table `items` holds the manifest fields plus `valid_from_run` and
   `valid_to_run`. `valid_to_run` is the first run in which the row no longer applies, or
   NULL. An item is in run R if `valid_from_run <= R` and `valid_to_run` is NULL or `> R`.
-- `runs` holds the manifest headers and `delta` the delta links. A scratch table holds the
+- `runs` holds the contents of each `run.json` and `delta` the delta links. A scratch table holds the
   changes of the current run and is not part of the state.
 - If the newest indexed run is missing on disk, for example because `/data` is not mounted,
   the index is left alone and the command stops with an error.
-- The live index and `reindex` use the same function, "apply a finished manifest", so they
-  give equal results. **Exception: `delta` cannot be rebuilt from disk.** After a `reindex`
-  the next run lists everything again but downloads only what changed.
+- The live index and `reindex` use the same function, "apply the change list of a finished
+  run", so they give equal results. `reindex` compares the result with every manifest that
+  still exists. If a change list is damaged, the manifest of that run is used instead; if
+  that has been pruned, `reindex` reports the gap and continues from the next manifest.
+- **Exception: `delta` cannot be rebuilt from disk.** After a `reindex` the next run lists
+  everything again but downloads only what changed.
 - The index has its own schema version. After a schema change it is rebuilt, not migrated.
 
 ### Hardlinks
@@ -240,17 +261,19 @@ Migration never rewrites files in `store/`, and new versions keep reading old ma
   took about 190 bytes each, so 500,000 items need about 95 MB per run. With the default
   retention, nightly runs keep about 87 manifests after one year (8 GB) and 133 after five
   (13 GB); keeping every run would take 35 GB a year.
-- `changes.jsonl` is not compressed: about 400 MB for a first run with 500,000 items.
-- Pruning makes history coarser. Something that existed only between two kept runs is in no
-  manifest: it stays in `store/`, but the index no longer knows it and `opv gc --delete`
-  would remove it.
-- `reindex` reads every manifest, so its time grows with runs times items.
+- `changes.jsonl` is kept forever and not compressed: about 400 MB for a first run with
+  500,000 items, then about 4 MB per run with 5,000 changes, or 1.5 GB a year.
+- After pruning, `view` shows only the dates of runs that still have a manifest. Everything
+  else about the pruned runs stays in the index.
+- `reindex` reads every change list and every remaining manifest.
 - In a `view` made with hardlinks, forcing a file writable and editing it would change the
   archive. Use `OPV_HARDLINKS=off` for a view that will be edited.
 - Mode 0444 protects against mistakes, not against root.
 
 **Alternatives rejected**
 
+- *Pruning change lists too:* content that existed only between two kept runs would still be
+  in `store/`, but nothing would refer to it.
 - *fsync per item:* safe, but slow for many small mails on hard disks.
 - *zstd:* not in the Python 3.13 standard library, and gzip can be read everywhere.
 - *Recording moves in the run that made them:* fails if that run never finishes.
@@ -260,7 +283,7 @@ Migration never rewrites files in `store/`, and new versions keep reading old ma
 **Documents updated with this decision**
 
 - `CLAUDE.md` rule 8, `docs/PHASE1.md` and `docs/concept-hr.md`: gzip instead of zstd.
-- `CLAUDE.md` rule 5: `opv gc --delete` is the only exception to "never delete".
+- `CLAUDE.md` rule 5: `opv gc --delete` is the only exception, limited to unreferenced content.
 - `docs/PHASE1.md` M3: one `items` table instead of `mail`, `files` and `file_versions`
   (M4 and M5 can add views), and no copy fallback for `added/`.
 - `docs/concept-hr.md`: version file names, UTC run IDs, one `items` table, retention, ownership.
