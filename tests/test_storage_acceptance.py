@@ -285,7 +285,6 @@ def test_mail_moved_between_folders_is_not_deleted(
     assert index_rows(index, "moved") == [(sha256, first, second), (sha256, second, None)]
 
 
-@pytest.mark.xfail(raises=ImportError, strict=True, reason="retention is not implemented yet")
 def test_pruning_keeps_content_and_history(
     open_archive: Callable[..., "Archive"], data: Path, index: Path, clock: Clock
 ) -> None:

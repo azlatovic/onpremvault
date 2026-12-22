@@ -2,7 +2,8 @@
 
 import logging
 import os
-from collections.abc import Callable, Iterator
+import sqlite3
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -20,10 +21,13 @@ from onpremvault.storage.format import (
     read_manifest,
     read_run_info,
 )
+from onpremvault.storage.gc import GarbageReport, find_garbage
 from onpremvault.storage.index import Index
 from onpremvault.storage.lock import WriterLock
 from onpremvault.storage.names import TEMP_PREFIX
+from onpremvault.storage.retention import Retention, prune
 from onpremvault.storage.run import Run
+from onpremvault.storage.system import back_up_index, save_settings
 from onpremvault.storage.view import ViewResult, build_view
 
 log = logging.getLogger(__name__)
@@ -49,6 +53,8 @@ class Archive:
         index_folder: Path,
         *,
         hardlinks: Hardlinks,
+        retention: Retention,
+        settings: Mapping[str, str],
         clock: Callable[[], datetime],
         disk: Disk,
     ) -> None:
@@ -56,6 +62,8 @@ class Archive:
         self._runs = data / "runs"
         self._index_folder = index_folder
         self._links = hardlinks == "auto"
+        self._retention = retention
+        self._settings = settings
         self._clock = clock
         self._disk = disk
         self._lock = WriterLock(data / ".system" / "lock")
@@ -69,13 +77,26 @@ class Archive:
         index_folder: Path,
         *,
         hardlinks: Hardlinks = "auto",
+        retention: Retention | None = None,
+        settings: Mapping[str, str] | None = None,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         disk: Disk | None = None,
     ) -> Self:
-        """Open an archive in an existing folder. Nothing is written yet."""
+        """Open an archive in an existing folder. Nothing is written yet.
+
+        ``settings`` are the ``OPV_*`` settings; the harmless ones are saved in ``.system/``.
+        """
         if not data.is_dir():
             raise ArchiveError(f"the data folder {data} does not exist")
-        return cls(data, index_folder, hardlinks=hardlinks, clock=clock, disk=disk or Disk())
+        return cls(
+            data,
+            index_folder,
+            hardlinks=hardlinks,
+            retention=retention or Retention(),
+            settings=settings or {},
+            clock=clock,
+            disk=disk or Disk(),
+        )
 
     def __enter__(self) -> Self:
         return self
@@ -134,6 +155,11 @@ class Archive:
         """Build a folder with the state at a time. Needs neither the index nor the lock."""
         return build_view(self._data, when, target, links=self._links)
 
+    def gc(self) -> GarbageReport:
+        """Report content that no manifest and no change list refers to."""
+        with self._writing():
+            return find_garbage(self._data)
+
     def reindex(self) -> ReindexReport:
         """Rebuild the index from ``runs/`` and check that all content exists."""
         report = ReindexReport()
@@ -189,8 +215,19 @@ class Archive:
         return False
 
     def _after_run(self, info: RunInfo) -> None:
+        """Housekeeping. The run already counts, so problems here are only logged."""
+        assert self._index is not None
+        system = self._data / ".system"
         self._run = None
-        self._lock.release()
+        try:
+            if pruned := prune(self._disk, self._runs, self._retention):
+                log.info("removed the manifests of %d old runs", len(pruned))
+            save_settings(self._disk, system, self._settings)
+            back_up_index(self._disk, system, self._index, info.run)
+        except (OSError, sqlite3.Error) as error:
+            log.error("run %s is complete, but housekeeping failed: %s", info.run, error)
+        finally:
+            self._lock.release()
 
     def _finished_runs(self) -> list[str]:
         return [run_id for run_id in list_runs(self._runs) if is_finished(self._runs / run_id)]

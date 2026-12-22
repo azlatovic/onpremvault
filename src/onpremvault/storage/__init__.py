@@ -3,6 +3,8 @@
 from onpremvault.storage.archive import Archive, ReindexReport
 from onpremvault.storage.errors import ArchiveError, ArchiveLocked, DamagedFile
 from onpremvault.storage.format import Item
+from onpremvault.storage.gc import GarbageReport
+from onpremvault.storage.retention import Retention
 from onpremvault.storage.run import Run, RunSummary
 from onpremvault.storage.view import ViewResult
 
@@ -11,8 +13,10 @@ __all__ = [
     "ArchiveError",
     "ArchiveLocked",
     "DamagedFile",
+    "GarbageReport",
     "Item",
     "ReindexReport",
+    "Retention",
     "Run",
     "RunSummary",
     "ViewResult",
