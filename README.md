@@ -56,7 +56,11 @@ into the current shell first:
 
 ```bash
 set -a; . ./.env; set +a
+opv check
 ```
+
+`opv check` shows the certificate's expiry date and whether the app registration has the
+Graph permissions that the enabled features (`OPV_FEATURES`) need.
 
 `.env` is git-ignored and must never be committed. Keep the certificate's private key
 outside the repository and outside `/data`.
