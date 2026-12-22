@@ -17,7 +17,8 @@ Full concept (Croatian): `docs/concept-hr.md`. Current work plan: `docs/PHASE1.m
    `/data` (dev: `~/.config/onpremvault/`). Tenant ID and Client ID are not secrets.
 5. **Never delete or modify archived content.** Files in `store/` are written once
    (temp file + atomic rename) and then made read-only. A new version is a new file.
-   Deletions in M365 are recorded in manifests, never executed on disk.
+   Deletions in M365 are recorded in manifests, never executed on disk. The only exception
+   is `opv gc --delete`, run explicitly by the user (`docs/adr/0001-storage-format.md`).
 6. **Filesystem independent.** History comes from per-run manifests, not from filesystem
    snapshots. Hardlinks are an optional optimisation with a copy fallback. Must work on
    ext4, XFS, ZFS, Btrfs and NFS.
@@ -25,7 +26,7 @@ Full concept (Croatian): `docs/concept-hr.md`. Current work plan: `docs/PHASE1.m
    must be rebuildable from `store/` + `runs/` (`opv reindex`). SQLite lives on a local
    disk only, never on a network filesystem.
 8. **Open, readable formats:** mail `.eml` (MIME), calendar/contacts JSON (+ `.ics`/`.vcf`),
-   documents as original files, manifests JSONL (zstd-compressed).
+   documents as original files, manifests JSONL (gzip-compressed).
 9. **No telemetry.** The software never contacts anything except Microsoft endpoints
    and what the user explicitly configures (e.g. a notification webhook).
 10. **Changing the on-disk format needs an ADR** in `docs/adr/` and a migration path.

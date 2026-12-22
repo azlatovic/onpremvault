@@ -1,0 +1,266 @@
+# 0001 — Storage format
+
+- Status: accepted
+- Date: 2026-12-22
+- Format version: 1
+
+## Context
+
+The archive must stay readable for years, with or without OnPremVault. It must survive a
+crash at any moment, work on ext4, XFS, ZFS, Btrfs and NFS, never lose or modify content,
+and show the state of any earlier run. The SQLite index is only a cache.
+
+Two problems shape the format:
+
+1. **Current SharePoint files live at their normal path, and older versions move to
+   `.versions/`.** Manifests are never rewritten, so an old manifest names a path that may
+   now hold newer content. A crash can also happen between the move and the end of the run.
+2. **A first backup can take days.** If a run is interrupted, the next one must not download
+   everything again, although an unfinished run does not count.
+
+## Decision
+
+### Layout
+
+```
+/data
+├── store/                       content, files 0444
+│   ├── mail/ pim/ sharepoint/ sharepoint-lists/
+│   └── <any folder>/.versions/  superseded versions of files in that folder
+├── runs/<run id>/
+│   ├── changes.jsonl            appended during the run
+│   ├── added/                   optional hardlinks to new content
+│   └── manifest.jsonl.gz        written last; its presence makes the run finished
+└── .system/
+    ├── lock
+    ├── install.json             format and tool version, tenant ID, client ID
+    ├── config/settings.json     non-secret settings
+    └── index/index-<run id>.sqlite.gz    last 7
+```
+
+### Ownership
+
+- The worker runs as its own user with primary group `opv`. Every folder it creates is 0750;
+  files in `store/` and finished files in `runs/` are 0444, other files 0640. Modes are set
+  explicitly, not left to the umask.
+- The admin container (phase 2) runs as another user in group `opv`: it can read the archive
+  but not write to it.
+- 0444 alone would let every local user read the mail; the 0750 folders prevent that.
+
+### Runs
+
+- The run ID is the start time in **UTC**, `YYYY-MM-DD_HHMM`. A second run in the same minute
+  gets the suffix `-02`, `-03` and so on. IDs therefore sort in time order, also when
+  daylight saving time ends.
+- A run does not start if the clock is earlier than the newest existing run.
+- A run is finished if and only if `manifest.jsonl.gz` exists. `reindex` and `view` ignore
+  all other run folders.
+- A run in which some items failed can still finish. The header records the number of
+  errors, and failed items keep their previous state.
+
+### Manifest
+
+Gzip-compressed JSON Lines in UTF-8. The first line is the header:
+
+```json
+{"format": 1, "tool": "0.1.0", "run": "2026-12-22_0030", "started": "2026-12-22T00:30:00Z", "finished": "2026-12-22T00:41:12Z", "items": 48210, "errors": 0}
+```
+
+Then one line per item that exists in Microsoft 365, sorted by `key` (wrapped here):
+
+```json
+{"key": "sharepoint:<drive id>:<item id>", "scope": "sharepoint:<drive id>", "kind": "file",
+ "path": "sharepoint/Sales/Documents/Plan.docx",
+ "store": "sharepoint/Sales/Documents/Plan.docx",
+ "version_store": "sharepoint/Sales/Documents/.versions/Plan.2026-12-22_0030.9f86d081884c.docx",
+ "sha256": "9f86d081884c...", "size": 18211, "modified": "2026-12-20T09:14:00Z",
+ "source_version": "<eTag or similar>", "meta": {}}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `key` | Stable identity, chosen by the caller; it must not change when the item moves |
+| `scope` | The listing the item belongs to, such as one mail folder or one library |
+| `path` | Where the item is in Microsoft 365, sanitised; used by `view` |
+| `store` | Where this content was written, relative to `store/` |
+| `version_store` | Where this content goes if something else takes its place |
+| `source_version` | The caller's change marker; storage only compares it for equality |
+| `meta` | Free-form data from the caller, such as original names, sender, subject |
+
+`items` in the header and the gzip checksum reveal a truncated or damaged manifest.
+
+### Finding content
+
+To find the content of a manifest line, from any run:
+
+1. if `version_store` exists, it is that file;
+2. otherwise it is `store`.
+
+The name in `version_store` contains the run that wrote the content and the first 12 digits
+of its SHA-256, so it cannot mean other content. This rule solves problem 1: old
+manifests stay correct without edits, and also if a crash follows the move.
+
+### Writing content
+
+Each item is streamed into a temporary file `.tmp-<random>` in its target folder while its
+SHA-256 is computed. If the item's current content has the same SHA-256, or its
+`version_store` already exists, the content is already stored and the temporary file is
+discarded. Otherwise it gets its modification time and mode 0444 and joins the current batch.
+
+A batch is committed after 200 items or 2 seconds, checked after each item, and when the run
+finishes. It is also committed before an item whose `store` is already used in the batch.
+
+1. fsync every temporary file.
+2. Rename the occupants of the needed `store` paths to their own `version_store`; fsync the
+   `.versions/` folders.
+3. Rename the temporary files to `store`; fsync each affected folder once, and the parents
+   of new folders.
+4. Append the batch to `changes.jsonl` with one fsync.
+
+**Invariant: a line in `changes.jsonl` means that its content is already durable on disk.**
+A crash loses at most the batch in progress, which the next run downloads again. Step 2 is
+made durable before step 3, so that no filesystem can keep the new file but lose the move of
+the old one.
+
+- Occupancy is checked on the filesystem, so names that differ only in case are handled on
+  case-insensitive shares. No step replaces an existing file.
+- An occupant that no manifest or change list knows (a crash between steps 3 and 4) is
+  hashed. If it matches the new content it is used, otherwise it moves to `.versions/`.
+- **A rename or move in Microsoft 365 changes only `path`.** The file stays at `store`.
+  So `store/` is not an exact mirror of current folder names; `view` produces that.
+- If two items have the same `path`, `view` adds a short hash of the key to one of them.
+- `.versions` and `.tmp-*` are reserved names; the sanitiser changes them in source names.
+
+### Changes, deletions and interrupted runs
+
+- `changes.jsonl` has one line per change: `{"op": "added" | "changed" | "deleted", ...}`
+  with the full manifest fields for `added` and `changed`. If a key repeats, the last line
+  counts. A move or metadata change is `changed` with `"content": false`.
+- The new state is the previous finished state plus the changes. An item that was not
+  mentioned stays: **silence never means deleted**, so a failed request cannot make items
+  disappear. An item becomes a candidate for deletion if it is explicitly marked, or if a
+  complete listing of its `scope` did not contain it.
+- **A key stored or marked present anywhere in a run is never deleted in that run**, in
+  whatever order the scopes are processed. A mail moved from folder A to B is reported as
+  removed from A and new in B, and must survive both orders. Candidates are therefore only
+  collected during the run; deletions are decided, and their lines written, when it finishes.
+- `changes.jsonl` is the one file that is not written atomically, because it is also the
+  journal. The next run reads the change lists of unfinished runs newer than the last
+  finished one, ignoring an incomplete last line. If the caller reports the same key and
+  `source_version`, the stored content is used without a download. This solves problem 2.
+- Unused leftovers of unfinished runs stay in `store/` and are reported by `reindex`. Only
+  `.tmp-*` files are removed, at the start of the first run after an interruption.
+- Content stored earlier for the same key and `source_version`, also before a deletion, is
+  reused the same way. If a mail's new folder fails in the run that reports its removal from
+  the old one, the mail is missing from that run and returns in the next without a download.
+
+### Finishing a run
+
+1. Commit the last batch, decide and append the deletions, fsync `changes.jsonl`, and
+   create `added/`.
+2. Write the manifest to a temporary file, fsync, rename, fsync the folder.
+   **The run now counts.**
+3. Apply the manifest and the new delta links to the index in one transaction.
+4. Prune old runs (below), update `.system/` and back up the index.
+
+After a crash between 2 and 3, opening the index applies the finished runs it lacks. The old
+delta links are then still in place, so the next run repeats some changes. That is harmless;
+new links with an old state would lose data, and this order makes that impossible.
+
+### Retention of runs
+
+Runs are kept by a grandfather-father-son policy: the newest finished run of each of the last
+30 days, 52 ISO weeks and all months. `OPV_KEEP_DAILY`, `OPV_KEEP_WEEKLY` and
+`OPV_KEEP_MONTHLY` change this (a number or `all`). Only periods that contain runs count, so
+a pause in backups does not remove history, and the newest finished run is always kept.
+
+- Pruning a run deletes its `changes.jsonl` and then its `manifest.jsonl.gz`, and nothing
+  else. **It never touches `store/`.** If it is interrupted between the two, the run is still
+  valid and the next pruning completes it. The folder is removed if it is then empty.
+- The index is changed to what a `reindex` of the remaining runs would give: validity moves
+  to the nearest later kept run, and rows that no kept run contains are removed.
+- Unfinished runs are not pruned.
+
+Removing content is a separate, explicit command. **`opv gc` never runs automatically.**
+
+- It finds content in `store/` that no remaining manifest refers to, and `added/` folders of
+  pruned runs. It only lists them, unless called with `--delete`.
+- Content in the change list of an interrupted run that can still be continued is kept.
+- It takes the writer lock, and stops without deleting anything if any manifest is
+  unreadable.
+
+### Index
+
+- SQLite in WAL mode in `OPV_INDEX_DIR`, on a local disk.
+- One generic table `items` holds the manifest fields plus `valid_from_run` and
+  `valid_to_run`. `valid_to_run` is the first run in which the row no longer applies, or
+  NULL. An item is in run R if `valid_from_run <= R` and `valid_to_run` is NULL or `> R`.
+- `runs` holds the manifest headers and `delta` the delta links. A scratch table holds the
+  changes of the current run and is not part of the state.
+- If the newest indexed run is missing on disk, for example because `/data` is not mounted,
+  the index is left alone and the command stops with an error.
+- The live index and `reindex` use the same function, "apply a finished manifest", so they
+  give equal results. **Exception: `delta` cannot be rebuilt from disk.** After a `reindex`
+  the next run lists everything again but downloads only what changed.
+- The index has its own schema version. After a schema change it is rebuilt, not migrated.
+
+### Hardlinks
+
+- `OPV_HARDLINKS=auto` tries `os.link` and copies if that fails; `off` always copies.
+- This applies to `view`. `added/` is created only with hardlinks: as copies it would store
+  all new content twice, and `changes.jsonl` has the same information.
+
+### System folder and lock
+
+- `settings.json` is built from an explicit list of allowed settings, so a new secret
+  setting cannot end up there by accident. Key and certificate files are never copied.
+- Index backups are made with the SQLite backup API on the local disk, then compressed to
+  `/data`. They contain delta links, which are useless without the app's certificate.
+- The writer holds an exclusive `flock` on `.system/lock` for the whole run. The kernel
+  releases it if the process dies, so there are no stale locks. If the filesystem does not
+  support locking, the run stops with an error. `view` needs no lock.
+
+### Changing the format
+
+A reader refuses a `format` newer than it knows and ignores unknown fields. A change that old
+readers would misunderstand increases `format` and needs a new ADR with a migration path.
+Migration never rewrites files in `store/`, and new versions keep reading old manifests.
+
+## Consequences
+
+**Good**
+
+- `ls`, `zcat` and `sha256sum` are enough to read and verify an archive.
+- A crash at any point leaves either the previous state or the complete new one.
+- Renaming a large folder in Microsoft 365 costs no disk work.
+
+**Costs**
+
+- Every run writes a full manifest. IDs and hashes hardly compress: synthetic mail entries
+  took about 190 bytes each, so 500,000 items need about 95 MB per run. With the default
+  retention, nightly runs keep about 87 manifests after one year (8 GB) and 133 after five
+  (13 GB); keeping every run would take 35 GB a year.
+- `changes.jsonl` is not compressed: about 400 MB for a first run with 500,000 items.
+- Pruning makes history coarser. Something that existed only between two kept runs is in no
+  manifest: it stays in `store/`, but the index no longer knows it and `opv gc --delete`
+  would remove it.
+- `reindex` reads every manifest, so its time grows with runs times items.
+- In a `view` made with hardlinks, forcing a file writable and editing it would change the
+  archive. Use `OPV_HARDLINKS=off` for a view that will be edited.
+- Mode 0444 protects against mistakes, not against root.
+
+**Alternatives rejected**
+
+- *fsync per item:* safe, but slow for many small mails on hard disks.
+- *zstd:* not in the Python 3.13 standard library, and gzip can be read everywhere.
+- *Recording moves in the run that made them:* fails if that run never finishes.
+- *Content-addressed store (files named by hash):* simplest to write, but not browsable.
+- *Rewriting old manifests after a move:* breaks write-once.
+
+**Documents updated with this decision**
+
+- `CLAUDE.md` rule 8, `docs/PHASE1.md` and `docs/concept-hr.md`: gzip instead of zstd.
+- `CLAUDE.md` rule 5: `opv gc --delete` is the only exception to "never delete".
+- `docs/PHASE1.md` M3: one `items` table instead of `mail`, `files` and `file_versions`
+  (M4 and M5 can add views), and no copy fallback for `added/`.
+- `docs/concept-hr.md`: version file names, UTC run IDs, one `items` table, retention, ownership.

@@ -33,21 +33,28 @@ test tenant shows the 5 granted permissions.
 
 ## M3 — Storage engine (most important, test-first)
 
+Format: `docs/adr/0001-storage-format.md`.
+
 - `store/` writer: temp file + atomic rename, read-only after write, never overwrite;
   new versions as new files (`.versions/` for SharePoint)
-- Run lifecycle: `runs/<YYYY-MM-DD_HHMM>/manifest.jsonl.zst`, `changes.jsonl`,
-  optional `added/` hardlinks with copy fallback
+- Run lifecycle: `runs/<YYYY-MM-DD_HHMM>/manifest.jsonl.gz`, `changes.jsonl`,
+  optional `added/` (hardlinks only, no copies)
+- Group commit: content is durable on disk before its line is written to `changes.jsonl`
+- One writer at a time (lock file)
 - Deletions recorded, not executed
-- SQLite index (schema from the concept doc: `mail`, `files`, `file_versions`, `runs`,
-  `delta`, valid-from/valid-to per item)
+- SQLite index (tables `items`, `runs`, `delta`; valid-from/valid-to per item)
 - `opv reindex`: rebuild the index from `store/` + `runs/` only
 - `opv view <date> <target-dir>`: materialise the state at a date (hardlinks or copies)
+- Run retention: daily 30, weekly 52, monthly forever; prunes manifests, never content
+- `opv gc`: lists content no manifest refers to; removes it only with `--delete`
 - `.system/`: `install.json`, `config/`, last 7 index copies (SQLite online backup);
   never secrets
 
 **Accept:** tests prove: an item deleted in M365 stays in `store/` and disappears from
 the next manifest; a changed file keeps its old version; `reindex` reproduces the same
-index; `view` reproduces the state of an earlier run; works with hardlinks disabled.
+index; `view` reproduces the state of an earlier run; works with hardlinks disabled;
+a crash in the middle of a batch loses nothing already recorded; a mail moved between
+folders is never recorded as deleted; pruning runs leaves `store/` untouched.
 
 ## M4 — Mail and PIM
 
