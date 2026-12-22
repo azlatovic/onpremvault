@@ -4,6 +4,7 @@ import gzip
 import hashlib
 import io
 import json
+import logging
 import re
 import zlib
 from collections.abc import Iterable, Iterator
@@ -14,6 +15,8 @@ from typing import Any, Literal
 
 from onpremvault import __version__
 from onpremvault.storage.errors import ArchiveError, DamagedFile
+
+log = logging.getLogger(__name__)
 
 FORMAT = 1
 MANIFEST = "manifest.jsonl.gz"
@@ -171,11 +174,15 @@ def read_manifest(folder: Path) -> Iterator[Entry]:
         raise DamagedFile(f"{path} has {count} items instead of {expected}")
 
 
-def read_changes(folder: Path, info: RunInfo | None = None) -> Iterator[Change]:
+def read_changes(
+    folder: Path, info: RunInfo | None = None, *, strict: bool = False
+) -> Iterator[Change]:
     """Yield the changes of a run.
 
     With ``info`` (finished runs) the whole file is first checked against ``run.json``.
     Without it an incomplete last line is ignored: the run was interrupted while writing it.
+    A power failure can also leave other rubbish at the end; reading stops there, or fails
+    if ``strict``.
     """
     path = folder / CHANGES
     try:
@@ -185,7 +192,13 @@ def read_changes(folder: Path, info: RunInfo | None = None) -> Iterator[Change]:
             for line in file:
                 if not line.endswith(b"\n"):
                     break
-                data = json.loads(line)
+                try:
+                    data = json.loads(line)
+                except ValueError:
+                    if info is None and not strict:
+                        log.warning("ignoring the damaged end of %s", path)
+                        break
+                    raise
                 entry = None if data["op"] == "deleted" else _entry(data)
                 yield Change(data["op"], data["key"], entry, data.get("content", True))
     except (OSError, ValueError, KeyError, TypeError) as error:
