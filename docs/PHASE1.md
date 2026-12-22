@@ -1,0 +1,87 @@
+# Phase 1 — Worker MVP
+
+Goal: a containerised worker that backs up mail, calendar, contacts and SharePoint of a
+tenant to `/data` using the storage model from `docs/concept-hr.md`
+(`store/` + `runs/` manifests + `.system/`), runs on a schedule and can rebuild its
+index from disk.
+
+Done when: one week of nightly runs on the test tenant without errors, plus a successful
+`opv reindex` and `opv view <date>` on the resulting archive.
+
+Work through the milestones in order. Each milestone ends with passing tests and a commit.
+
+## M1 — Skeleton
+
+- `pyproject.toml` (package `onpremvault`, entry point `opv`), `src/` layout
+- `ruff` + `pytest` configured, one smoke test
+- GitHub Actions workflow: lint + tests on push and pull request
+- `.env.example` with the `OPV_*` variables (no values)
+
+**Accept:** `pip install -e .` works, `opv --version` prints the version, CI is green.
+
+## M2 — Graph client
+
+- Certificate auth with `msal`; thumbprint computed from `cert.pem`
+- One client class: GET with paging, delta rounds, streaming downloads,
+  429/5xx handling with `Retry-After`, exponential backoff, request timeouts
+- Permission check: `opv check` lists configured features, the Graph permissions each
+  needs, and whether the token actually has them (from the token's `roles` claim)
+- A fake Graph server/fixture for tests (paging, delta, 429, 404, 410 resync)
+
+**Accept:** unit tests cover paging, throttling and resync; `opv check` against the
+test tenant shows the 5 granted permissions.
+
+## M3 — Storage engine (most important, test-first)
+
+- `store/` writer: temp file + atomic rename, read-only after write, never overwrite;
+  new versions as new files (`.versions/` for SharePoint)
+- Run lifecycle: `runs/<YYYY-MM-DD_HHMM>/manifest.jsonl.zst`, `changes.jsonl`,
+  optional `added/` hardlinks with copy fallback
+- Deletions recorded, not executed
+- SQLite index (schema from the concept doc: `mail`, `files`, `file_versions`, `runs`,
+  `delta`, valid-from/valid-to per item)
+- `opv reindex`: rebuild the index from `store/` + `runs/` only
+- `opv view <date> <target-dir>`: materialise the state at a date (hardlinks or copies)
+- `.system/`: `install.json`, `config/`, last 7 index copies (SQLite online backup);
+  never secrets
+
+**Accept:** tests prove: an item deleted in M365 stays in `store/` and disappears from
+the next manifest; a changed file keeps its old version; `reindex` reproduces the same
+index; `view` reproduces the state of an earlier run; works with hardlinks disabled.
+
+## M4 — Mail and PIM
+
+- Recursive mail folders, per-folder delta with `Prefer: IdType="ImmutableId"`
+- Download MIME (`/$value`) into `store/mail/...`; Croatian characters preserved
+- Calendars, contacts as JSON + `.ics`/`.vcf`; To Do only if `Tasks.Read.All` is granted
+- Mailbox list: explicit list, or `all` (needs `User.Read.All`) with exclusions
+
+**Accept:** test tenant mailbox `az@croatian.cloud` and shared mailboxes back up fully;
+a second run downloads nothing; a deleted mail is recorded as deleted.
+
+## M5 — SharePoint
+
+- `getAllSites` with default exclusion of system sites (`contentTypeHub`, `search`,
+  root site configurable) plus user exclusions
+- Per-library delta, path resolution via the index, quickXorHash change detection
+- Lists (non-document) exported as JSON per run
+- OneDrive optional (off by default)
+
+**Accept:** nested folders, Croatian file names, a 100+ MB file and a modified file
+(old version kept) all handled; second run downloads nothing.
+
+## M6 — Running it
+
+- Config: one file in `/config` + environment variables; validation with clear errors
+- Worker container: Dockerfile (Debian 13 slim + Python 3.13), non-root user,
+  internal scheduler (`SCHEDULE=01:30`), lock against overlapping runs
+- `deploy/docker-compose.yml` with `/data`, `/config`, `/secrets`, index volume
+- `opv status` (last run, errors, certificate expiry), `logs/last-run.json`,
+  non-zero exit code on errors
+
+**Accept:** `docker compose up -d` in `opv-dev` runs nightly backups to `/data/dev`.
+
+## Not in phase 1
+
+Admin UI, restore to M365, PST export, install/recover scripts for Proxmox,
+online archive mailbox, second-copy replication.

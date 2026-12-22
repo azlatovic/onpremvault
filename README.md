@@ -1,2 +1,32 @@
-# onpremvault
-OnPremVault: open source on-prem backup for Microsoft 365
+# OnPremVault
+
+**Open source on-prem backup for Microsoft 365.**
+
+OnPremVault copies your Microsoft 365 mail, calendars, contacts and SharePoint documents
+to your own disks — nightly, incrementally, in open formats you can read without
+OnPremVault:
+
+- mail as `.eml`, documents as the original files, calendars/contacts as JSON (+ `.ics`/`.vcf`)
+- nothing is ever deleted from the archive; deletions in Microsoft 365 are only recorded
+- full history per run, independent of the filesystem (ext4, XFS, ZFS, Btrfs, NFS)
+- read-only access to Microsoft 365 through Microsoft Graph, with minimal permissions
+- no secrets stored on the data disk; no telemetry
+
+> **Status:** early development (phase 1). Not ready for production use.
+
+## How it works
+
+A worker container talks to Microsoft Graph with a certificate-based, read-only app
+registration and writes to a data disk mounted as `/data`. A small SQLite index on a local
+SSD speeds things up and can always be rebuilt from the data disk. An admin web UI
+follows in phase 2.
+
+See [`docs/concept-hr.md`](docs/concept-hr.md) (Croatian) for the full design and
+[`docs/PHASE1.md`](docs/PHASE1.md) for the current plan.
+
+## License
+
+[MIT](LICENSE) © Aleksandar Zlatović
+
+OnPremVault is not affiliated with or endorsed by Microsoft. Microsoft 365, Exchange
+Online and SharePoint are trademarks of the Microsoft group of companies.
