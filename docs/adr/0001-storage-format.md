@@ -215,6 +215,8 @@ refers to, including those of unfinished runs, is never reported or removed.
   NULL. An item is in run R if `valid_from_run <= R` and `valid_to_run` is NULL or `> R`.
 - `runs` holds the contents of each `run.json` and `delta` the delta links. A scratch table holds the
   changes of the current run and is not part of the state.
+- `contents` lists every content recorded in any change list, also of unfinished runs. It
+  finds content to reuse and tells which content occupies a path. It is rebuilt like `items`.
 - If the newest indexed run is missing on disk, for example because `/data` is not mounted,
   the index is left alone and the command stops with an error.
 - The live index and `reindex` use the same function, "apply the change list of a finished
