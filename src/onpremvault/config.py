@@ -4,8 +4,10 @@ import os
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 from onpremvault.features import DEFAULT_FEATURES, FEATURES, Feature
+from onpremvault.storage import Retention
 
 
 class ConfigError(Exception):
@@ -51,6 +53,56 @@ def load_connection_config(env: Mapping[str, str]) -> ConnectionConfig:
     if problems:
         raise ConfigError("\n".join(problems))
     return ConnectionConfig(tenant_id, client_id, cert_file, key_file, features)
+
+
+@dataclass(frozen=True)
+class StorageConfig:
+    """Where the archive and its index are, and how the archive is written."""
+
+    data_dir: Path
+    index_dir: Path
+    hardlinks: Literal["auto", "off"]
+    retention: Retention
+
+
+def load_storage_config(env: Mapping[str, str]) -> StorageConfig:
+    """Read the storage settings from ``env``, reporting all problems at once."""
+    problems: list[str] = []
+
+    def folder(name: str) -> Path:
+        value = env.get(name, "").strip()
+        if not value:
+            problems.append(f"{name} is not set")
+        elif not Path(value).is_absolute():
+            problems.append(f"{name} must be an absolute path: {value}")
+        return Path(value)
+
+    def keep(name: str, default: int | None) -> int | None:
+        value = env.get(name, "").strip().lower()
+        if not value:
+            return default
+        if value == "all":
+            return None
+        if not (value.isascii() and value.isdigit()):
+            problems.append(f"{name} must be a number or 'all': {value}")
+            return default
+        return int(value)
+
+    data_dir = folder("OPV_DATA_DIR")
+    index_dir = folder("OPV_INDEX_DIR")
+    hardlinks = env.get("OPV_HARDLINKS", "").strip().lower() or "auto"
+    if hardlinks not in ("auto", "off"):
+        problems.append(f"OPV_HARDLINKS must be 'auto' or 'off': {hardlinks}")
+    default = Retention()
+    retention = Retention(
+        daily=keep("OPV_KEEP_DAILY", default.daily),
+        weekly=keep("OPV_KEEP_WEEKLY", default.weekly),
+        monthly=keep("OPV_KEEP_MONTHLY", default.monthly),
+    )
+
+    if problems:
+        raise ConfigError("\n".join(problems))
+    return StorageConfig(data_dir, index_dir, "off" if hardlinks == "off" else "auto", retention)
 
 
 def _parse_features(value: str, problems: list[str]) -> tuple[Feature, ...]:

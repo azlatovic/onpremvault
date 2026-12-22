@@ -3,8 +3,10 @@
 import argparse
 import os
 from collections.abc import Sequence
+from pathlib import Path
 
 from onpremvault import __version__
+from onpremvault.archive_commands import parse_time, run_gc, run_reindex, run_view
 from onpremvault.check import run_check
 
 
@@ -23,6 +25,27 @@ def build_parser() -> argparse.ArgumentParser:
         "enabled features need. Exit code: 0 all good, 1 a permission is missing or the "
         "certificate expires within 30 days, 2 configuration or sign-in error.",
     )
+    view = commands.add_parser(
+        "view",
+        help="build a folder with the archive's state at a date",
+        description="Build a folder with everything that existed at a date, from the newest "
+        "run at or before it that still has a full manifest.",
+    )
+    view.add_argument(
+        "date", type=parse_time, help="YYYY-MM-DD (end of that day) or YYYY-MM-DDTHH:MM, local time"
+    )
+    view.add_argument("folder", type=Path, help="new or empty folder")
+    commands.add_parser(
+        "reindex",
+        help="rebuild the index from the archive",
+        description="Rebuild the index from the archive and check that all content exists.",
+    )
+    commands.add_parser(
+        "gc",
+        help="report content that nothing refers to (deletes nothing)",
+        description="Report files in store/ that no manifest and no change list refers to. "
+        "Nothing is deleted.",
+    )
     return parser
 
 
@@ -32,5 +55,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.command == "check":
         return run_check(os.environ)
+    if args.command == "view":
+        return run_view(os.environ, args.date, args.folder)
+    if args.command == "reindex":
+        return run_reindex(os.environ)
+    if args.command == "gc":
+        return run_gc(os.environ)
     parser.print_help()
     return 0
