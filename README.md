@@ -51,6 +51,13 @@ Local settings for a test tenant go in `.env`:
 cp .env.example .env
 ```
 
+`opv` reads `OPV_*` environment variables and does not open `.env` itself. Load the file
+into the current shell first:
+
+```bash
+set -a; . ./.env; set +a
+```
+
 `.env` is git-ignored and must never be committed. Keep the certificate's private key
 outside the repository and outside `/data`.
 
