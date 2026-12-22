@@ -22,6 +22,7 @@ FEATURES: dict[str, Feature] = {
         Feature("users", "List of all mailboxes", "User.Read.All"),
         Feature("sharepoint", "SharePoint", "Sites.Read.All"),
         Feature("todo", "To Do tasks", "Tasks.Read.All", default=False),
+        Feature("sizing", "Size estimate", "Reports.Read.All", default=False),
     )
 }
 

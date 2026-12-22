@@ -81,6 +81,11 @@ a second run downloads nothing; a deleted mail is recorded as deleted.
 
 **Accept:** `docker compose up -d` in `opv-dev` runs nightly backups to `/data/dev`.
 
+## Later
+
+- After M5: optional feature `sizing` (off by default) with the command `opv estimate`,
+  which estimates the backup size from Graph usage reports. Needs `Reports.Read.All`.
+
 ## Not in phase 1
 
 Admin UI, restore to M365, PST export, install/recover scripts for Proxmox,
