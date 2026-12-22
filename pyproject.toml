@@ -14,7 +14,7 @@ dynamic = ["version"]
 dependencies = []
 
 [project.optional-dependencies]
-dev = ["pytest", "ruff"]
+dev = ["pytest>=9.2,<10", "ruff>=0.17.8,<0.18"]
 
 [project.scripts]
 opv = "onpremvault.cli:main"
