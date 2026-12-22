@@ -1,0 +1,309 @@
+"""The SQLite index: a cache of ``runs/`` that can always be rebuilt (see ADR 0001)."""
+
+import json
+import sqlite3
+from collections.abc import Iterable, Iterator
+from contextlib import closing
+from dataclasses import astuple, fields
+from pathlib import Path
+from typing import Any
+
+from onpremvault.storage.disk import FOLDER_MODE
+from onpremvault.storage.errors import DamagedFile
+from onpremvault.storage.format import ENTRY_FIELDS, Change, Entry, RunInfo
+
+SCHEMA_VERSION = 1
+FILE_NAME = "index.sqlite"
+
+_ENTRY_COLUMNS = ", ".join(ENTRY_FIELDS)
+_ENTRY_MARKS = ", ".join("?" for _ in ENTRY_FIELDS)
+_ENTRY_SCHEMA = ", ".join(
+    f"{name} {'INTEGER' if name == 'size' else 'TEXT'} NOT NULL" for name in ENTRY_FIELDS
+)
+_RUN_FIELDS = tuple(f.name for f in fields(RunInfo))
+
+# items      state of every item over time
+# contents   every content ever recorded in a change list, also of unfinished runs
+# loaded     unfinished runs whose contents are already in "contents"
+_SCHEMA = f"""
+CREATE TABLE items ({_ENTRY_SCHEMA},
+    valid_from_run TEXT NOT NULL, valid_to_run TEXT,
+    PRIMARY KEY (key, valid_from_run));
+CREATE UNIQUE INDEX items_current ON items (key) WHERE valid_to_run IS NULL;
+CREATE TABLE contents (
+    version_store TEXT PRIMARY KEY, store TEXT NOT NULL, sha256 TEXT NOT NULL,
+    size INTEGER NOT NULL, key TEXT NOT NULL, source_version TEXT NOT NULL);
+CREATE INDEX contents_store ON contents (store);
+CREATE INDEX contents_key ON contents (key);
+CREATE TABLE loaded (run TEXT PRIMARY KEY);
+CREATE TABLE runs ({", ".join(f"{name} NOT NULL" for name in _RUN_FIELDS)}, PRIMARY KEY (run));
+CREATE TABLE delta (name TEXT PRIMARY KEY, link TEXT NOT NULL);
+PRAGMA user_version = {SCHEMA_VERSION};
+"""
+
+# State of the run in progress; temporary tables vanish with the connection.
+_SCRATCH = f"""
+CREATE TEMP TABLE pending ({_ENTRY_SCHEMA}, op TEXT NOT NULL, PRIMARY KEY (key));
+CREATE TEMP TABLE seen (key TEXT PRIMARY KEY);
+CREATE TEMP TABLE candidates (key TEXT PRIMARY KEY);
+CREATE TEMP TABLE complete (scope TEXT PRIMARY KEY);
+"""
+
+
+class Index:
+    """Low-level access to the index. Callers serialise access between threads."""
+
+    def __init__(self, folder: Path) -> None:
+        folder.mkdir(FOLDER_MODE, parents=True, exist_ok=True)
+        self.path = folder / FILE_NAME
+        self._db = sqlite3.connect(self.path, isolation_level=None, check_same_thread=False)
+        self._db.execute("PRAGMA journal_mode = WAL")
+        self._db.execute("PRAGMA synchronous = NORMAL")
+        if self._db.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
+            self._recreate()
+        self._db.executescript(_SCRATCH)
+
+    def close(self) -> None:
+        self._db.close()
+
+    def __enter__(self) -> "Index":
+        """Start a transaction; it is rolled back if the block raises."""
+        self._db.execute("BEGIN IMMEDIATE")
+        return self
+
+    def __exit__(self, exc_type: type[BaseException] | None, *_: object) -> None:
+        self._db.execute("COMMIT" if exc_type is None else "ROLLBACK")
+
+    def clear(self) -> None:
+        """Remove everything, inside the current transaction."""
+        for table in ("items", "contents", "loaded", "runs", "delta"):
+            self._db.execute(f"DELETE FROM {table}")
+
+    def backup(self, target: Path) -> None:
+        """Write a consistent copy with SQLite's backup API."""
+        with closing(sqlite3.connect(target)) as copy:
+            self._db.backup(copy)
+            copy.execute("PRAGMA journal_mode = DELETE")
+
+    # --- finished runs
+
+    def last_run(self) -> str | None:
+        return self._value("SELECT max(run) FROM runs")
+
+    def run_ids(self) -> set[str]:
+        return {row[0] for row in self._db.execute("SELECT run FROM runs")}
+
+    def item_count(self) -> int:
+        return self._value("SELECT count(*) FROM items WHERE valid_to_run IS NULL")
+
+    def apply_changes(self, info: RunInfo, changes: Iterable[Change]) -> None:
+        """Advance the state by one finished run."""
+        for change in changes:
+            if change.entry is None:
+                self._close_item(change.key, info.run)
+            else:
+                self._set_item(change.entry, info.run)
+                self.add_content(change.entry)
+        self._add_run(info)
+
+    def check_count(self, info: RunInfo) -> None:
+        """Compare the number of items after a run with what the run recorded."""
+        if (count := self.item_count()) != info.items:
+            raise DamagedFile(f"run {info.run}: {count} items in the index, {info.items} recorded")
+
+    def apply_manifest(self, info: RunInfo, entries: Iterable[Entry]) -> bool:
+        """Set the state to that of a manifest; return whether anything was different."""
+        self._db.execute("DELETE FROM temp.seen")
+        different = False
+        for entry in entries:
+            self._db.execute("INSERT INTO temp.seen VALUES (?)", (entry.key,))
+            if self.current(entry.key) != entry:
+                different = True
+                self._set_item(entry, info.run)
+            self.add_content(entry)
+        gone = self._db.execute(
+            "SELECT key FROM items WHERE valid_to_run IS NULL"
+            " AND key NOT IN (SELECT key FROM temp.seen)"
+        ).fetchall()
+        for (key,) in gone:
+            self._close_item(key, info.run)
+        self._db.execute("DELETE FROM temp.seen")
+        self._add_run(info)
+        return different or bool(gone)
+
+    def _add_run(self, info: RunInfo) -> None:
+        marks = ", ".join("?" for _ in _RUN_FIELDS)
+        self._db.execute(f"INSERT OR REPLACE INTO runs VALUES ({marks})", astuple(info))
+
+    def _set_item(self, entry: Entry, run: str) -> None:
+        self._close_item(entry.key, run)
+        self._db.execute(
+            f"INSERT INTO items ({_ENTRY_COLUMNS}, valid_from_run) VALUES ({_ENTRY_MARKS}, ?)",
+            (*_to_row(entry), run),
+        )
+
+    def _close_item(self, key: str, run: str) -> None:
+        # A row that began in this same run was never part of a finished state.
+        self._db.execute("DELETE FROM items WHERE key = ? AND valid_from_run = ?", (key, run))
+        self._db.execute(
+            "UPDATE items SET valid_to_run = ? WHERE key = ? AND valid_to_run IS NULL", (run, key)
+        )
+
+    # --- contents
+
+    def add_content(self, entry: Entry) -> None:
+        self._db.execute(
+            "INSERT OR IGNORE INTO contents VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                entry.version_store,
+                entry.store,
+                entry.sha256,
+                entry.size,
+                entry.key,
+                entry.source_version,
+            ),
+        )
+
+    def is_loaded(self, run: str) -> bool:
+        return self._value("SELECT 1 FROM loaded WHERE run = ?", run) is not None
+
+    def set_loaded(self, run: str) -> None:
+        self._db.execute("INSERT OR IGNORE INTO loaded VALUES (?)", (run,))
+
+    def contents_at(self, store: str) -> Iterator[sqlite3.Row]:
+        """Yield the contents written to one place, newest first."""
+        return self._contents("store = ? ORDER BY rowid DESC", store)
+
+    def contents_with_hash(self, sha256: str) -> Iterator[sqlite3.Row]:
+        """Yield the contents with one hash. Slow (no index), only for repairs."""
+        return self._contents("sha256 = ?", sha256)
+
+    def contents_of(self, key: str) -> Iterator[sqlite3.Row]:
+        """Yield every content ever stored for an item, newest first."""
+        return self._contents("key = ? ORDER BY rowid DESC", key)
+
+    def content(self, version_store: str) -> sqlite3.Row | None:
+        return next(self._contents("version_store = ?", version_store), None)
+
+    def all_contents(self) -> Iterator[sqlite3.Row]:
+        return self._contents("true")
+
+    def _contents(self, where: str, *values: str) -> Iterator[sqlite3.Row]:
+        cursor = self._db.cursor()
+        cursor.row_factory = sqlite3.Row
+        return cursor.execute(f"SELECT * FROM contents WHERE {where}", values)
+
+    # --- items
+
+    def current(self, key: str) -> Entry | None:
+        """Return an item as of the last finished run."""
+        return self._entry("SELECT {} FROM items WHERE key = ? AND valid_to_run IS NULL", key)
+
+    def with_source_version(self, key: str, source_version: str) -> Entry | None:
+        """Return the newest state of an item that had this source version."""
+        return self._entry(
+            "SELECT {} FROM items WHERE key = ? AND source_version = ?"
+            " ORDER BY valid_from_run DESC LIMIT 1",
+            key,
+            source_version,
+        )
+
+    # --- the run in progress
+
+    def reset_scratch(self) -> None:
+        for table in ("pending", "seen", "candidates", "complete"):
+            self._db.execute(f"DELETE FROM temp.{table}")
+
+    def pending(self, key: str) -> Entry | None:
+        """Return an item as changed by the run in progress."""
+        return self._entry("SELECT {} FROM temp.pending WHERE key = ?", key)
+
+    def add_pending(self, change: Change) -> None:
+        assert change.entry is not None
+        self._db.execute(
+            f"INSERT OR REPLACE INTO temp.pending ({_ENTRY_COLUMNS}, op)"
+            f" VALUES ({_ENTRY_MARKS}, ?)",
+            (*_to_row(change.entry), change.op),
+        )
+
+    def add_seen(self, key: str) -> None:
+        self._db.execute("INSERT OR IGNORE INTO temp.seen VALUES (?)", (key,))
+
+    def add_candidate(self, key: str) -> None:
+        self._db.execute("INSERT OR IGNORE INTO temp.candidates VALUES (?)", (key,))
+
+    def add_complete_scope(self, scope: str) -> None:
+        self._db.execute("INSERT OR IGNORE INTO temp.complete VALUES (?)", (scope,))
+
+    def deletions(self) -> list[str]:
+        """Decide which items this run deletes: candidates that were not seen anywhere."""
+        rows = self._db.execute(
+            "SELECT key FROM items WHERE valid_to_run IS NULL"
+            " AND (key IN (SELECT key FROM temp.candidates)"
+            "      OR scope IN (SELECT scope FROM temp.complete))"
+            " AND key NOT IN (SELECT key FROM temp.seen) ORDER BY key"
+        )
+        self._db.execute("CREATE TEMP TABLE IF NOT EXISTS deletions (key TEXT PRIMARY KEY)")
+        self._db.execute("DELETE FROM temp.deletions")
+        keys = [row[0] for row in rows]
+        self._db.executemany("INSERT INTO temp.deletions VALUES (?)", ((key,) for key in keys))
+        return keys
+
+    def new_state(self) -> Iterator[Entry]:
+        """Yield the full state after the run in progress, sorted by key."""
+        rows = self._db.execute(
+            f"SELECT {_ENTRY_COLUMNS} FROM items WHERE valid_to_run IS NULL"
+            " AND key NOT IN (SELECT key FROM temp.pending)"
+            " AND key NOT IN (SELECT key FROM temp.deletions)"
+            f" UNION ALL SELECT {_ENTRY_COLUMNS} FROM temp.pending ORDER BY key"
+        )
+        return (_from_row(row) for row in rows)
+
+    def new_counts(self) -> dict[str, int]:
+        """Count the items and changes of the run in progress."""
+        ops = dict(self._db.execute("SELECT op, count(*) FROM temp.pending GROUP BY op"))
+        deleted = self._value("SELECT count(*) FROM temp.deletions")
+        added = ops.get("added", 0)
+        return {
+            "items": self.item_count() + added - deleted,
+            "added": added,
+            "changed": ops.get("changed", 0),
+            "deleted": deleted,
+        }
+
+    # --- delta links
+
+    def delta_link(self, name: str) -> str | None:
+        return self._value("SELECT link FROM delta WHERE name = ?", name)
+
+    def set_delta_link(self, name: str, link: str) -> None:
+        self._db.execute("INSERT OR REPLACE INTO delta VALUES (?, ?)", (name, link))
+
+    # --- helpers
+
+    def _value(self, query: str, *values: str) -> Any:  # noqa: ANN401
+        row = self._db.execute(query, values).fetchone()
+        return None if row is None else row[0]
+
+    def _entry(self, query: str, *values: str) -> Entry | None:
+        row = self._db.execute(query.format(_ENTRY_COLUMNS), values).fetchone()
+        return None if row is None else _from_row(row)
+
+    def _recreate(self) -> None:
+        """Start with an empty index; its content is loaded again from ``runs/``."""
+        tables = self._db.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
+        ).fetchall()
+        for (table,) in tables:
+            self._db.execute(f'DROP TABLE "{table}"')
+        self._db.executescript(_SCHEMA)
+
+
+def _to_row(entry: Entry) -> tuple[Any, ...]:
+    *values, meta = (getattr(entry, name) for name in ENTRY_FIELDS)
+    return (*values, json.dumps(meta, ensure_ascii=False, sort_keys=True))
+
+
+def _from_row(row: tuple[Any, ...]) -> Entry:
+    *values, meta = row
+    return Entry(*values, json.loads(meta))

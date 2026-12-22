@@ -1,0 +1,317 @@
+"""The public interface of the storage engine."""
+
+import logging
+import os
+import sqlite3
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Literal, Self
+
+from onpremvault.storage.disk import Disk
+from onpremvault.storage.errors import ArchiveError, DamagedFile
+from onpremvault.storage.format import (
+    MANIFEST,
+    RunInfo,
+    is_finished,
+    list_runs,
+    read_changes,
+    read_manifest,
+    read_run_info,
+)
+from onpremvault.storage.gc import GarbageReport, find_garbage
+from onpremvault.storage.index import Index
+from onpremvault.storage.lock import WriterLock
+from onpremvault.storage.names import TEMP_PREFIX
+from onpremvault.storage.retention import Retention, prune
+from onpremvault.storage.run import Run
+from onpremvault.storage.system import back_up_index, save_settings
+from onpremvault.storage.view import ViewResult, build_view
+
+log = logging.getLogger(__name__)
+
+Hardlinks = Literal["auto", "off"]
+
+
+@dataclass
+class ReindexReport:
+    """The result of a reindex. ``problems`` is empty for an intact archive."""
+
+    runs: int = 0
+    items: int = 0
+    problems: list[str] = field(default_factory=list)
+
+
+class Archive:
+    """An archive on disk. Use ``Archive.open`` in a ``with`` statement."""
+
+    def __init__(
+        self,
+        data: Path,
+        index_folder: Path,
+        *,
+        hardlinks: Hardlinks,
+        retention: Retention,
+        settings: Mapping[str, str],
+        clock: Callable[[], datetime],
+        disk: Disk,
+    ) -> None:
+        self._data = data
+        self._runs = data / "runs"
+        self._index_folder = index_folder
+        self._links = hardlinks == "auto"
+        self._retention = retention
+        self._settings = settings
+        self._clock = clock
+        self._disk = disk
+        self._lock = WriterLock(data / ".system" / "lock")
+        self._index: Index | None = None
+        self._run: Run | None = None
+
+    @classmethod
+    def open(
+        cls,
+        data: Path,
+        index_folder: Path,
+        *,
+        hardlinks: Hardlinks = "auto",
+        retention: Retention | None = None,
+        settings: Mapping[str, str] | None = None,
+        clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+        disk: Disk | None = None,
+    ) -> Self:
+        """Open an archive in an existing folder. Nothing is written yet.
+
+        ``settings`` are the ``OPV_*`` settings; the harmless ones are saved in ``.system/``.
+        """
+        if not data.is_dir():
+            raise ArchiveError(f"the data folder {data} does not exist")
+        return cls(
+            data,
+            index_folder,
+            hardlinks=hardlinks,
+            retention=retention or Retention(),
+            settings=settings or {},
+            clock=clock,
+            disk=disk or Disk(),
+        )
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        """Release everything. A run in progress stays unfinished."""
+        if self._run:
+            self._run.abandon()
+            self._run = None
+        if self._index:
+            self._index.close()
+            self._index = None
+        self._lock.release()
+
+    # --- runs
+
+    def begin_run(self) -> Run:
+        """Start a run; only one can be in progress per archive."""
+        if self._run:
+            raise ArchiveError(f"run {self._run.run_id} is still in progress")
+        self._prepare()
+        self._lock.acquire()
+        try:
+            index = self._current_index()
+            self._clean_up()
+            started = self._clock().astimezone(UTC)
+            self._run = Run(
+                self._disk,
+                self._data,
+                self._new_run_id(started),
+                index,
+                started=started,
+                clock=self._clock,
+                links=self._links,
+                on_finished=self._after_run,
+            )
+        except BaseException:
+            self._lock.release()
+            raise
+        return self._run
+
+    def get_delta_link(self, name: str) -> str | None:
+        """Return the delta link saved by the last finished run that set it."""
+        if self._run:
+            assert self._index is not None
+            return self._index.delta_link(name)
+        with self._writing():
+            return self._current_index().delta_link(name)
+
+    # --- other operations
+
+    def view(self, when: datetime, target: Path) -> ViewResult:
+        """Build a folder with the state at a time. Needs neither the index nor the lock."""
+        return build_view(self._data, when, target, links=self._links)
+
+    def gc(self) -> GarbageReport:
+        """Report content that no manifest and no change list refers to."""
+        with self._writing():
+            return find_garbage(self._data)
+
+    def reindex(self) -> ReindexReport:
+        """Rebuild the index from ``runs/`` and check that all content exists."""
+        report = ReindexReport()
+        with self._writing():
+            index = self._open_index()
+            if index.last_run() and not self._finished_runs():
+                raise ArchiveError(f"{self._runs} is empty. Is the right disk mounted?")
+            with index:
+                index.clear()
+                gap = False
+                for run_id in self._finished_runs():
+                    gap = self._reindex_run(index, run_id, gap, report)
+                    report.runs += 1
+                self._load_unfinished(index)
+                report.items = index.item_count()
+            for row in index.all_contents():
+                paths = (self._data / "store" / row[name] for name in ("version_store", "store"))
+                found = next((path for path in paths if os.path.lexists(path)), None)
+                if found is None or found.stat().st_size != row["size"]:
+                    report.problems.append(f"content is missing or damaged: {row['store']}")
+        return report
+
+    # --- internals
+
+    def _reindex_run(self, index: Index, run_id: str, gap: bool, report: ReindexReport) -> bool:
+        """Apply one run; return whether the state is uncertain afterwards."""
+        folder = self._runs / run_id
+        try:
+            info = read_run_info(folder)
+        except DamagedFile as error:
+            report.problems.append(str(error))
+            return True
+        try:
+            # Read the list twice: a damaged line must not leave half of a run applied.
+            for _ in read_changes(folder, info):
+                pass
+            index.apply_changes(info, read_changes(folder, info))
+            if not gap:
+                index.check_count(info)
+        except DamagedFile as error:
+            report.problems.append(str(error))
+            gap = True
+        if not (folder / MANIFEST).exists():
+            return gap
+        try:
+            for _ in read_manifest(folder):
+                pass
+        except DamagedFile as error:
+            report.problems.append(str(error))
+            return gap
+        if index.apply_manifest(info, read_manifest(folder)) and not gap:
+            report.problems.append(f"run {run_id}: change list and manifest differ")
+        return False
+
+    def _after_run(self, info: RunInfo) -> None:
+        """Housekeeping. The run already counts, so problems here are only logged."""
+        assert self._index is not None
+        system = self._data / ".system"
+        self._run = None
+        try:
+            if pruned := prune(self._disk, self._runs, self._retention):
+                log.info("removed the manifests of %d old runs", len(pruned))
+            save_settings(self._disk, system, self._settings)
+            back_up_index(self._disk, system, self._index, info.run)
+        except (OSError, sqlite3.Error) as error:
+            log.error("run %s is complete, but housekeeping failed: %s", info.run, error)
+        finally:
+            self._lock.release()
+
+    def _finished_runs(self) -> list[str]:
+        return [run_id for run_id in list_runs(self._runs) if is_finished(self._runs / run_id)]
+
+    def _prepare(self) -> None:
+        for name in ("store", "runs", ".system"):
+            for folder in self._disk.make_folder(self._data / name):
+                self._disk.sync_folder(folder)
+
+    @contextmanager
+    def _writing(self) -> Iterator[None]:
+        """Hold the writer lock outside a run."""
+        if self._run:
+            raise ArchiveError(f"run {self._run.run_id} is still in progress")
+        self._prepare()
+        self._lock.acquire()
+        try:
+            yield
+        finally:
+            self._lock.release()
+
+    def _open_index(self) -> Index:
+        if self._index is None:
+            self._index = Index(self._index_folder)
+        return self._index
+
+    def _current_index(self) -> Index:
+        """Return the index after applying finished runs that it does not have yet."""
+        index = self._open_index()
+        finished = self._finished_runs()
+        last = index.last_run()
+        if last and last not in finished:
+            raise ArchiveError(
+                f"run {last} is in the index but not in {self._runs}. Is the right disk "
+                "mounted? If it is, run 'opv reindex'."
+            )
+        known = index.run_ids()
+        try:
+            for run_id in finished:
+                if run_id in known:
+                    continue
+                if last and run_id < last:
+                    raise DamagedFile(f"run {run_id} is missing from the index")
+                info = read_run_info(self._runs / run_id)
+                with index:
+                    index.apply_changes(info, read_changes(self._runs / run_id, info))
+                    index.check_count(info)
+        except DamagedFile as error:
+            raise ArchiveError(f"{error}. Run 'opv reindex'.") from error
+        with index:
+            self._load_unfinished(index)
+        return index
+
+    def _load_unfinished(self, index: Index) -> None:
+        """Make the contents recorded by interrupted runs known."""
+        for run_id in list_runs(self._runs):
+            folder = self._runs / run_id
+            if is_finished(folder) or index.is_loaded(run_id):
+                continue
+            if (folder / "changes.jsonl").exists():
+                for change in read_changes(folder):
+                    if change.entry:
+                        index.add_content(change.entry)
+            index.set_loaded(run_id)
+
+    def _clean_up(self) -> None:
+        """Remove temporary files if the previous run was interrupted."""
+        runs = list_runs(self._runs)
+        if not runs or is_finished(self._runs / runs[-1]):
+            return
+        for folder, _, files in (self._data / "store").walk():
+            for name in files:
+                if name.startswith(TEMP_PREFIX):
+                    self._disk.unlink(folder / name)
+
+    def _new_run_id(self, started: datetime) -> str:
+        """Return an ID that sorts after all existing runs."""
+        base = started.strftime("%Y-%m-%d_%H%M")
+        runs = list_runs(self._runs)
+        if not runs or runs[-1][: len(base)] < base:
+            return base
+        if runs[-1][: len(base)] > base:
+            raise ArchiveError(f"the clock says {base}, but run {runs[-1]} exists already")
+        number = int(runs[-1][len(base) + 1 :] or 1) + 1
+        if number > 99:
+            raise ArchiveError(f"too many runs in the minute {base}")
+        return f"{base}-{number:02d}"

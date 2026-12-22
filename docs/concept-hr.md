@@ -98,30 +98,34 @@ Povijest arhive vodi sam alat, ne datotečni sustav. Sadržaj se sprema jednom u
 │   ├── install.json                ← verzija, putanje, opcije, klijent, Tenant ID, Client ID
 │   ├── compose/                    ← docker-compose.yml + .env bez tajni
 │   ├── config/                     ← postavke (raspored, mailboxi, isključenja)
-│   └── index/index-<datum>.sqlite.zst   ← zadnjih 7 kopija indeksa
+│   └── index/index-<pokretanje>.sqlite.gz   ← zadnjih 7 kopija indeksa
 ├── store/                          ← sadržaj: svaka verzija zapisana JEDNOM, nikad mijenjana
 │   ├── mail/<adresa>/<mapa>/<datum>_<predmet>_<hash>.eml
 │   ├── pim/<adresa>/calendar.ics, contacts.vcf (+ JSON)
 │   ├── sharepoint/<site>/<biblioteka>/<putanja>/<ime>      (najnovija verzija)
-│   │   └── .versions/<ime>.<datum>                        (starije verzije)
+│   │   └── .versions/<ime>.<pokretanje>.<hash>.<ekst>     (starije verzije)
 │   └── sharepoint-lists/<site>/<lista>.json
 ├── runs/
-│   └── 2026-12-22_0130/
-│       ├── manifest.jsonl.zst      ← potpuno stanje M365 u tom trenutku: što postoji, gdje, hash
+│   └── 2026-12-22_0030/            ← vrijeme početka u UTC-u
+│       ├── manifest.jsonl.gz       ← potpuno stanje M365 u tom trenutku: što postoji, gdje, hash
 │       ├── changes.jsonl           ← dodano, promijenjeno i obrisano u tom pokretanju
-│       └── added/                  ← hardlinkovi na novo (samo ako FS podržava hardlinkove)
+│       ├── added/                  ← hardlinkovi na novo (samo ako FS podržava hardlinkove)
+│       └── run.json                ← zaglavlje, zapisuje se zadnje: s njim je pokretanje završeno
 ├── exports/                        ← MBOX/ZIP/PST izvozi na zahtjev
 └── logs/
 ```
 
 **Pravila pohrane**
 
-1. **Svaka verzija zapisuje se jednom i nikad se ne mijenja.** Datoteke u `store/` su samo za čitanje. Nova verzija SharePoint datoteke je nova datoteka, a prethodna se premješta u `.versions/`.
+1. **Svaka verzija zapisuje se jednom i nikad se ne mijenja.** Datoteke u `store/` su samo za čitanje. Nova verzija SharePoint datoteke je nova datoteka, a prethodna se premješta u `.versions/`. Preimenovanje u M365 mijenja samo putanju u manifestu, a datoteka u `store/` ostaje gdje je.
 2. **Brisanje u M365 se bilježi, ne izvršava.** Stavka ostaje u `store/`, a nestaje iz manifesta sljedećeg pokretanja i zapisuje se u `changes.jsonl`.
-3. **Pogled na datum** je manifest najbližeg pokretanja prije tog datuma. Admin sučelje ga prikazuje kao virtualno stablo mapa. Naredba `opv view <datum> <mapa>` gradi stvarnu mapu za pregled ili restore: od hardlinkova gdje ih datotečni sustav podržava, inače od kopija.
-4. **Mapa `added/`** po pokretanju je praktičan pregled novog, ali nije nužna. Ista informacija je u `changes.jsonl`.
-5. **Zadržavanje:** brisanje starih pokretanja briše njihove manifeste. Verzija iz `store/` briše se tek kad je ne spominje nijedan preostali manifest.
+3. **Pogled na datum** je manifest najbližeg pokretanja prije tog datuma koje još ima manifest. Admin sučelje ga prikazuje kao virtualno stablo mapa. Naredba `opv view <datum> <mapa>` gradi stvarnu mapu za pregled ili restore: od hardlinkova gdje ih datotečni sustav podržava, inače od kopija.
+4. **Mapa `added/`** po pokretanju je praktičan pregled novog, ali nije nužna. Ista informacija je u `changes.jsonl`. Nastaje samo ako rade hardlinkovi, nikad od kopija.
+5. **Zadržavanje pokretanja:** čuva se zadnjih 30 dnevnih, 52 tjedna i sva mjesečna pokretanja (podesivo). Kod starijih pokretanja brišu se samo manifest i `added/`, a `run.json`, `changes.jsonl` i sadržaj ostaju zauvijek, pa indeks i dalje zna cijelu povijest. `opv view` radi za pokretanja koja još imaju manifest. Sadržaj koji ne spominje nijedan manifest ni popis promjena prijavljuje `opv gc`, a uklanja samo `opv gc --delete`, nikad automatski.
 6. **Indeks i konfiguracija** su uvijek na lokalnom disku, nikad na mrežnom, jer SQLite ne podnosi mrežne datotečne sustave.
+7. **Vlasništvo:** worker piše kao vlastiti korisnik, grupa `opv`. Mape su 0750, a datoteke u `store/` 0444, pa admin kontejner preko grupe može čitati arhivu, ali ne i pisati.
+
+Točan format opisuje [ADR 0001](adr/0001-storage-format.md).
 
 **Podržani datotečni sustavi za `/data`**
 
@@ -130,17 +134,15 @@ Povijest arhive vodi sam alat, ne datotečni sustav. Sadržaj se sprema jednom u
 | ext4, XFS | Puna | XFS dobro podnosi milijune malih datoteka; na ext4 provjeriti broj inodeova |
 | ZFS, Btrfs | Puna | Njihovi snapshotovi i kompresija su opcionalni dodatak |
 | NFS v3/v4 | Puna | Hardlinkovi rade; indeks ostaje lokalno |
-| SMB/CIFS | Osnovna | Hardlinkovi ovise o serveru; `added/` i `view` rade preko kopija |
+| SMB/CIFS | Osnovna | Hardlinkovi ovise o serveru; bez njih nema mape `added/`, a `view` radi kopije |
 | S3-kompatibilna pohrana | Kasnije | Manifest pristup omogućuje dodavanje S3 pohrane bez promjene logike |
 
 **Indeks baza** (SQLite, WAL način, na lokalnom SSD-u)
 
 | Tablica | Ključni stupci | Namjena |
 | --- | --- | --- |
-| `mail` | hash ID-a poruke, SHA-256 sadržaja, mailbox, mapa, putanja u `store/`, veličina, datum, pošiljatelj, predmet, vrijedi od / vrijedi do | „Imam li ovo već“ bez diska, pretraga, stanje na datum |
+| `items` | ključ stavke, vrsta, putanja, mjesto u `store/`, SHA-256, veličina, datum, oznaka verzije iz M365, ostali podaci (npr. pošiljatelj, predmet), vrijedi od / vrijedi do | „Imam li ovo već“ bez diska, stanje na datum, povijest verzija |
 | `mail_fts` | predmet, pošiljatelj, tijelo poruke | Pretraga punog teksta (FTS5), bez sadržaja privitaka |
-| `files` | ID stavke, drive, roditelj, ime, veličina, mtime, quickXorHash, SHA-256, vrijedi od / vrijedi do | Putanje, prepoznavanje promjena bez čitanja diska |
-| `file_versions` | ID stavke, putanja u `store/`, hash, pokretanje | Povijest verzija dokumenata |
 | `runs` | ID, početak, kraj, nove, promijenjene i obrisane stavke, greške, status | Nadzorna ploča, povijest, zadržavanje |
 | `delta` | ključ (mapa ili biblioteka), delta link | Inkrementalni dohvat |
 
@@ -221,7 +223,7 @@ Vraćanje maila u M365 iz MIME formata treba provjeriti na stvarnom tenantu, jer
 
 - Tjedno: provjera indeksa prema disku i izvještaj o zauzeću.
 - Mjesečno: probni restore jednog maila i jedne datoteke.
-- Po pravilu zadržavanja: brisanje inkremenata starijih od zadanog razdoblja.
+- Po pravilu zadržavanja: brisanje manifesta starih pokretanja. Sadržaj uklanja samo ručni `opv gc --delete`.
 - Svake 2 godine: obnova certifikata.
 
 ## Implementacija na Proxmoxu
@@ -245,7 +247,7 @@ Isporuka je par Docker imageova s `docker-compose.yml`. Standardna instalacija j
 
 - `TENANT_ID`, `CLIENT_ID` (backup i restore aplikacija), certifikati u `/secrets`
 - mount point za `/data`
-- raspored, popis mailboxa ili `all`, isključeni siteovi, zadržavanje inkremenata
+- raspored, popis mailboxa ili `all`, isključeni siteovi, zadržavanje pokretanja
 - adresa za obavijesti
 
 **Mreža:** izlazni HTTPS prema `login.microsoftonline.com`, `graph.microsoft.com` i `*.sharepoint.com`. Admin sučelje dostupno samo iz LAN-a ili VPN-a, preko reverse proxyja s HTTPS-om.
@@ -331,7 +333,7 @@ Razvoj ide u četiri faze. Svaka završava uvjetom koji mora biti ispunjen prije
 
 1. **Faza 1: Worker u kontejneru (MVP)**
    - Docker image, konfiguracija preko varijabli okruženja i `/config`, interni raspored.
-   - Struktura `store/` + `runs/` s manifestima po pokretanju, .system/ s kopijom indeksa nakon svakog pokretanja, SQLite indeks, view, `reindex`.
+   - Struktura `store/` + `runs/` s manifestima po pokretanju, .system/ s kopijom indeksa nakon svakog pokretanja, SQLite indeks, view, `reindex`, zadržavanje pokretanja i `opv gc`.
    - Svi računi automatski (`all`, novi se dodaju sami) uz popis iznimaka, jedan po retku. Isto za SharePoint siteove.
    - quickXorHash za SharePoint, SHA-256 hash svake spremljene stavke u indeksu.
    - Kalendar i kontakti uz JSON i kao `.ics`/`.vcf`.
@@ -343,7 +345,7 @@ Razvoj ide u četiri faze. Svaka završava uvjetom koji mora biti ispunjen prije
    - Pregled i pretraga arhive, preuzimanje, ZIP i MBOX izvoz.
    - *Uvjet:* nova instalacija od nule do prvog backupa bez naredbenog retka.
 3. **Faza 3: Obnova sustava, zadržavanje i integritet**
-   - Pravila zadržavanja inkremenata, zapis aktivnosti, tjedna provjera indeksa. Obnova s podatkovnog diska (--recover, --dry-run) i opv rotate-cert.
+   - Zapis aktivnosti, tjedna provjera indeksa. Obnova s podatkovnog diska (--recover, --dry-run) i opv rotate-cert.
    - Izvještaj o nepromijenjenosti: usporedba hasha na disku s hashom zapisanim pri preuzimanju, po stavci i za cijelu arhivu.
    - *Uvjet:* uspješna proba obnove s podatkovnog diska na drugom računalu.
 4. **Faza 4: Izvozi i objava**
@@ -375,7 +377,7 @@ Prije početka razvoja treba odlučiti o sljedećem:
 
 - [x] Open source licenca (npr. MIT, Apache 2.0 ili AGPL-3.0, ako se želi da izmjene ostanu otvorene)
 - [ ] Standardna platforma: Docker VM ili klasični LXC kao zadana instalacija
-- [ ] Pravilo zadržavanja pokretanja (manifesta) i starih verzija po defaultu
+- [x] Pravilo zadržavanja pokretanja (manifesta) i starih verzija po defaultu (30 dnevnih, 52 tjedna, sva mjesečna; sadržaj se ne briše automatski)
 - [ ] Indeksirati li tijelo poruka za pretragu punog teksta (veća baza, bolja pretraga)
 - [x] Restore u M365 u prvoj verziji ili tek nakon testa sa skicama (draft)
 - [ ] PST izvoz: suradnja s autorom PstBuildera ili vlastita implementacija

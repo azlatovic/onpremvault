@@ -1,0 +1,94 @@
+"""Every durable change to the data disk goes through ``Disk``.
+
+Keeping these few operations in one place lets tests stop at any of them and simulate a
+power failure.
+"""
+
+import os
+from collections.abc import Iterable
+from pathlib import Path
+from typing import BinaryIO
+
+FOLDER_MODE = 0o750
+READ_ONLY = 0o444
+WRITABLE = 0o640
+
+
+class Disk:
+    """Plain filesystem operations with explicit fsync and modes that ignore the umask."""
+
+    def make_folder(self, path: Path) -> list[Path]:
+        """Create a folder and its parents; return the existing or new parents to fsync."""
+        missing = []
+        while not path.is_dir():
+            missing.append(path)
+            path = path.parent
+        for folder in reversed(missing):
+            folder.mkdir()
+            folder.chmod(FOLDER_MODE)
+        return [folder.parent for folder in missing]
+
+    def create(self, path: Path, mode: int = WRITABLE) -> BinaryIO:
+        """Create a new file for writing; it must not exist."""
+        file = path.open("xb")
+        os.fchmod(file.fileno(), mode)
+        return file
+
+    def sync_file(self, path: Path) -> None:
+        """Make the content of a file durable."""
+        _fsync(path)
+
+    def sync_folder(self, path: Path) -> None:
+        """Make creations and renames in a folder durable."""
+        _fsync(path)
+
+    def rename(self, source: Path, target: Path) -> None:
+        """Rename a file; never replaces an existing one.
+
+        The check is not atomic, which is fine because there is only one writer.
+        """
+        if os.path.lexists(target):
+            raise FileExistsError(f"refusing to replace {target}")
+        source.rename(target)
+
+    def replace(self, source: Path, target: Path) -> None:
+        """Rename a file over an existing one. Only for ``.system/``, never for content."""
+        source.replace(target)
+
+    def append(self, file: BinaryIO, content: bytes) -> None:
+        """Append to an open file and make it durable."""
+        file.write(content)
+        file.flush()
+        os.fsync(file.fileno())
+
+    def link(self, source: Path, target: Path) -> None:
+        """Create a hardlink."""
+        os.link(source, target)
+
+    def unlink(self, path: Path) -> None:
+        """Remove a file."""
+        path.unlink()
+
+    def write_atomic(
+        self, path: Path, chunks: Iterable[bytes], *, mode: int = READ_ONLY, replace: bool = False
+    ) -> None:
+        """Write a whole file so that it either exists completely or not at all."""
+        temporary = path.with_name(f".tmp-{path.name}")
+        temporary.unlink(missing_ok=True)
+        with self.create(temporary, mode) as file:
+            for chunk in chunks:
+                file.write(chunk)
+        self.sync_file(temporary)
+        if replace:
+            self.replace(temporary, path)
+        else:
+            self.rename(temporary, path)
+        self.sync_folder(path.parent)
+
+
+def _fsync(path: Path) -> None:
+    descriptor = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)

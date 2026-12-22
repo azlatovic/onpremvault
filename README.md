@@ -62,6 +62,18 @@ opv check
 `opv check` shows the certificate's expiry date and whether the app registration has the
 Graph permissions that the enabled features (`OPV_FEATURES`) need.
 
+Commands for an existing archive (`OPV_DATA_DIR`, `OPV_INDEX_DIR`):
+
+```bash
+opv view 2026-12-22 /tmp/view   # build a folder with the state at the end of that day
+opv reindex                     # rebuild the index from the archive and check all content
+opv gc                          # report content that nothing refers to; deletes nothing
+```
+
+Files in a view can be hardlinks to the archive. To edit them, build the view with
+`OPV_HARDLINKS=off`. The storage format is described in
+[ADR 0001](docs/adr/0001-storage-format.md).
+
 `.env` is git-ignored and must never be committed. Keep the certificate's private key
 outside the repository and outside `/data`.
 

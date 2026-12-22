@@ -33,21 +33,31 @@ test tenant shows the 5 granted permissions.
 
 ## M3 — Storage engine (most important, test-first)
 
+Format: `docs/adr/0001-storage-format.md`.
+
 - `store/` writer: temp file + atomic rename, read-only after write, never overwrite;
   new versions as new files (`.versions/` for SharePoint)
-- Run lifecycle: `runs/<YYYY-MM-DD_HHMM>/manifest.jsonl.zst`, `changes.jsonl`,
-  optional `added/` hardlinks with copy fallback
+- Run lifecycle: `runs/<YYYY-MM-DD_HHMM>/manifest.jsonl.gz`, `changes.jsonl`,
+  optional `added/` (hardlinks only, no copies), `run.json` (makes the run finished)
+- Group commit: content is durable on disk before its line is written to `changes.jsonl`
+- One writer at a time (lock file)
 - Deletions recorded, not executed
-- SQLite index (schema from the concept doc: `mail`, `files`, `file_versions`, `runs`,
-  `delta`, valid-from/valid-to per item)
+- SQLite index (tables `items`, `runs`, `delta`; valid-from/valid-to per item)
 - `opv reindex`: rebuild the index from `store/` + `runs/` only
 - `opv view <date> <target-dir>`: materialise the state at a date (hardlinks or copies)
+- Run retention: daily 30, weekly 52, monthly forever; prunes manifests and
+  `added/`; `run.json`, `changes.jsonl` and content are kept
+- `opv gc`: reports content that no manifest and no change list references (deleting it
+  with `--delete` is a separate pull request after M3)
 - `.system/`: `install.json`, `config/`, last 7 index copies (SQLite online backup);
   never secrets
 
 **Accept:** tests prove: an item deleted in M365 stays in `store/` and disappears from
 the next manifest; a changed file keeps its old version; `reindex` reproduces the same
-index; `view` reproduces the state of an earlier run; works with hardlinks disabled.
+index; `view` reproduces the state of an earlier run; works with hardlinks disabled;
+a crash in the middle of a batch loses nothing already recorded; a mail moved between
+folders is never recorded as deleted; pruning runs leaves `store/` and
+the index untouched.
 
 ## M4 — Mail and PIM
 
@@ -80,6 +90,11 @@ a second run downloads nothing; a deleted mail is recorded as deleted.
   non-zero exit code on errors
 
 **Accept:** `docker compose up -d` in `opv-dev` runs nightly backups to `/data/dev`.
+
+## Later
+
+- After M5: optional feature `sizing` (off by default) with the command `opv estimate`,
+  which estimates the backup size from Graph usage reports. Needs `Reports.Read.All`.
 
 ## Not in phase 1
 

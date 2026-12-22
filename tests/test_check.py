@@ -66,6 +66,7 @@ def test_all_permissions_granted(setup: Setup, capsys: pytest.CaptureFixture[str
     assert "5 of 5 permissions granted" in output
     assert "WARNING" not in output
     assert "todo" not in output
+    assert "sizing" not in output
 
 
 def test_missing_permission(setup: Setup, capsys: pytest.CaptureFixture[str]) -> None:
@@ -81,11 +82,11 @@ def test_missing_permission(setup: Setup, capsys: pytest.CaptureFixture[str]) ->
 def test_only_enabled_features_are_checked(
     setup: Setup, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    monkeypatch.setenv("OPV_FEATURES", "mail,todo")
-    setup.roles = ["Mail.Read", "Tasks.Read.All"]
+    monkeypatch.setenv("OPV_FEATURES", "mail,todo,sizing")
+    setup.roles = ["Mail.Read", "Tasks.Read.All", "Reports.Read.All"]
 
     assert main(["check"]) == 0
-    assert "2 of 2 permissions granted" in capsys.readouterr().out
+    assert "3 of 3 permissions granted" in capsys.readouterr().out
 
 
 def test_unneeded_permissions_are_reported(
