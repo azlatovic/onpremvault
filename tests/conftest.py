@@ -1,9 +1,11 @@
 """Fixtures shared by all unit tests."""
 
 import socket
+from collections.abc import Iterator
 from typing import Any
 
 import pytest
+from fake_graph import FakeGraph
 
 
 @pytest.fixture(autouse=True)
@@ -27,3 +29,10 @@ def no_network(monkeypatch: pytest.MonkeyPatch) -> None:
     for name in ("http_proxy", "https_proxy", "all_proxy"):
         monkeypatch.delenv(name, raising=False)
         monkeypatch.delenv(name.upper(), raising=False)
+
+
+@pytest.fixture
+def fake_graph() -> Iterator[FakeGraph]:
+    """A running fake Graph server."""
+    with FakeGraph() as server:
+        yield server
