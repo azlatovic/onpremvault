@@ -4,6 +4,7 @@ import json
 import logging
 from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from io import BytesIO
 from typing import Any, BinaryIO
@@ -125,6 +126,11 @@ class MailboxJob:
         """Record that something could not be read; what is stored of it stays valid."""
         self.errors += 1
         self.writer.call(self.writer.run.record_error, key, str(message))
+
+    def keep(self, key: str) -> None:
+        """Protect an item from deletion in this run, if it exists."""
+        with suppress(KeyError):
+            self.writer.call(self.writer.run.mark_present, key)
 
     # --- deletions
 

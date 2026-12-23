@@ -9,6 +9,8 @@ from dataclasses import dataclass, field
 from onpremvault.config import MailboxConfig
 from onpremvault.graph.auth import AuthError
 from onpremvault.graph.client import GraphClient, GraphError
+from onpremvault.mail.calendars import back_up_calendars
+from onpremvault.mail.contacts import back_up_contacts
 from onpremvault.mail.job import DOWNLOADS, MailboxJob, NoMailbox, Stopped, Writer
 from onpremvault.mail.mailboxes import Mailbox, select_mailboxes
 from onpremvault.mail.messages import back_up_mail
@@ -21,6 +23,8 @@ MAILBOXES_AT_ONCE = 4
 # Feature name -> the kind of its scopes, and what backs it up.
 KINDS: dict[str, tuple[str, Callable[[MailboxJob], None]]] = {
     "mail": ("mail", back_up_mail),
+    "calendar": ("calendar", back_up_calendars),
+    "contacts": ("contact", back_up_contacts),
 }
 
 # These end the whole backup; anything else is an error of one mailbox.
