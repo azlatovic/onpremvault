@@ -68,7 +68,7 @@ the index untouched.
 - Mailbox list: explicit list or `all`, with exclusions (both need `User.Read.All`)
 - `opv backup`: one run, with a summary per mailbox
 
-**Accept:** test tenant mailbox `az@croatian.cloud` and shared mailboxes back up fully;
+**Accept:** the test tenant's mailbox and shared mailboxes back up fully;
 a second run downloads nothing; a deleted mail is recorded as deleted.
 
 ## Data guard (between M4 and M5)
