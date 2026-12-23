@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import BinaryIO
 
 from onpremvault.storage.disk import READ_ONLY, WRITABLE, Disk
-from onpremvault.storage.errors import ArchiveError
+from onpremvault.storage.errors import ArchiveError, is_disk_failure
 from onpremvault.storage.format import (
     ADDED,
     CHANGES,
@@ -58,6 +58,7 @@ class RunSummary:
     deleted: int
     errors: int
     scopes: dict[str, ScopeSummary] = field(default_factory=dict)
+    problem: str | None = None  # what went wrong after the run was complete
 
 
 class Run:
@@ -78,7 +79,7 @@ class Run:
         links: bool,
         check_space: Callable[[], None],
         before_end: Callable[[], None],
-        on_finished: Callable[[RunInfo], None],
+        on_finished: Callable[[RunInfo], str | None],
     ) -> None:
         self.run_id = run_id
         self._disk = disk
@@ -97,7 +98,7 @@ class Run:
         self._digest = hashlib.sha256()
         self._delta_links: dict[str, str] = {}
         index.reset_scratch()
-        disk.make_folder(self._folder)
+        disk.make_folder(self._folder, self._folder.parent)
         disk.sync_folder(self._folder.parent)
         self._changes = disk.create(self._folder / CHANGES, WRITABLE)
         disk.sync_folder(self._folder)
@@ -246,15 +247,23 @@ class Run:
             for scope, op, count in changes:
                 setattr(scopes.setdefault(scope, ScopeSummary()), op, count)
             self._open = False
-        self._on_finished(info)
+        problem = self._on_finished(info)
         return RunSummary(
-            info.run, info.items, info.added, info.changed, info.deleted, info.errors, scopes
+            info.run,
+            info.items,
+            info.added,
+            info.changed,
+            info.deleted,
+            info.errors,
+            scopes,
+            problem,
         )
 
     def abandon(self) -> None:
         """Stop without finishing. Touches nothing; the next run continues from here."""
         self._open = False
-        self._changes.close()
+        with suppress(OSError):  # after a disk error, closing fails again
+            self._changes.close()
 
     # --- internals
 
@@ -306,11 +315,13 @@ class Run:
                 continue
             target = folder / change.entry.path
             try:
-                self._disk.make_folder(target.parent)
+                self._disk.make_folder(target.parent, self._folder)
                 self._disk.link(self._store / change.entry.store, target)
             except (FileExistsError, NotADirectoryError):
                 continue  # two items with one path; the folder is only a convenience
             except OSError as error:
+                if is_disk_failure(error):
+                    raise
                 log.info("no added/ folder: %s", errno.errorcode.get(error.errno or 0, error))
                 remove_added(folder)
                 return

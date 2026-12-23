@@ -59,7 +59,7 @@ def create_archive(
     if problem := space_problem(disk, data, guard):
         raise ArchiveError(problem)
     for name in FOLDERS:
-        for folder in disk.make_folder(data / name):
+        for folder in disk.make_folder(data / name, data):
             disk.sync_folder(folder)
     lock = WriterLock(data / ".system" / "lock")
     lock.acquire()
@@ -74,7 +74,7 @@ def create_archive(
             "tenant_id": tenant_id,
             "client_id": client_id,
         }
-        write_json(disk, data / INSTALL_FILE, {**(marker or new), "archive_id": archive_id})
+        write_json(disk, data, INSTALL_FILE, {**(marker or new), "archive_id": archive_id})
     finally:
         lock.release()
     return archive_id

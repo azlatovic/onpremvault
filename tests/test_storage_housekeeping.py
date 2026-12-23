@@ -222,7 +222,11 @@ def test_failed_housekeeping_does_not_undo_the_run(
 
     monkeypatch.setattr(Index, "backup", fail)
 
-    run = store(archive, clock, {"a": b"x"})
+    run = archive.begin_run()
+    run.put_item(item("a", "1"), io.BytesIO(b"x"))
+    summary = run.finish_run()
 
-    assert read_manifest(data, run).keys() == {"a"}
+    assert "is complete, but" in str(summary.problem) and "disk full" in str(summary.problem)
+    assert read_manifest(data, summary.run_id).keys() == {"a"}
+    clock.advance(days=1)
     archive.begin_run()  # the lock was released

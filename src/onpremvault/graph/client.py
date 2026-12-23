@@ -3,7 +3,6 @@
 import logging
 import random
 import threading
-import time
 from collections.abc import Callable, Iterator, Mapping
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
@@ -26,6 +25,10 @@ log = logging.getLogger(__name__)
 
 # urllib3 logs whole URLs, and the query strings of delta and download links hold tokens.
 logging.getLogger("urllib3").setLevel(logging.ERROR)
+
+
+class ClientStopped(Exception):
+    """``stop`` was called."""
 
 
 class GraphError(Exception):
@@ -58,12 +61,21 @@ class GraphClient:
         tokens: TokenSource,
         *,
         base_url: str = GRAPH_URL,
-        sleep: Callable[[float], None] = time.sleep,
+        sleep: Callable[[float], object] | None = None,
     ) -> None:
         self._tokens = tokens
         self._base_url = base_url
-        self._sleep = sleep
+        self._stopped = threading.Event()
+        self._sleep = sleep or self._stopped.wait
         self._local = threading.local()
+
+    def stop(self) -> None:
+        """End all requests soon, also those that wait for the next attempt."""
+        self._stopped.set()
+
+    def _check_stopped(self) -> None:
+        if self._stopped.is_set():
+            raise ClientStopped
 
     def beta_url(self, path: str) -> str:
         """Return the URL of a path in the beta version of Graph, for optional information."""
@@ -129,6 +141,7 @@ class GraphClient:
             target.seek(start)
             target.truncate()
             for chunk in response.iter_content(CHUNK_SIZE):
+                self._check_stopped()
                 target.write(chunk)
             return target.tell() - start
 
@@ -152,6 +165,7 @@ class GraphClient:
         token_renewed = False
         attempt = 1
         while True:
+            self._check_stopped()
             retry_after: float | None = None
             ids = ""
             try:

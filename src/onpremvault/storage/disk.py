@@ -4,6 +4,7 @@ Keeping these few operations in one place lets tests stop at any of them and sim
 power failure.
 """
 
+import errno
 import os
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
@@ -18,10 +19,18 @@ WRITABLE = 0o640
 class Disk:
     """Plain filesystem operations with explicit fsync and modes that ignore the umask."""
 
-    def make_folder(self, path: Path) -> list[Path]:
-        """Create a folder and its parents; return the existing or new parents to fsync."""
+    def make_folder(self, path: Path, root: Path) -> list[Path]:
+        """Create a folder and its parents below ``root``; return the parents to fsync.
+
+        Never creates ``root``: if it is gone, the disk was unmounted, and everything would
+        go to the disk below it.
+        """
         missing = []
         while not path.is_dir():
+            if path == root or root not in path.parents:
+                raise FileNotFoundError(
+                    errno.ENOENT, "The folder has disappeared. Is the disk mounted?", str(root)
+                )
             missing.append(path)
             path = path.parent
         for folder in reversed(missing):

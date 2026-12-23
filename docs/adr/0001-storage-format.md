@@ -282,7 +282,8 @@ would look like a success. So an archive has an identity:
 Commands that write also check, in this order, that the data folder is on a mounted disk (not on
 `/`), the format, the identity, that a small file in `.system/` can be written, synced and read
 back, and the free space. Any disk error ends a run. It stays unfinished, nothing recorded is
-removed, and the next run continues from it.
+removed, and the next run continues from it. The one doubtful point is the last fsync after
+`run.json` got its name: the command fails, but the next one finds a complete run.
 
 ### System folder and lock
 

@@ -26,7 +26,7 @@ from onpremvault.graph.auth import (
 )
 from onpremvault.graph.client import GraphClient, GraphError
 from onpremvault.graph.permissions import check_permissions
-from onpremvault.storage import Archive, ArchiveError, ScopeSummary
+from onpremvault.storage import Archive, ArchiveError, ScopeSummary, describe_error
 
 EXIT_OK = 0
 EXIT_PROBLEM = 1
@@ -36,6 +36,7 @@ EXIT_FAILED = 2
 def run_backup(env: Mapping[str, str]) -> int:
     """Back up everything that is configured and print a summary."""
     show_progress()
+    started = False
     try:
         connection = load_connection_config(env)
         mailboxes = load_mailbox_config(env)
@@ -62,16 +63,19 @@ def run_backup(env: Mapping[str, str]) -> int:
             print(f"WARNING: {feature.name} is skipped: {feature.permission} is not granted")
         if not features:
             raise ConfigError("nothing to back up: check OPV_FEATURES and run 'opv check'")
+        started = True
         with archive:
             result = back_up(connect(tokens), archive, mailboxes, features)
     except (ConfigError, AuthError, GraphError, ArchiveError, OSError, sqlite3.Error) as error:
-        print(f"ERROR: {error}", file=sys.stderr)
+        print(f"ERROR: {describe_error(error)}", file=sys.stderr)
+        if started:
+            print("The backup stopped. The next backup continues from here.", file=sys.stderr)
         return EXIT_FAILED
     except KeyboardInterrupt:
         print("Interrupted. The next run continues from here.", file=sys.stderr)
         return EXIT_FAILED
     print_result(result)
-    return EXIT_PROBLEM if result.run.errors or skipped else EXIT_OK
+    return EXIT_PROBLEM if result.run.errors or result.run.problem or skipped else EXIT_OK
 
 
 def sign_in(config: ConnectionConfig) -> TokenSource:
@@ -103,6 +107,8 @@ def print_result(result: BackupResult) -> None:
         print(f"ERROR: {problem}")
     for note in result.notes:
         print(f"NOTE: {note}")
+    if result.run.problem:
+        print(f"ERROR: {result.run.problem}")
     if result.run.errors:
         print(f"Finished with {result.run.errors} errors; see the log above.")
 

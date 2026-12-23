@@ -109,7 +109,10 @@ class Index:
         return self
 
     def __exit__(self, exc_type: type[BaseException] | None, *_: object) -> None:
-        self._db.execute("COMMIT" if exc_type is None else "ROLLBACK")
+        if exc_type is None:
+            self._db.execute("COMMIT")
+        elif self._db.in_transaction:  # SQLite ends it itself after a disk error
+            self._db.execute("ROLLBACK")
 
     def clear(self) -> None:
         """Remove everything, inside the current transaction."""

@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from onpremvault import __version__
-from onpremvault.storage.errors import ArchiveError, DamagedFile
+from onpremvault.storage.errors import ArchiveError, DamagedFile, raise_if_unreadable
 
 log = logging.getLogger(__name__)
 
@@ -138,6 +138,7 @@ def read_run_info(folder: Path) -> RunInfo:
         _check_format(data, path)
         info = RunInfo(**{f.name: data[f.name] for f in fields(RunInfo)})
     except (OSError, ValueError, KeyError, TypeError) as error:
+        raise_if_unreadable(error)
         raise DamagedFile(f"cannot read {path}: {error!r}") from error
     if info.run != folder.name:
         raise DamagedFile(f"{path} belongs to run {info.run}")
@@ -175,6 +176,7 @@ def read_manifest(folder: Path) -> Iterator[Entry]:
                 count += 1
             expected = header["items"]
     except (OSError, EOFError, ValueError, KeyError, TypeError, zlib.error) as error:
+        raise_if_unreadable(error)
         raise DamagedFile(f"cannot read {path}: {error!r}") from error
     if count != expected:
         raise DamagedFile(f"{path} has {count} items instead of {expected}")
@@ -208,6 +210,7 @@ def read_changes(
                 entry = None if data["op"] == "deleted" else _entry(data)
                 yield Change(data["op"], data["key"], entry, data.get("content", True))
     except (OSError, ValueError, KeyError, TypeError) as error:
+        raise_if_unreadable(error)
         raise DamagedFile(f"cannot read {path}: {error!r}") from error
 
 

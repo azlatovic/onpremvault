@@ -4,19 +4,25 @@ import errno
 import json
 import os
 import re
+import sqlite3
+import time
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any, BinaryIO
 
 import pytest
 from archive_tools import check_records
 from backup_tools import Setup, command_setup, two_mailboxes
+from fake_graph import graph_error
 from fake_mailbox import FakeTenant
 
+from onpremvault import backup_command
 from onpremvault.cli import main
+from onpremvault.graph.client import GraphClient
 from onpremvault.storage import disk
+from onpremvault.storage.index import Index
 
 GIGABYTE = 1 << 30
-to_do = pytest.mark.xfail(strict=True, reason="not implemented yet")
 WRITING = {
     "backup": ["backup"],
     "gc": ["gc"],
@@ -304,7 +310,6 @@ def test_read_only_folder(archive: Setup, capsys: pytest.CaptureFixture[str], co
         system.chmod(0o750)
 
 
-@to_do
 @pytest.mark.parametrize("code", [errno.EIO, errno.EROFS, errno.ENOSPC])
 def test_disk_failure_during_a_run(
     archive: Setup,
@@ -365,3 +370,63 @@ def test_free_space(
     assert not (archive.data / "store/garbage").exists()
     edit(install_file(archive), archive_id=None)
     assert main(["init", "--existing"]) == init_code
+
+
+def test_backup_stops_soon(
+    archive: Setup, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A mailbox that waits for Microsoft must not hold up the end of a failed backup."""
+
+    class Client(GraphClient):
+        def download(self, url: str, *args: Any, **options: Any) -> int:  # noqa: ANN401
+            """Hold back the mail that cannot be stored until the other mailbox waits."""
+            deadline = time.monotonic() + 10
+            while "/new/" in url and not archive.tenant.requests("messages/wait/"):
+                assert time.monotonic() < deadline
+                time.sleep(0.01)
+            return super().download(url, *args, **options)
+
+    monkeypatch.setattr(
+        backup_command,
+        "connect",
+        lambda tokens: Client(tokens, base_url=archive.tenant.server.url),
+    )
+    archive.tenant.mailboxes["u0"].add("new", "in0", "Tajni predmet", mime=b"new")
+    archive.tenant.mailboxes["u1"].add("wait", "in1", "Tajni predmet", mime=b"wait")
+    archive.tenant.failures[r"messages/wait/\$value"] = graph_error(429, "Busy", Retry_After="3600")
+    real = disk.Disk.create
+
+    def fail(self: disk.Disk, path: Path, mode: int = 0o640) -> BinaryIO:
+        if archive.data / "store" in path.parents:
+            raise OSError(errno.EIO, "Input/output error", str(path))
+        return real(self, path, mode)
+
+    monkeypatch.setattr(disk.Disk, "create", fail)
+    start = time.monotonic()
+    assert main(["backup"]) == 2
+    assert time.monotonic() - start < 10
+    assert "Input/output error" in capsys.readouterr().err
+    assert len(list(archive.data.glob("runs/*/run.json"))) == 1
+
+
+def test_failure_after_the_run(
+    archive: Setup, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def fail(self: object, target: Path) -> None:
+        raise OSError(errno.EIO, "Input/output error", str(target))
+
+    monkeypatch.setattr(Index, "backup", fail)
+    assert main(["backup"]) == 1
+    assert "is complete, but the work after it failed" in capsys.readouterr().out
+    assert len(list(archive.data.glob("runs/*/run.json"))) == 2
+
+
+def test_broken_index(
+    archive: Setup, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def fail(self: object) -> None:
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(Index, "clear", fail)
+    assert main(["reindex"]) == 2
+    assert "the index cannot be used: disk I/O error" in capsys.readouterr().err

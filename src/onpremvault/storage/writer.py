@@ -10,6 +10,7 @@ import secrets
 import stat
 import time
 from collections.abc import Callable, Iterator
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -82,7 +83,7 @@ class Batch:
             while self._is_file(candidate):
                 candidate += "~folder"
             folder = candidate + "/"
-        self._folders.update(self._disk.make_folder(self._store / folder))
+        self._folders.update(self._disk.make_folder(self._store / folder, self._store))
         return folder + path.rpartition("/")[2]
 
     def receive(self, path: str, stream: BinaryIO, modified: datetime) -> Temporary:
@@ -97,7 +98,8 @@ class Batch:
                     size += len(chunk)
             os.utime(temporary, (modified.timestamp(), modified.timestamp()))
         except Exception:
-            temporary.unlink(missing_ok=True)
+            with suppress(OSError):  # the first error matters
+                temporary.unlink(missing_ok=True)
             raise
         return Temporary(temporary, digest.hexdigest(), size)
 

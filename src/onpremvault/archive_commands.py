@@ -4,6 +4,7 @@ Exit codes: 0 success, 1 problems found in the archive, 2 the command could not 
 """
 
 import argparse
+import sqlite3
 import sys
 from collections.abc import Callable, Mapping
 from datetime import datetime, time
@@ -11,7 +12,7 @@ from pathlib import Path
 
 from onpremvault.commands import show_progress
 from onpremvault.config import ConfigError, load_storage_config
-from onpremvault.storage import Archive, ArchiveError, create_archive
+from onpremvault.storage import Archive, ArchiveError, create_archive, describe_error
 
 
 def parse_time(value: str) -> datetime:
@@ -38,8 +39,8 @@ def run_init(env: Mapping[str, str], *, existing: bool = False) -> int:
             client_id=env.get("OPV_CLIENT_ID", "").strip() or None,
             existing=existing,
         )
-    except (ConfigError, ArchiveError, OSError) as error:
-        print(f"ERROR: {error}", file=sys.stderr)
+    except (ConfigError, ArchiveError, OSError, sqlite3.Error) as error:
+        print(f"ERROR: {describe_error(error)}", file=sys.stderr)
         return 2
     print(f"{config.data_dir}: {'archive ID added' if existing else 'archive created'}.")
     print("Put this line into .env, replacing any other OPV_ARCHIVE_ID, and load the file again:")
@@ -121,8 +122,8 @@ def _run(env: Mapping[str, str], command: Callable[[Archive], list[str]]) -> int
             retention=config.retention,
         ) as archive:
             problems = command(archive)
-    except (ConfigError, ArchiveError, OSError) as error:
-        print(f"ERROR: {error}", file=sys.stderr)
+    except (ConfigError, ArchiveError, OSError, sqlite3.Error) as error:
+        print(f"ERROR: {describe_error(error)}", file=sys.stderr)
         return 2
     for problem in problems:
         print(f"PROBLEM: {problem}", file=sys.stderr)

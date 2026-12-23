@@ -2,7 +2,7 @@
 
 from onpremvault.storage.archive import Archive, ReindexReport
 from onpremvault.storage.create import create_archive
-from onpremvault.storage.errors import ArchiveError, ArchiveLocked, DamagedFile
+from onpremvault.storage.errors import ArchiveError, ArchiveLocked, DamagedFile, describe_error
 from onpremvault.storage.format import Item
 from onpremvault.storage.gc import DeletionResult, GarbageReport
 from onpremvault.storage.guard import DiskState, Guard
@@ -27,4 +27,5 @@ __all__ = [
     "ScopeSummary",
     "ViewResult",
     "create_archive",
+    "describe_error",
 ]

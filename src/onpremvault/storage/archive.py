@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Literal, Self
 
 from onpremvault.storage.disk import Disk
-from onpremvault.storage.errors import ArchiveError, DamagedFile
+from onpremvault.storage.errors import ArchiveError, DamagedFile, describe_error
 from onpremvault.storage.format import (
     MANIFEST,
     RunInfo,
@@ -125,13 +125,15 @@ class Archive:
 
     def close(self) -> None:
         """Release everything. A run in progress stays unfinished."""
-        if self._run:
-            self._run.abandon()
-            self._run = None
-        if self._index:
-            self._index.close()
-            self._index = None
-        self._lock.release()
+        try:
+            if self._run:
+                self._run.abandon()
+                self._run = None
+            if self._index:
+                self._index.close()
+                self._index = None
+        finally:
+            self._lock.release()
 
     def check(self) -> DiskState:
         """Raise an error unless a backup could write here now; otherwise describe the disk."""
@@ -289,26 +291,28 @@ class Archive:
             report.problems.append(f"run {run_id}: change list and manifest differ")
         return False
 
-    def _after_run(self, info: RunInfo) -> None:
-        """Housekeeping. The run already counts, so problems here are only logged."""
+    def _after_run(self, info: RunInfo) -> str | None:
+        """Housekeeping. The run already counts, so a problem here is only returned."""
         assert self._index is not None
-        system = self._data / ".system"
         self._run = None
         try:
             if pruned := prune(self._disk, self._runs, self._retention):
                 log.info("removed the manifests of %d old runs", len(pruned))
-            back_up_index(self._disk, system, self._index, info.run)
+            back_up_index(self._disk, self._data, self._index, info.run)
         except (OSError, sqlite3.Error) as error:
-            log.error("run %s is complete, but housekeeping failed: %s", info.run, error)
+            return (
+                f"run {info.run} is complete, but the work after it failed: {describe_error(error)}"
+            )
         finally:
             self._lock.release()
+        return None
 
     def _finished_runs(self) -> list[str]:
         return [run_id for run_id in list_runs(self._runs) if is_finished(self._runs / run_id)]
 
     def _prepare(self) -> None:
         for name in ("store", "runs", ".system"):
-            for folder in self._disk.make_folder(self._data / name):
+            for folder in self._disk.make_folder(self._data / name, self._data):
                 self._disk.sync_folder(folder)
 
     @contextmanager
