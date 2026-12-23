@@ -6,7 +6,6 @@ never cause or widen one.
 """
 
 import json
-import logging
 import stat
 from collections.abc import Iterator
 from dataclasses import dataclass, field
@@ -29,8 +28,6 @@ from onpremvault.storage.format import (
 from onpremvault.storage.index import Content, read_known
 from onpremvault.storage.names import TEMP_PREFIX, VERSIONS_FOLDER
 from onpremvault.storage.run import find_content
-
-log = logging.getLogger(__name__)
 
 
 @dataclass
@@ -165,8 +162,9 @@ def _check_runs(runs: Path, references: _References) -> None:
 def _check_index(folder: Path, references: _References) -> None:
     known = read_known(folder)
     if known is None:
-        log.warning("there is no index in %s; continuing without comparing it", folder)
-        return
+        raise ArchiveError(
+            f"there is no index in {folder} to compare with. Run 'opv reindex' first."
+        )
     runs, contents = known
     if runs != references.finished or contents != references.contents:
         raise ArchiveError(

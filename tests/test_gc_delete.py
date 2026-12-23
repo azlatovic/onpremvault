@@ -22,7 +22,7 @@ from archive_tools import (
 from crashing_disk import CrashingDisk, PowerFailure
 
 from onpremvault.cli import main
-from onpremvault.storage import Archive, ArchiveError, ArchiveLocked, Item, Retention
+from onpremvault.storage import Archive, ArchiveError, ArchiveLocked, DamagedFile, Item, Retention
 from onpremvault.storage.disk import Disk
 
 GARBAGE = {"docs/leftover", "docs/moved", "old/left/behind"}
@@ -224,17 +224,21 @@ def test_changes_after_the_report(tmp_path: Path) -> None:
 # --- the index is only a cross-check
 
 
-def test_references_come_from_disk_when_the_index_is_deleted(tmp_path: Path) -> None:
+def test_deleted_index(tmp_path: Path) -> None:
     data = build(tmp_path)
     before = referenced(data)
     shutil.rmtree(tmp_path / "index")
 
     with open_archive(tmp_path) as archive:
-        result = archive.delete_garbage(archive.gc())
+        assert set(archive.gc().files) == GARBAGE  # the report needs no index
+    refuses(tmp_path, match="Run 'opv reindex' first")
+    assert not (tmp_path / "index").exists()
 
+    with open_archive(tmp_path) as archive:
+        assert archive.reindex().problems == []
+        result = archive.delete_garbage(archive.gc())
     assert set(result.files) == GARBAGE
     assert referenced(data) == before
-    assert not (tmp_path / "index").exists()
 
 
 def test_stale_index(tmp_path: Path) -> None:
@@ -306,7 +310,7 @@ def test_refuses_if_a_finished_run_is_damaged(tmp_path: Path, name: str, with_in
     path.chmod(0o644)
     path.write_bytes(path.read_bytes()[:-10])
 
-    refuses(tmp_path)
+    refuses(tmp_path, DamagedFile)
 
 
 @pytest.mark.parametrize("with_index", [True, False])

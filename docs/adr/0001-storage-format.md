@@ -215,7 +215,8 @@ automatically and asks for confirmation unless `--yes` is given.
   files that were in the report and are still unreferenced.
 - What is referenced is decided only from the manifests and change lists on disk, never from
   the index. The index is a cross-check: if its runs or contents differ from those on disk,
-  nothing is deleted. A missing index is not a difference; it is neither needed nor created.
+  nothing is deleted. Without an index it refuses too; `opv reindex` builds one. Only the
+  plain report works without an index.
 - It also refuses if there is no finished run, if the newest run is unfinished, or if any
   referenced content is missing or has the wrong size. Older interrupted runs stay unfinished
   forever, so they do not block it; everything in their change lists is protected.
