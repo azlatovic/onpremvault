@@ -3,6 +3,7 @@
 import json
 import threading
 from collections import defaultdict, deque
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import TracebackType
@@ -49,7 +50,9 @@ class FakeGraph:
     scripted, or asked for more often than scripted, gets a 404 ``notScripted``.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, answer: Callable[[Received], Reply] | None = None) -> None:
+        """``answer`` replies to every request that has no scripted reply left."""
+        self._default = answer or (lambda request: graph_error(404, "notScripted"))
         self.received: list[Received] = []
         self._replies: dict[str, deque[Reply]] = defaultdict(deque)
         fake = self
@@ -91,9 +94,10 @@ class FakeGraph:
     def _answer(self, handler: BaseHTTPRequestHandler) -> None:
         parts = urlsplit(handler.path)
         headers = {name.lower(): value for name, value in handler.headers.items()}
-        self.received.append(Received(parts.path, parse_qs(parts.query), headers))
+        received = Received(parts.path, parse_qs(parts.query), headers)
+        self.received.append(received)
         queue = self._replies.get(handler.path) or self._replies.get(parts.path)
-        reply = queue.popleft() if queue else graph_error(404, "notScripted")
+        reply = queue.popleft() if queue else self._default(received)
         content = reply.content()
         handler.send_response(reply.status)
         for name, value in reply.headers.items():

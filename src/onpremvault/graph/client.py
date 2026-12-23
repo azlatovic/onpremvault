@@ -65,6 +65,11 @@ class GraphClient:
         self._sleep = sleep
         self._local = threading.local()
 
+    def beta_url(self, path: str) -> str:
+        """Return the URL of a path in the beta version of Graph, for optional information."""
+        scheme, host = urlsplit(self._base_url)[:2]
+        return f"{scheme}://{host}/beta{path}"
+
     def get_json(
         self,
         url: str,
