@@ -278,6 +278,18 @@ def test_folder_deleted_and_restored_between_two_runs(
     assert setup.files() == START
 
 
+def test_file_reported_inside_a_deleted_folder(setup: SharePointSetup, site: FakeSite) -> None:
+    drive = site.drive("d1", report_children=False)
+    drive.folder("f", "Folder")
+    drive.file("a", "a.txt", b"1", "f")
+    setup.back_up(added=1)
+    drive.edit("a", content=b"2")
+    drive.old_states = [drive.state("a")]
+    drive.changes.pop()
+    drive.delete("f")
+    setup.back_up(deleted=1)
+
+
 def test_folder_that_is_back_already(setup: SharePointSetup, drive: FakeDrive) -> None:
     """The delta query still says it is deleted, but it was restored a moment ago."""
     setup.back_up(added=3)
@@ -314,6 +326,29 @@ def test_deleted_library(
     sharepoint.failures.clear()
     setup.back_up(deleted=3)
     assert setup.paths() == ["sites_Prodaja/Other/o.txt"]
+
+
+def test_library_that_is_no_longer_listed(
+    setup: SharePointSetup, drive: FakeDrive, site: FakeSite
+) -> None:
+    setup.back_up(added=3)
+    site.unlisted.add("d1")
+    setup.back_up()
+    assert setup.files() == START
+
+
+def test_file_in_a_folder_that_cannot_be_found(
+    setup: SharePointSetup, sharepoint: FakeSharePoint, drive: FakeDrive
+) -> None:
+    setup.back_up(added=3)
+    drive.edit("plan", parent="ghost")
+    drive.oldest_token = len(drive.changes)  # a complete listing, which could delete
+    setup.back_up()
+    assert setup.files() == START
+    drive.folder("ghost", "Ghost")
+    drive.changes.remove("ghost")
+    setup.back_up(changed=1)  # the library is read again
+    assert f"{BASE}/Ghost/Plan.docx" in setup.paths()
 
 
 def test_file_moved_to_another_library(
@@ -407,6 +442,19 @@ def test_file_deleted_before_its_download(
     setup.back_up()
     assert setup.files() == START
     setup.back_up(deleted=1)
+
+
+def test_broken_download_leaves_nothing_behind(
+    setup: SharePointSetup, sharepoint: FakeSharePoint, drive: FakeDrive
+) -> None:
+    setup.back_up(added=3)
+    before = read_tree(setup.data / "store")
+    drive.edit("plan", content=b"plan 2")
+    sharepoint.cuts = [3] * 100
+    setup.back_up(errors=1)
+    assert read_tree(setup.data / "store") == before
+    sharepoint.cuts = []
+    setup.back_up(changed=1)
 
 
 def test_failing_site_does_not_stop_others(

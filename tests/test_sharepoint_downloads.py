@@ -167,23 +167,25 @@ def test_broken_connections(
     assert len(sharepoint.downloads()) == 4
 
 
+@pytest.mark.parametrize("hash", ["", None], ids=["with hash", "without hash"])
 def test_file_edited_between_two_parts(
     setup: SharePointSetup,
     sharepoint: FakeSharePoint,
     drive: FakeDrive,
     monkeypatch: pytest.MonkeyPatch,
+    hash: str | None,
 ) -> None:
-    """The parts do not fit together, which only the hash can tell."""
+    """The parts do not fit together, which only the hash can tell; without one, start again."""
     monkeypatch.setattr(client_module, "FILE_CHUNK", 100)
     old, new = os.urandom(5000), os.urandom(5000)
-    drive.file("a", "a.bin", old)
+    drive.file("a", "a.bin", old, hash=hash)
     sharepoint.cuts = [1000]
     sharepoint.on_download = lambda id: (
         drive.edit("a", content=new) if len(sharepoint.host.received) == 2 else None
     )
     setup.back_up(added=1)
     assert setup.files() == {"sites_a/Documents/a.bin": new}
-    assert unverified(setup) == {}
+    assert ("hash_verified" in unverified(setup)) == (hash is None)
 
 
 # --- size

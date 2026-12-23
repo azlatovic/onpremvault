@@ -262,7 +262,8 @@ automatically and asks for confirmation unless `--yes` is given.
   `valid_to_run`. `valid_to_run` is the first run in which the row no longer applies, or
   NULL. An item is in run R if `valid_from_run <= R` and `valid_to_run` is NULL or `> R`.
 - `runs` holds the contents of each `run.json`, except the two IDs. `delta` holds the delta links and similar
-  bookmarks of the caller, such as a note that was already shown. A scratch table holds the
+  bookmarks of the caller, such as the folder tree of a SharePoint library or a note that was already
+  shown. A scratch table holds the
   changes of the current run and is not part of the state.
 - `contents` lists every content recorded in any change list, also of unfinished runs. It
   finds content to reuse and tells which paths are taken. `content_meta` holds the fields that

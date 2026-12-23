@@ -87,14 +87,18 @@ low space and an I/O error at any point all end with exit code 2 and an intact a
 
 ## M5 — SharePoint
 
-- `getAllSites` with default exclusion of system sites (`contentTypeHub`, `search`,
-  root site configurable) plus user exclusions
-- Per-library delta, path resolution via the index, quickXorHash change detection
-- Lists (non-document) exported as JSON per run
-- OneDrive optional (off by default)
+- `OPV_SITES`: `all` (`getAllSites`) or a list of addresses, plus `OPV_SITE_EXCLUDE`. The root
+  site is included; `contentTypeHub`, `search` and personal OneDrive sites are not
+- Per-library delta; the folder tree is kept next to the delta link, because Graph reports neither
+  paths nor the files of a renamed folder
+- Changes are recognised by quickXorHash; every download is checked with it. A file that still
+  differs after a second download is stored and marked `hash_verified: false`
+- Large files go directly to the data disk and continue after an interruption within a run
+- Notebooks, shortcuts and files marked as malware: a JSON note instead of content
 
 **Accept:** nested folders, Croatian file names, a 100+ MB file and a modified file
-(old version kept) all handled; second run downloads nothing.
+(old version kept) all handled; second run downloads nothing; renamed and moved files change
+only their path; deleted files and folders are recorded as deleted.
 
 ## M5b — SharePoint lists
 
@@ -116,6 +120,8 @@ low space and an I/O error at any point all end with exit code 2 and an intact a
 ## Later
 
 - To Do tasks as JSON (feature `todo`, off by default). Needs `Tasks.Read.All`.
+- OneDrive: a feature `onedrive`, off by default, for selected users. It can use the library code of
+  M5 and, by the documentation, the same permission.
 - After M5: optional feature `sizing` (off by default) with the command `opv estimate`,
   which estimates the backup size from Graph usage reports. Needs `Reports.Read.All`.
 

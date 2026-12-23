@@ -1,5 +1,6 @@
 """What Microsoft Graph says about one item of a document library."""
 
+import sys
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
@@ -23,16 +24,22 @@ class DriveItem:
     is_container: bool = False  # other items can have it as their parent
     size: int = 0
     hash: str | None = None
-    version: str = ""
+    mark: str = ""  # tells versions apart if there is no hash
     modified: datetime | None = None
-    link: str = ""
+    link: str = ""  # not kept for files
     target: str = ""  # for shortcuts: what they point to
+
+    @property
+    def version(self) -> str:
+        """Changes when the content changes."""
+        return f"{self.hash or self.mark}:{self.size}" if self.kind == "file" else self.mark
 
 
 def read_item(data: dict[str, Any]) -> DriveItem:
     """Read an answer of Graph."""
     id = data["id"]
     parent = (data.get("parentReference") or {}).get("id")
+    parent = sys.intern(parent) if parent else None  # one copy for all files of a folder
     if "root" in data:
         return DriveItem(id, "folder", is_container=True)
     if "deleted" in data:
@@ -62,5 +69,5 @@ def read_item(data: dict[str, Any]) -> DriveItem:
     if not hash and size == 0:
         hash = EMPTY
     # Without a hash, any change of the file or its columns counts as new content.
-    mark = hash or f"etag:{data.get('eTag') or data.get('lastModifiedDateTime')}"
-    return DriveItem(id, "file", name, parent, False, size, hash, f"{mark}:{size}", modified, link)
+    mark = "" if hash else f"etag:{data.get('eTag') or data.get('lastModifiedDateTime')}"
+    return DriveItem(id, "file", name, parent, False, size, hash, mark, modified)

@@ -173,7 +173,7 @@ def test_wrong_ranges_are_not_used(server: FileServer, client: GraphClient) -> N
         Reply(body=CONTENT, cut_after=1000),
         Reply(206, body=b"xx", headers={"Content-Range": "bytes 1001-1002/10043"}),
         Reply(body=CONTENT, cut_after=1000),
-        Reply(206, body=b"xx"),
+        Reply(206, body=CONTENT),
         Reply(body=CONTENT, cut_after=1000),
         Reply(206, body=CONTENT[900:1100], headers={"Content-Range": "bytes 900-1099/10043"}),
     ]

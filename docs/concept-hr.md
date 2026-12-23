@@ -206,7 +206,7 @@ Svako noćno pokretanje dohvaća samo promjene od prethodnog. Prvo pokretanje sk
 2. Prijavi se certifikatom i provjeri rok certifikata (upozorenje 30 dana prije isteka).
 3. **Mail:** za svaki mailbox (paralelno, zadano 4) prođe mape i delta upitom dobije nove poruke. Indeks kaže što već postoji, bez čitanja diska. Nove poruke se spremaju kao `.eml` u `store/` i bilježe u manifestu i `runs/`.
 4. **Kalendar i kontakti:** pun popis u svakom pokretanju, a sprema se samo novo i promijenjeno: JSON i iz njega izveden `.ics` ili `.vcf`. Serija događaja je jedna datoteka s iznimkama i otkazanim terminima. Zadaci (To Do) dolaze kasnije.
-5. **SharePoint:** popis svih siteova (osim isključenih), za svaku biblioteku delta upit, promjena se prepoznaje po quickXorHashu iz Grapha. Nova verzija ide u `store/` kao nova datoteka, a prethodna ostaje netaknuta.
+5. **SharePoint:** popis svih siteova (osim isključenih), za svaku biblioteku delta upit, promjena se prepoznaje po quickXorHashu iz Grapha. Nova verzija ide u `store/` kao nova datoteka, a prethodna ostaje netaknuta. Datoteka čiji se hash ni nakon drugog preuzimanja ne poklapa svejedno se sprema, uz oznaku `hash_verified: false`.
 6. **Liste:** izvoz u JSON.
 7. Delta oznaka pomiče se samo ako je sve uspjelo, inače se idući put pokuša ponovno.
 8. Zapis u tablicu `runs`, kopija indeksa u `index-backup/`, obavijest o grešci (mail ili webhook).

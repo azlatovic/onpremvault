@@ -85,6 +85,19 @@ new, and ends with a summary per mailbox. The exit code is 0 if everything worke
 finished with errors and 2 if there is no finished run. If it is interrupted, the next one
 continues with what is already stored. In-Place Archive mailboxes are not backed up yet.
 
+It also backs up the document libraries of the SharePoint sites in `OPV_SITES` (`all`, or a comma
+list of site addresses) except those in `OPV_SITE_EXCLUDE`, with a summary per site. For mail or
+SharePoint alone, list the features in `OPV_FEATURES`, for example `sharepoint` or
+`mail,calendar,contacts,users`.
+
+- The root site is included. Content type hub, search center and personal OneDrive sites are not.
+- Each download is checked with the hash that SharePoint reports. SharePoint is known to change
+  some Office files by itself, so that their hash never matches. Such a file is downloaded twice,
+  stored anyway and marked with `hash_verified: false`; the summary counts it as "not verified".
+- OneNote notebooks, shortcuts to other libraries and files that Microsoft marks as malware have no
+  content to download. A small JSON file describes each of them ("no content" in the summary).
+- Not backed up yet: SharePoint lists, versions from before the first backup, pages, permissions.
+
 Deleting a mail in Outlook moves it to Deleted Items, which is backed up like any other
 folder. It is recorded as deleted once it is gone from there too.
 

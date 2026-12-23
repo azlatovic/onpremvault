@@ -71,6 +71,7 @@ class FakeDrive:
     page: int = 100
     repeat: bool = False  # report an old state of every item first
     outdated: set[str] = field(default_factory=set)  # reported as deleted although they exist
+    old_states: list[Json] = field(default_factory=list)  # reported although no longer true
 
     def __post_init__(self) -> None:
         self.root = f"{self.id}-root"
@@ -135,6 +136,7 @@ class FakeSite:
     drives: dict[str, FakeDrive] = field(default_factory=dict)
     subsites: list["FakeSite"] = field(default_factory=list)
     personal: bool = False
+    unlisted: set[str] = field(default_factory=set)  # libraries that exist but are not listed
     host: str = HOST
 
     def drive(self, id: str, name: str = "Documents", **options: Any) -> FakeDrive:  # noqa: ANN401
@@ -218,7 +220,8 @@ class FakeSharePoint:
             case ["sites", id, "sites"]:
                 return self._page([sub.to_json() for sub in self._find(id).subsites], request)
             case ["sites", id, "drives"]:
-                drives = self._find(id).drives.values()
+                site = self._find(id)
+                drives = [d for d in site.drives.values() if d.id not in site.unlisted]
                 return self._page([{"id": d.id, "name": d.name} for d in drives], request)
             case ["sites", *rest]:
                 host, _, where = "/".join(rest).partition(":")
@@ -264,6 +267,7 @@ class FakeSharePoint:
             ]
         else:
             items = [item.to_json() for item in list(drive.items.values())]
+        items = [*drive.old_states, *items]
         if drive.repeat:
             old = [{**item, "name": "old name"} for item in items if "root" not in item]
             items = [*old, *items]
