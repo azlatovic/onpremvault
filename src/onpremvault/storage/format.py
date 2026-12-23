@@ -104,6 +104,10 @@ class RunInfo:
     changes_sha256: str
     tool: str = __version__
     format: int = FORMAT
+    # Whose run it is; only needed if install.json is lost. Runs before 2026-12-23 lack them.
+    # The index does not keep them, so they do not count when runs are compared.
+    tenant_id: str | None = field(default=None, compare=False)
+    archive_id: str | None = field(default=None, compare=False)
 
     def to_json(self) -> bytes:
         return json.dumps(asdict(self), indent=2).encode() + b"\n"
@@ -136,7 +140,8 @@ def read_run_info(folder: Path) -> RunInfo:
     try:
         data = json.loads(path.read_bytes())
         _check_format(data, path)
-        info = RunInfo(**{f.name: data[f.name] for f in fields(RunInfo)})
+        known = {f.name: data[f.name] for f in fields(RunInfo) if f.compare}
+        info = RunInfo(**known, tenant_id=data.get("tenant_id"), archive_id=data.get("archive_id"))
     except (OSError, ValueError, KeyError, TypeError) as error:
         raise_if_unreadable(error)
         raise DamagedFile(f"cannot read {path}: {error!r}") from error

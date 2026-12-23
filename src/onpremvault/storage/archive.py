@@ -194,6 +194,7 @@ class Archive:
                 started=started,
                 clock=self._clock,
                 links=self._links,
+                guard=self._guard,
                 check_space=self._check_space,
                 before_end=lambda: self._check_archive(tenant=True),
                 on_finished=self._after_run,

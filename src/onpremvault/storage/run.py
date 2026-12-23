@@ -27,6 +27,7 @@ from onpremvault.storage.format import (
     read_changes,
     utc_text,
 )
+from onpremvault.storage.guard import Guard
 from onpremvault.storage.index import Index
 from onpremvault.storage.names import safe_path
 from onpremvault.storage.writer import Batch
@@ -77,6 +78,7 @@ class Run:
         started: datetime,
         clock: Callable[[], datetime],
         links: bool,
+        guard: Guard,
         check_space: Callable[[], None],
         before_end: Callable[[], None],
         on_finished: Callable[[RunInfo], str | None],
@@ -89,6 +91,7 @@ class Run:
         self._started = started
         self._clock = clock
         self._links = links
+        self._guard = guard
         self._before_end = before_end
         self._on_finished = on_finished
         self._lock = threading.RLock()
@@ -227,6 +230,8 @@ class Run:
                 errors=self._errors,
                 changes_lines=self._lines,
                 changes_sha256=self._digest.hexdigest(),
+                tenant_id=self._guard.tenant_id,
+                archive_id=self._guard.archive_id,
                 **self._index.new_counts(),
             )
             self._disk.write_atomic(

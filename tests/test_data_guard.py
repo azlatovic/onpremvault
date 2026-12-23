@@ -214,7 +214,7 @@ def test_init_existing(
     assert "--existing" in capsys.readouterr().err
     assert snapshot(archive.data) == before
 
-    assert init(monkeypatch, capsys, "--existing") != old_id
+    assert init(monkeypatch, capsys, "--existing") == old_id  # from run.json
 
     after = snapshot(archive.data)
     changed = {name for name in before | after if before.get(name) != after.get(name)}
@@ -223,6 +223,73 @@ def test_init_existing(
     assert main(["backup"]) == 0
     assert archive.downloads() == []
     assert main(["reindex"]) == 0
+
+
+def forget_ids(run: Path) -> None:
+    """Make a run look like those from before the IDs were recorded."""
+    edit(run / "run.json", tenant_id=None, archive_id=None)
+
+
+def test_runs_name_their_archive(archive: Setup) -> None:
+    [run] = archive.data.glob("runs/*/run.json")
+    content = json.loads(run.read_text())
+    assert content["archive_id"] == os.environ["OPV_ARCHIVE_ID"]
+    assert (content["tenant_id"], content["format"]) == ("tenant", 2)
+
+
+def test_runs_without_ids_are_accepted(
+    archive: Setup, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The index was built when the IDs were there, and must not notice the difference."""
+    old_id = os.environ["OPV_ARCHIVE_ID"]
+    [old] = (archive.data / "runs").iterdir()
+    forget_ids(old)
+    for command in ("gc --delete", "reindex", "backup"):
+        assert main(WRITING[command]) == 0
+    assert archive.downloads() == []
+
+    # The newest run has the ID, the older one does not.
+    install_file(archive).unlink()
+    assert init(monkeypatch, capsys, "--existing") == old_id
+
+    # No run has one: a new ID.
+    for run in (archive.data / "runs").iterdir():
+        forget_ids(run)
+    install_file(archive).unlink()
+    assert init(monkeypatch, capsys, "--existing") != old_id
+    assert main(["backup"]) == 0
+
+
+def test_newest_recorded_id_is_restored(
+    archive: Setup, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert main(["backup"]) == 0
+    assert main(["backup"]) == 0
+    first, second, third = sorted((archive.data / "runs").iterdir())
+    edit(first / "run.json", archive_id="first")
+    edit(second / "run.json", archive_id="second")
+    edit(third / "run.json", archive_id="third")
+    install_file(archive).unlink()
+    (third / "run.json").rename(archive.data.parent / "run.json")  # now it is unfinished
+
+    assert init(monkeypatch, capsys, "--existing") == "second"
+
+
+def test_lost_system_folder(
+    archive: Setup, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    old_id = os.environ["OPV_ARCHIVE_ID"]
+    (archive.data / ".system").rename(archive.data.parent / "lost")
+    before = snapshot(archive.data)
+    monkeypatch.setenv("OPV_TENANT_ID", "other")
+    assert main(["init", "--existing"]) == 2
+    assert "OPV_TENANT_ID" in capsys.readouterr().err
+    assert snapshot(archive.data) == before
+
+    monkeypatch.setenv("OPV_TENANT_ID", "tenant")
+    assert init(monkeypatch, capsys, "--existing") == old_id
+    assert main(["backup"]) == 0
+    assert archive.downloads() == []
 
 
 @pytest.mark.parametrize("content", ["empty", "unrelated", "no store", "no runs", "unfinished"])

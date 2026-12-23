@@ -4,7 +4,7 @@ import json
 import sqlite3
 from collections.abc import Iterable, Iterator
 from contextlib import closing
-from dataclasses import astuple, fields
+from dataclasses import fields
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -20,7 +20,7 @@ _ENTRY_MARKS = ", ".join("?" for _ in ENTRY_FIELDS)
 _ENTRY_SCHEMA = ", ".join(
     f"{name} {'INTEGER' if name == 'size' else 'TEXT'} NOT NULL" for name in ENTRY_FIELDS
 )
-_RUN_FIELDS = tuple(f.name for f in fields(RunInfo))
+_RUN_FIELDS = tuple(f.name for f in fields(RunInfo) if f.compare)
 
 # items      state of every item over time
 # contents   every content ever recorded in a change list, also of unfinished runs
@@ -173,7 +173,10 @@ class Index:
 
     def _add_run(self, info: RunInfo) -> None:
         marks = ", ".join("?" for _ in _RUN_FIELDS)
-        self._db.execute(f"INSERT OR REPLACE INTO runs VALUES ({marks})", astuple(info))
+        self._db.execute(
+            f"INSERT OR REPLACE INTO runs VALUES ({marks})",
+            [getattr(info, name) for name in _RUN_FIELDS],
+        )
 
     def _set_item(self, entry: Entry, run: str) -> None:
         self._close_item(entry.key, run)

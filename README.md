@@ -65,7 +65,8 @@ the archive. It needs an archive, so create one first:
 
 ```bash
 opv init             # in the empty folder OPV_DATA_DIR; prints OPV_ARCHIVE_ID for .env
-opv init --existing  # for an archive that has no ID yet, or has lost .system/install.json
+opv init --existing  # for an archive that has no ID yet, or has lost .system/install.json;
+                     # restores the ID if a finished run records it
 ```
 
 `opv` never writes to any other place. `backup`, `gc` and `reindex` stop with exit code 2 if:

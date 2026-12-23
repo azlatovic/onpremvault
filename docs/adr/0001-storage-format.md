@@ -73,8 +73,13 @@ A small file, written atomically when the run finishes and kept forever:
 {"format": 2, "tool": "0.1.0", "run": "2026-12-22_0030",
  "started": "2026-12-22T00:30:00Z", "finished": "2026-12-22T00:41:12Z",
  "items": 48210, "added": 112, "changed": 9, "deleted": 3, "errors": 0,
- "changes_lines": 124, "changes_sha256": "5feceb66ffc8..."}
+ "changes_lines": 124, "changes_sha256": "5feceb66ffc8...",
+ "tenant_id": "11111111-...", "archive_id": "22222222-..."}
 ```
+
+- `tenant_id` and `archive_id` say whose run it is, so an archive that has lost `.system/` can
+  still be matched to its customer. Runs from before these fields were added lack them, which is
+  valid. They are additional fields, so the format version stays 2.
 
 The last two fields reveal a damaged or shortened `changes.jsonl`, which has no checksum of
 its own.
@@ -240,7 +245,7 @@ automatically and asks for confirmation unless `--yes` is given.
 - One generic table `items` holds the manifest fields plus `valid_from_run` and
   `valid_to_run`. `valid_to_run` is the first run in which the row no longer applies, or
   NULL. An item is in run R if `valid_from_run <= R` and `valid_to_run` is NULL or `> R`.
-- `runs` holds the contents of each `run.json`. `delta` holds the delta links and similar
+- `runs` holds the contents of each `run.json`, except the two IDs. `delta` holds the delta links and similar
   bookmarks of the caller, such as a note that was already shown. A scratch table holds the
   changes of the current run and is not part of the state.
 - `contents` lists every content recorded in any change list, also of unfinished runs. It
@@ -272,9 +277,10 @@ would look like a success. So an archive has an identity:
 - `backup`, `gc --delete` and `reindex` also refuse if `tenant_id` differs from `OPV_TENANT_ID`:
   the disk belongs to another customer.
 - Only `opv init` creates an archive, and only in an empty folder. No other command does.
-- `opv init --existing` gives an ID to an archive that has none. If `install.json` is lost, it
-  requires `store/` and at least one finished run, and refuses if a tenant ID recorded in a
-  `run.json` or in `settings.json` is not `OPV_TENANT_ID`. `run.json` has no tenant ID today.
+- `opv init --existing` gives an ID to an archive that has none in `install.json`: the
+  `archive_id` of the newest finished run that records one, otherwise a new one. If
+  `install.json` is lost, it requires `store/` and at least one finished run, and refuses if a
+  tenant ID recorded in any `run.json` or in `settings.json` is not `OPV_TENANT_ID`.
 - A run checks the ID again just before it writes `run.json`.
 - `archive_id` is an additional field, so the format version stays 2. Archives from before it
   need `opv init --existing` once; nothing else in them changes.

@@ -4,6 +4,7 @@ import json
 import logging
 import uuid
 from collections.abc import Iterator
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -13,6 +14,7 @@ from onpremvault.storage.errors import ArchiveError, DamagedFile
 from onpremvault.storage.format import (
     FORMAT,
     RUN_FILE,
+    RunInfo,
     is_finished,
     list_runs,
     read_run_info,
@@ -46,8 +48,9 @@ def create_archive(
 ) -> str:
     """Create an archive in an empty folder and return its new ID.
 
-    With ``existing``, give an ID to an archive that has none; only ``install.json`` changes.
-    The ID in ``guard`` is not used.
+    With ``existing``, restore or add the ID of an archive that has none in ``install.json``;
+    only that file changes. The ID is new only if no finished run records one. The ID in
+    ``guard`` is not used.
     """
     disk = disk or Disk()
     tenant_id = guard.tenant_id
@@ -67,7 +70,7 @@ def create_archive(
         marker = _check_folder(data, tenant_id, existing)  # nobody else can change it now
         for warning in check_disk(data, guard, disk, need_space=True).warnings:
             log.warning("%s", warning)
-        archive_id = str(uuid.uuid4())
+        archive_id = (_recorded_id(data) if existing else None) or str(uuid.uuid4())
         new = {
             "format": FORMAT,
             "tool": __version__,
@@ -124,14 +127,11 @@ def _check_runs(data: Path, tenant_id: str | None) -> None:
             f"{data} is not an archive: it needs {INSTALL_FILE}, or store/ and runs/ with at "
             "least one finished run. Is the right disk mounted?"
         )
-    for path, name in (
-        *((runs / run_id / RUN_FILE, "tenant_id") for run_id in _valid_runs(runs)),
-        (data / SETTINGS_FILE, "OPV_TENANT_ID"),
-    ):
-        try:
-            found = json.loads(path.read_bytes()).get(name)
-        except (FileNotFoundError, ValueError, AttributeError):
-            continue
+    recorded = {runs / info.run / RUN_FILE: info.tenant_id for info in _valid_runs(runs)}
+    with suppress(FileNotFoundError, ValueError, AttributeError):
+        settings = data / SETTINGS_FILE
+        recorded[settings] = json.loads(settings.read_bytes()).get("OPV_TENANT_ID")
+    for path, found in recorded.items():
         if found and not same_tenant(found, tenant_id):
             raise ArchiveError(
                 f"{path} belongs to tenant {found}, but OPV_TENANT_ID is "
@@ -139,10 +139,15 @@ def _check_runs(data: Path, tenant_id: str | None) -> None:
             )
 
 
-def _valid_runs(runs: Path) -> Iterator[str]:
+def _recorded_id(data: Path) -> str | None:
+    """Return the archive ID in the newest finished run that has one."""
+    ids = [info.archive_id for info in _valid_runs(data / "runs") if info.archive_id]
+    return ids[-1] if ids else None
+
+
+def _valid_runs(runs: Path) -> Iterator[RunInfo]:
+    """Yield the finished runs with a readable ``run.json``, oldest first."""
     for run_id in list_runs(runs):
-        try:
-            if is_finished(runs / run_id) and read_run_info(runs / run_id):
-                yield run_id
-        except DamagedFile:
-            continue
+        with suppress(DamagedFile):
+            if is_finished(runs / run_id):
+                yield read_run_info(runs / run_id)
