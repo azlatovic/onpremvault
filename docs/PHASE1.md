@@ -96,6 +96,11 @@ low space and an I/O error at any point all end with exit code 2 and an intact a
 **Accept:** nested folders, Croatian file names, a 100+ MB file and a modified file
 (old version kept) all handled; second run downloads nothing.
 
+## M5b — SharePoint lists
+
+- Lists that are not document libraries, exported as JSON. A separate milestone right after M5,
+  because lists need their own change tracking, column handling and file layout (ADR first).
+
 ## M6 — Running it
 
 - Config: one file in `/config` + environment variables; validation with clear errors.

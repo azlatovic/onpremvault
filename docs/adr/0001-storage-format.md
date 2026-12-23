@@ -95,11 +95,11 @@ Gzip-compressed JSON Lines in UTF-8. The first line is the header:
 Then one line per item that exists in Microsoft 365, sorted by `key` (wrapped here):
 
 ```json
-{"key": "sharepoint:<drive id>:<item id>", "scope": "sharepoint:<drive id>", "kind": "file",
- "path": "sharepoint/Sales/Documents/Plan.docx",
- "store": "sharepoint/Sales/Documents/Plan.2026-12-22_0030.9f86d081884c.docx",
+{"key": "sp:<drive id>:<item id>", "scope": "sp:<site id>:<drive id>", "kind": "file",
+ "path": "sharepoint/sites_Sales/Documents/Plan.docx",
+ "store": "sharepoint/sites_Sales/Documents/Plan.2026-12-22_0030.9f86d081884c.docx",
  "sha256": "9f86d081884c...", "size": 18211, "modified": "2026-12-20T09:14:00Z",
- "source_version": "<eTag or similar>", "meta": {}}
+ "source_version": "<hash, eTag or similar>", "meta": {}}
 ```
 
 | Field | Meaning |
@@ -112,6 +112,22 @@ Then one line per item that exists in Microsoft 365, sorted by `key` (wrapped he
 | `meta` | Free-form data from the caller, such as original names, sender, subject |
 
 `items` in the header and the gzip checksum reveal a truncated or damaged manifest.
+
+Three optional fields in `meta` describe the stored bytes and not the item, so they stay with the
+content when it is used again without a download, for example after a move:
+
+- `hash_verified: false`: the content was stored although it could not be confirmed with the hash
+  that the source reports. SharePoint is known to do this with some Office files, and a file must
+  never be left out of the backup for that reason. The field is absent for all other content.
+- `hash_graph`: the quickXorHash that Microsoft Graph reported, or null if it reported none.
+- `hash_computed`: the quickXorHash of the bytes that were received and stored.
+
+`sha256` always describes the stored bytes, so these files can be checked like all others.
+
+An item of kind `placeholder` stands for something without content that can be downloaded, such as
+a OneNote notebook. Its content is a small JSON file that says what was there.
+
+These are additional fields and values, so the format version stays 2.
 
 ### Finding content
 
@@ -137,7 +153,7 @@ record's `sha256`, however old the record is.
 ### Writing content
 
 Each item is streamed into a temporary file `.tmp-<random>` in its target folder while its
-SHA-256 is computed. If the item already has stored content with the same SHA-256, also from an
+SHA-256 is computed. Several files can be received at the same time; they are added one by one. If the item already has stored content with the same SHA-256, also from an
 earlier version, that is used and the temporary file is discarded. Otherwise it gets its
 modification time, mode 0444 and a new name, and joins the current batch.
 
@@ -182,7 +198,7 @@ A crash loses at most the batch in progress, which the next run downloads again.
   journal. The next run reads the change lists of unfinished runs newer than the last
   finished one, ignoring an incomplete last line. If the caller reports the same key and
   `source_version`, the stored content is used without a download. This solves problem 2.
-- Content of unfinished runs stays in `store/` even if it is not reused. Only `.tmp-*` files
+- Content of unfinished runs stays in `store/` even if it is not reused. Only our own `.tmp-*` files
   are removed, at the start of the first run after an interruption.
 - Content stored earlier for the same key and `source_version`, also before a deletion, is
   reused the same way. If a mail's new folder fails in the run that reports its removal from
@@ -249,7 +265,8 @@ automatically and asks for confirmation unless `--yes` is given.
   bookmarks of the caller, such as a note that was already shown. A scratch table holds the
   changes of the current run and is not part of the state.
 - `contents` lists every content recorded in any change list, also of unfinished runs. It
-  finds content to reuse and tells which paths are taken. It is rebuilt like `items`.
+  finds content to reuse and tells which paths are taken. `content_meta` holds the fields that
+  belong to a content. Both are rebuilt like `items`.
 - If the newest indexed run is missing on disk, for example because `/data` is not mounted,
   the index is left alone and the command stops with an error.
 - The live index and `reindex` use the same function, "apply the change list of a finished

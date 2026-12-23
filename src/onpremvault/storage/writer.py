@@ -14,7 +14,6 @@ from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import BinaryIO
 
 from onpremvault.storage.disk import READ_ONLY, Disk
 from onpremvault.storage.errors import ArchiveError
@@ -24,16 +23,48 @@ from onpremvault.storage.names import TEMP_PREFIX, version_path, with_suffix
 
 BATCH_ITEMS = 200
 BATCH_SECONDS = 2.0
-CHUNK_SIZE = 1 << 20
 
 
-@dataclass(frozen=True)
-class Temporary:
-    """Content received but not yet part of the archive."""
+class Incoming:
+    """Content that is being received into a temporary file next to its future place.
 
-    path: Path
-    sha256: str
-    size: int
+    Used by one thread at a time. It becomes part of the archive with ``Run.add``; otherwise it
+    must be given to ``Run.discard``.
+    """
+
+    def __init__(self, disk: Disk, path: Path, expected: int) -> None:
+        self.path = path
+        self.expected = expected  # bytes, as announced by the source; 0 if unknown
+        self.size = 0
+        self._digest = hashlib.sha256()
+        self._file = disk.create(path, READ_ONLY)
+
+    @property
+    def sha256(self) -> str:
+        return self._digest.hexdigest()
+
+    def write(self, chunk: bytes) -> None:
+        self._file.write(chunk)
+        self._digest.update(chunk)
+        self.size += len(chunk)
+
+    def restart(self) -> None:
+        """Forget what was received so far."""
+        self._file.seek(0)
+        self._file.truncate()
+        self._digest = hashlib.sha256()
+        self.size = 0
+
+    def close(self, modified: datetime) -> None:
+        self._file.close()
+        os.utime(self.path, (modified.timestamp(), modified.timestamp()))
+
+    def discard(self) -> None:
+        """Remove the temporary file, as far as the disk still allows it."""
+        with suppress(OSError):  # the error that led here matters
+            self._file.close()
+        with suppress(OSError):
+            self.path.unlink(missing_ok=True)
 
 
 @dataclass(frozen=True)
@@ -46,7 +77,7 @@ class Batch:
     """Collects changes and makes them durable together.
 
     ``record`` receives the changes once their content is durable, and must append them to
-    the change list. All methods except ``receive`` need the archive's thread lock.
+    the change list. All methods need the archive's thread lock.
     """
 
     def __init__(
@@ -86,24 +117,12 @@ class Batch:
         self._folders.update(self._disk.make_folder(self._store / folder, self._store))
         return folder + path.rpartition("/")[2]
 
-    def receive(self, path: str, stream: BinaryIO, modified: datetime) -> Temporary:
-        """Write a stream to a temporary file next to ``path``. Needs no lock."""
+    def receive(self, path: str, expected: int) -> Incoming:
+        """Create a temporary file next to ``path``, whose folder was prepared."""
         temporary = (self._store / path).with_name(TEMP_PREFIX + secrets.token_hex(8))
-        digest, size = hashlib.sha256(), 0
-        try:
-            with self._disk.create(temporary, READ_ONLY) as file:
-                while chunk := stream.read(CHUNK_SIZE):
-                    file.write(chunk)
-                    digest.update(chunk)
-                    size += len(chunk)
-            os.utime(temporary, (modified.timestamp(), modified.timestamp()))
-        except Exception:
-            with suppress(OSError):  # the first error matters
-                temporary.unlink(missing_ok=True)
-            raise
-        return Temporary(temporary, digest.hexdigest(), size)
+        return Incoming(self._disk, temporary, expected)
 
-    def place_for(self, key: str, path: str, content: Temporary) -> tuple[str, bool]:
+    def place_for(self, key: str, path: str, content: Incoming) -> tuple[str, bool]:
         """Choose where content goes; the second value tells whether it is already there.
 
         A place that is recorded for other content, or taken by anything else, is never used.

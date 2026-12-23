@@ -10,7 +10,14 @@ from typing import Any, NamedTuple
 
 from onpremvault.storage.disk import FOLDER_MODE
 from onpremvault.storage.errors import ArchiveError, DamagedFile
-from onpremvault.storage.format import ENTRY_FIELDS, Change, Entry, RunInfo
+from onpremvault.storage.format import (
+    CONTENT_META,
+    ENTRY_FIELDS,
+    PLACEHOLDER,
+    Change,
+    Entry,
+    RunInfo,
+)
 
 SCHEMA_VERSION = 2
 FILE_NAME = "index.sqlite"
@@ -40,9 +47,11 @@ CREATE TABLE delta (name TEXT PRIMARY KEY, link TEXT NOT NULL);
 PRAGMA user_version = {SCHEMA_VERSION};
 """
 
-# Created whenever it is missing, so that an existing index does not have to be rebuilt.
-_SCOPE_INDEX = """
-CREATE INDEX IF NOT EXISTS items_scope ON items (scope, key) WHERE valid_to_run IS NULL
+# Created whenever they are missing, so that an existing index does not have to be rebuilt.
+# content_meta has the CONTENT_META fields of contents that have any.
+_LATER = """
+CREATE INDEX IF NOT EXISTS items_scope ON items (scope, key) WHERE valid_to_run IS NULL;
+CREATE TABLE IF NOT EXISTS content_meta (store TEXT PRIMARY KEY, meta TEXT NOT NULL);
 """
 
 # State of the run in progress; temporary tables vanish with the connection.
@@ -97,7 +106,7 @@ class Index:
         self._db.execute("PRAGMA synchronous = NORMAL")
         if self._db.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
             self._recreate()
-        self._db.execute(_SCOPE_INDEX)
+        self._db.executescript(_LATER)
         self._db.executescript(_SCRATCH)
 
     def close(self) -> None:
@@ -116,7 +125,7 @@ class Index:
 
     def clear(self) -> None:
         """Remove everything, inside the current transaction."""
-        for table in ("items", "contents", "loaded", "runs", "delta"):
+        for table in ("items", "contents", "content_meta", "loaded", "runs", "delta"):
             self._db.execute(f"DELETE FROM {table}")
 
     def backup(self, target: Path) -> None:
@@ -195,10 +204,21 @@ class Index:
     # --- contents
 
     def add_content(self, entry: Entry) -> None:
-        self._db.execute(
+        cursor = self._db.execute(
             "INSERT OR IGNORE INTO contents VALUES (?, ?, ?, ?, ?)",
             (entry.store, entry.sha256, entry.size, entry.key, entry.source_version),
         )
+        about = {name: entry.meta[name] for name in CONTENT_META if name in entry.meta}
+        if about and cursor.rowcount == 1:
+            self._db.execute(
+                "INSERT OR REPLACE INTO content_meta VALUES (?, ?)",
+                (entry.store, json.dumps(about)),
+            )
+
+    def content_meta(self, store: str) -> dict[str, Any]:
+        """Return what was recorded about the content at one place."""
+        text = self._value("SELECT meta FROM content_meta WHERE store = ?", store)
+        return json.loads(text) if text else {}
 
     def is_loaded(self, run: str) -> bool:
         return self._value("SELECT 1 FROM loaded WHERE run = ?", run) is not None
@@ -246,12 +266,16 @@ class Index:
         )
         return [row[0] for row in rows]
 
-    def scope_sizes(self) -> dict[str, tuple[int, int]]:
-        """Return the number of current items and their size, by scope."""
+    def scope_totals(self) -> dict[str, dict[str, int]]:
+        """Count the current items by scope, with their size and what is special about them."""
         rows = self._db.execute(
-            "SELECT scope, count(*), sum(size) FROM items WHERE valid_to_run IS NULL GROUP BY scope"
+            "SELECT scope, count(*), sum(size),"
+            " coalesce(sum(json_extract(meta, '$.hash_verified') = 0), 0), sum(kind = ?)"
+            " FROM items WHERE valid_to_run IS NULL GROUP BY scope",
+            (PLACEHOLDER,),
         )
-        return {scope: (count, size) for scope, count, size in rows}
+        names = ("items", "size", "unverified", "placeholders")
+        return {scope: dict(zip(names, totals, strict=True)) for scope, *totals in rows}
 
     # --- the run in progress
 

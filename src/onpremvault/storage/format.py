@@ -26,6 +26,11 @@ ADDED = "added"
 
 RUN_ID = re.compile(r"\d{4}-\d{2}-\d{2}_\d{4}(-\d{2})?")
 
+# Fields of ``meta`` that describe the stored bytes and not the item. The caller sets them with
+# the content, and they stay with it when the content is used again without a download.
+CONTENT_META = ("hash_verified", "hash_graph", "hash_computed")
+PLACEHOLDER = "placeholder"  # the kind of items that describe something without content
+
 Operation = Literal["added", "changed", "deleted"]
 
 

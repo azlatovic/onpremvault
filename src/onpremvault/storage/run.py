@@ -6,17 +6,18 @@ import logging
 import threading
 from collections.abc import Callable, Iterator
 from contextlib import suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from itertools import batched
 from pathlib import Path
 from typing import BinaryIO
 
 from onpremvault.storage.disk import READ_ONLY, WRITABLE, Disk
-from onpremvault.storage.errors import ArchiveError, is_disk_failure
+from onpremvault.storage.errors import ArchiveError, NotEnoughSpace, is_disk_failure
 from onpremvault.storage.format import (
     ADDED,
     CHANGES,
+    CONTENT_META,
     MANIFEST,
     RUN_FILE,
     Change,
@@ -27,14 +28,15 @@ from onpremvault.storage.format import (
     read_changes,
     utc_text,
 )
-from onpremvault.storage.guard import Guard
+from onpremvault.storage.guard import Guard, size_text
 from onpremvault.storage.index import Index
 from onpremvault.storage.names import safe_path
-from onpremvault.storage.writer import Batch
+from onpremvault.storage.writer import Batch, Incoming
 
 log = logging.getLogger(__name__)
 
 PAGE = 1000
+CHUNK_SIZE = 1 << 20
 
 
 @dataclass
@@ -46,6 +48,8 @@ class ScopeSummary:
     added: int = 0
     changed: int = 0
     deleted: int = 0
+    unverified: int = 0  # current items whose content does not match the hash of the source
+    placeholders: int = 0  # current items that only describe something without content
 
 
 @dataclass(frozen=True)
@@ -100,6 +104,7 @@ class Run:
         self._lines = 0
         self._digest = hashlib.sha256()
         self._delta_links: dict[str, str] = {}
+        self._incoming: set[Incoming] = set()
         index.reset_scratch()
         disk.make_folder(self._folder, self._folder.parent)
         disk.sync_folder(self._folder.parent)
@@ -122,6 +127,7 @@ class Run:
                 known = self._index.with_source_version(item.key, item.source_version)
             if known:
                 store, sha256, size = known.store, known.sha256, known.size
+                about = known.meta
             else:
                 row = next(
                     (
@@ -134,27 +140,65 @@ class Run:
                 if row is None:
                     return False
                 store, sha256, size = row["store"], row["sha256"], row["size"]
-            self._add(item, store, sha256, size, None)
+                about = self._index.content_meta(store)
+            about = {name: about[name] for name in CONTENT_META if name in about}
+            self._add(replace(item, meta={**item.meta, **about}), store, sha256, size, None)
             return True
 
     def put_item(self, item: Item, stream: BinaryIO) -> None:
         """Store the content of an item."""
+        incoming = self.receive(item)
+        try:
+            while chunk := stream.read(CHUNK_SIZE):
+                incoming.write(chunk)
+        except Exception:
+            self.discard(incoming)
+            raise
+        self.add(item, incoming)
+
+    def receive(self, item: Item, size: int = 0) -> Incoming:
+        """Create a temporary file for the content of an item, to be written by any thread.
+
+        With a ``size``, raises ``NotEnoughSpace`` if the file would leave less than the minimum
+        of free space, also counting what other files are still going to need.
+        """
         with self._working():
+            shortage = self._shortage(size) if size else None
+            if shortage is None:
+                path = self._batch.prepare_folder(safe_path(item.path))
+                incoming = self._batch.receive(path, size)
+                self._incoming.add(incoming)
+                return incoming
+        raise NotEnoughSpace(shortage)
+
+    def add(self, item: Item, incoming: Incoming) -> None:
+        """Make received content the content of an item."""
+        with self._working():
+            incoming.close(item.modified)
+            self._incoming.discard(incoming)
             path = self._batch.prepare_folder(safe_path(item.path))
-        temporary = self._batch.receive(path, stream, item.modified)
-        with self._working():
             if self._batch.is_staged(item.key):
                 self._batch.commit()
-            store, stored = self._batch.place_for(item.key, path, temporary)
+            store, stored = self._batch.place_for(item.key, path, incoming)
             if stored:
-                self._disk.unlink(temporary.path)
+                self._disk.unlink(incoming.path)
             self._add(
-                item,
-                store,
-                temporary.sha256,
-                temporary.size,
-                None if stored else temporary.path,
+                item, store, incoming.sha256, incoming.size, None if stored else incoming.path
             )
+
+    def discard(self, incoming: Incoming) -> None:
+        """Remove content that was received only partly or is not needed. Never fails."""
+        incoming.discard()
+        with self._lock:
+            self._incoming.discard(incoming)
+
+    def find(self, key: str) -> Item | None:
+        """Return an item as it is after what this run did so far, or None."""
+        with self._working():
+            if self._batch.is_staged(key):
+                self._batch.commit()
+            entry = self._index.pending(key) or self._index.current(key)
+            return _item(entry) if entry else None
 
     def mark_present(self, key: str) -> None:
         """Note that an item still exists unchanged."""
@@ -206,7 +250,10 @@ class Run:
             key = page[-1].key
 
     def set_delta_link(self, name: str, link: str) -> None:
-        """Remember where the next run continues; saved only when this run finishes."""
+        """Remember where the next run continues; saved only when this run finishes.
+
+        The link can be any text the caller needs next time. It is lost in a ``reindex``.
+        """
         with self._working():
             self._delta_links[name] = link
 
@@ -247,7 +294,8 @@ class Run:
                 for name, link in self._delta_links.items():
                     self._index.set_delta_link(name, link)
             scopes = {
-                scope: ScopeSummary(*sizes) for scope, sizes in self._index.scope_sizes().items()
+                scope: ScopeSummary(**totals)
+                for scope, totals in self._index.scope_totals().items()
             }
             for scope, op, count in changes:
                 setattr(scopes.setdefault(scope, ScopeSummary()), op, count)
@@ -274,6 +322,20 @@ class Run:
 
     def _working(self) -> "_Working":
         return _Working(self)
+
+    def _shortage(self, size: int) -> str | None:
+        """Describe the problem if there is no room for another file of this size."""
+        free = self._disk.free_space(self._store)
+        if free is None:
+            return None
+        promised = sum(max(0, other.expected - other.size) for other in self._incoming)
+        if free - promised - size >= self._guard.free_min:
+            return None
+        return (
+            f"not enough space for a file of {size_text(size)}: {size_text(free)} free, "
+            f"{size_text(promised)} of that for files in progress, and "
+            f"OPV_FREE_MIN is {size_text(self._guard.free_min)}"
+        )
 
     def _add(self, item: Item, store: str, sha256: str, size: int, temporary: Path | None) -> None:
         """Add an item to the batch, unless nothing about it changed."""

@@ -64,6 +64,9 @@ reference/              old prototype, for reading only — do not import from i
 - Write tests first for storage logic (write-once, manifests, deletions, reindex).
 - Before finishing a task: `ruff check`, `ruff format --check`, `pytest` must pass.
 - Commit in small steps with clear messages; never commit `.env`, keys or test data.
+- Never put real addresses, tenant/client/archive IDs or domain names of a real tenant (also the
+  test tenant) into the repo, commit messages, issues or pull requests. Use `example.com`,
+  made-up IDs or a neutral description such as "the test tenant's mailbox".
 
 ## Development environment
 

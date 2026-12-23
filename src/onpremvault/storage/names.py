@@ -7,6 +7,7 @@ import unicodedata
 
 MAX_NAME_BYTES = 180
 TEMP_PREFIX = ".tmp-"
+TEMP_NAME = re.compile(r"\.tmp-[0-9a-f]{16}")  # what the writer really uses
 HASH_DIGITS = 12
 
 _FORBIDDEN = re.compile(r'[\\/:*?"<>|\x00-\x1f\x7f\ud800-\udfff]')
