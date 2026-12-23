@@ -54,8 +54,6 @@ def test_gc(data: Path, capsys: pytest.CaptureFixture[str]) -> None:
         "leftover\n1 unreferenced files, 3 bytes. Nothing was deleted.\n"
     )
     assert (data / "store/leftover").exists()
-    with pytest.raises(SystemExit):
-        main(["gc", "--delete"])
 
 
 def test_missing_data_folder(data: Path, capsys: pytest.CaptureFixture[str]) -> None:

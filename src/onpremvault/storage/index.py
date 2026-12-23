@@ -6,10 +6,10 @@ from collections.abc import Iterable, Iterator
 from contextlib import closing
 from dataclasses import astuple, fields
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from onpremvault.storage.disk import FOLDER_MODE
-from onpremvault.storage.errors import DamagedFile
+from onpremvault.storage.errors import ArchiveError, DamagedFile
 from onpremvault.storage.format import ENTRY_FIELDS, Change, Entry, RunInfo
 
 SCHEMA_VERSION = 1
@@ -48,6 +48,40 @@ CREATE TEMP TABLE seen (key TEXT PRIMARY KEY);
 CREATE TEMP TABLE candidates (key TEXT PRIMARY KEY);
 CREATE TEMP TABLE complete (scope TEXT PRIMARY KEY);
 """
+
+
+class Content(NamedTuple):
+    """A stored content, without the name that identifies it."""
+
+    store: str
+    sha256: str
+    size: int
+
+
+def read_known(folder: Path) -> tuple[dict[str, RunInfo], dict[str, Content]] | None:
+    """Read the finished runs and all contents from an index, or None if there is none.
+
+    Changes nothing: a missing or outdated index is not created or loaded again.
+    """
+    path = folder / FILE_NAME
+    if not path.exists():
+        return None
+    try:
+        with closing(sqlite3.connect(f"{path.absolute().as_uri()}?mode=ro", uri=True)) as db:
+            if db.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
+                raise ArchiveError(f"{path} has another version. Run 'opv reindex'.")
+            runs = [
+                RunInfo(*row) for row in db.execute(f"SELECT {', '.join(_RUN_FIELDS)} FROM runs")
+            ]
+            contents = {
+                version_store: Content(*values)
+                for version_store, *values in db.execute(
+                    "SELECT version_store, store, sha256, size FROM contents"
+                )
+            }
+    except sqlite3.Error as error:
+        raise ArchiveError(f"cannot read the index {path}: {error}") from error
+    return {info.run: info for info in runs}, contents
 
 
 class Index:

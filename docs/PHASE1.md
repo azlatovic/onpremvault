@@ -47,8 +47,8 @@ Format: `docs/adr/0001-storage-format.md`.
 - `opv view <date> <target-dir>`: materialise the state at a date (hardlinks or copies)
 - Run retention: daily 30, weekly 52, monthly forever; prunes manifests and
   `added/`; `run.json`, `changes.jsonl` and content are kept
-- `opv gc`: reports content that no manifest and no change list references (deleting it
-  with `--delete` is a separate pull request after M3)
+- `opv gc`: reports content that no manifest and no change list references; `--delete`
+  removes it after a confirmation and logs it in `.system/`
 - `.system/`: `install.json`, `config/`, last 7 index copies (SQLite online backup);
   never secrets
 
