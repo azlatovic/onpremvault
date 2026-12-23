@@ -15,7 +15,7 @@ from zoneinfo import ZoneInfo
 from icalendar import Alarm, Calendar, Event, Timezone, vCalAddress, vRecur, vText
 from icalendar.timezone.windows_to_olson import WINDOWS_TO_OLSON
 
-from onpremvault.mail.text import clean, parse_time
+from onpremvault.text import clean, parse_time
 
 Json = dict[str, Any]
 

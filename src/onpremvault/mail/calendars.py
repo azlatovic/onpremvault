@@ -9,8 +9,8 @@ from typing import Any
 from onpremvault.graph.client import GraphError
 from onpremvault.mail.ics import to_ics
 from onpremvault.mail.job import HEADERS, Listing, MailboxJob, without_annotations
-from onpremvault.mail.text import clean, file_name, folder_path, parse_time, url_id
 from onpremvault.storage import Item
+from onpremvault.text import clean, file_name, folder_path, parse_time, url_id
 
 log = logging.getLogger(__name__)
 

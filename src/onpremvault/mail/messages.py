@@ -8,8 +8,8 @@ from typing import Any
 
 from onpremvault.graph.client import DeltaRound, GraphError, ResyncRequired
 from onpremvault.mail.job import HEADERS, IMMUTABLE, Listing, MailboxJob, folder_tree
-from onpremvault.mail.text import clean, file_name, folder_path, parse_time, url_id
 from onpremvault.storage import Item
+from onpremvault.text import clean, file_name, folder_path, parse_time, url_id
 
 log = logging.getLogger(__name__)
 

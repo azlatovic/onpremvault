@@ -3,7 +3,7 @@
 from collections.abc import Iterable
 from typing import Any
 
-from onpremvault.mail.text import clean
+from onpremvault.text import clean
 
 
 def to_vcard(contact: dict[str, Any]) -> bytes:
