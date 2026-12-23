@@ -102,7 +102,7 @@ Povijest arhive vodi sam alat, ne datotečni sustav. Sadržaj se sprema jednom u
 │   └── gc-<vrijeme>.log            ← što je obrisao opv gc --delete
 ├── store/                          ← sadržaj: svaka verzija zapisana JEDNOM, nikad mijenjana
 │   ├── mail/<adresa>/<mapa>/<datum>_<predmet>_<hash>.eml
-│   ├── pim/<adresa>/calendar.ics, contacts.vcf (+ JSON)
+│   ├── pim/<adresa>/calendar/<kalendar>/…, contacts/<mapa>/…  (JSON + .ics/.vcf po stavci)
 │   ├── sharepoint/<site>/<biblioteka>/<putanja>/<ime>      (najnovija verzija)
 │   │   └── .versions/<ime>.<pokretanje>.<hash>.<ekst>     (starije verzije)
 │   └── sharepoint-lists/<site>/<lista>.json
@@ -203,7 +203,7 @@ Svako noćno pokretanje dohvaća samo promjene od prethodnog. Prvo pokretanje sk
 1. Učita postavke iz `/config`, zaključa pokretanje (dva istovremena nisu moguća) i otvori mapu `runs/<datum_vrijeme>/`.
 2. Prijavi se certifikatom i provjeri rok certifikata (upozorenje 30 dana prije isteka).
 3. **Mail:** za svaki mailbox (paralelno, zadano 4) prođe mape i delta upitom dobije nove poruke. Indeks kaže što već postoji, bez čitanja diska. Nove poruke se spremaju kao `.eml` u `store/` i bilježe u manifestu i `runs/`.
-4. **Kalendar, kontakti, zadaci:** puni izvoz u JSON.
+4. **Kalendar i kontakti:** pun popis u svakom pokretanju, a sprema se samo novo i promijenjeno: JSON i iz njega izveden `.ics` ili `.vcf`. Serija događaja je jedna datoteka s iznimkama i otkazanim terminima. Zadaci (To Do) dolaze kasnije.
 5. **SharePoint:** popis svih siteova (osim isključenih), za svaku biblioteku delta upit, promjena se prepoznaje po quickXorHashu iz Grapha. Nova verzija ide u `store/`, a prethodna se premješta u .versions/.
 6. **Liste:** izvoz u JSON.
 7. Delta oznaka pomiče se samo ako je sve uspjelo, inače se idući put pokuša ponovno.

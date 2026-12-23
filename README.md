@@ -62,6 +62,15 @@ opv check
 `opv check` shows the certificate's expiry date and whether the app registration has the
 Graph permissions that the enabled features (`OPV_FEATURES`) need.
 
+`opv backup` backs up mail, calendars and contacts of the mailboxes in `OPV_MAILBOXES` (`all`,
+or a comma list of addresses) except those in `OPV_MAILBOX_EXCLUDE`. It downloads only what is
+new, and ends with a summary per mailbox. The exit code is 0 if everything worked, 1 if it
+finished with errors and 2 if there is no finished run. If it is interrupted, the next one
+continues with what is already stored. In-Place Archive mailboxes are not backed up yet.
+
+Deleting a mail in Outlook moves it to Deleted Items, which is backed up like any other
+folder. It is recorded as deleted once it is gone from there too.
+
 Commands for an existing archive (`OPV_DATA_DIR`, `OPV_INDEX_DIR`):
 
 ```bash

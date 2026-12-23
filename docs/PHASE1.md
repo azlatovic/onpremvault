@@ -63,8 +63,9 @@ the index untouched.
 
 - Recursive mail folders, per-folder delta with `Prefer: IdType="ImmutableId"`
 - Download MIME (`/$value`) into `store/mail/...`; Croatian characters preserved
-- Calendars, contacts as JSON + `.ics`/`.vcf`; To Do only if `Tasks.Read.All` is granted
-- Mailbox list: explicit list, or `all` (needs `User.Read.All`) with exclusions
+- Calendars, contacts as JSON + `.ics`/`.vcf`, one file per event, series or contact
+- Mailbox list: explicit list or `all`, with exclusions (both need `User.Read.All`)
+- `opv backup`: one run, with a summary per mailbox
 
 **Accept:** test tenant mailbox `az@croatian.cloud` and shared mailboxes back up fully;
 a second run downloads nothing; a deleted mail is recorded as deleted.
@@ -93,6 +94,7 @@ a second run downloads nothing; a deleted mail is recorded as deleted.
 
 ## Later
 
+- To Do tasks as JSON (feature `todo`, off by default). Needs `Tasks.Read.All`.
 - After M5: optional feature `sizing` (off by default) with the command `opv estimate`,
   which estimates the backup size from Graph usage reports. Needs `Reports.Read.All`.
 
