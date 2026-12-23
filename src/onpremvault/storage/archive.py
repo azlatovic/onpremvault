@@ -21,7 +21,7 @@ from onpremvault.storage.format import (
     read_manifest,
     read_run_info,
 )
-from onpremvault.storage.gc import GarbageReport, find_garbage
+from onpremvault.storage.gc import DeletionResult, GarbageReport, delete_garbage, find_garbage
 from onpremvault.storage.index import Index
 from onpremvault.storage.lock import WriterLock
 from onpremvault.storage.names import TEMP_PREFIX
@@ -159,6 +159,14 @@ class Archive:
         """Report content that no manifest and no change list refers to."""
         with self._writing():
             return find_garbage(self._data)
+
+    def delete_garbage(self, report: GarbageReport) -> DeletionResult:
+        """Delete the files of a report that are still unreferenced, and log them.
+
+        Raises ``ArchiveError`` without deleting anything if the archive is not in order.
+        """
+        with self._writing():
+            return delete_garbage(self._disk, self._data, self._index_folder, report, self._clock())
 
     def reindex(self) -> ReindexReport:
         """Rebuild the index from ``runs/`` and check that all content exists."""

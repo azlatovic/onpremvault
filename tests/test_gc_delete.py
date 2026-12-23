@@ -25,8 +25,6 @@ from onpremvault.cli import main
 from onpremvault.storage import Archive, ArchiveError, ArchiveLocked, Item, Retention
 from onpremvault.storage.disk import Disk
 
-pytestmark = pytest.mark.xfail(strict=True, reason="opv gc --delete is not implemented yet")
-
 GARBAGE = {"docs/leftover", "docs/moved", "old/left/behind"}
 KEPT = "docs/.versions/unknown"
 RETENTION = Retention(daily=2, weekly=0, monthly=0)
@@ -130,7 +128,9 @@ def log_lines(path: Path) -> list[dict[str, object]]:
     return [json.loads(line) for line in lines if line.endswith("\n")]
 
 
-def refuses(folder: Path, error: type[ArchiveError] = ArchiveError, match: str = "") -> None:
+def refuses(
+    folder: Path, error: type[ArchiveError] = ArchiveError, match: str | None = None
+) -> None:
     """Check that deleting the known garbage is refused and changes nothing."""
     from onpremvault.storage import GarbageReport
 
@@ -309,14 +309,19 @@ def test_refuses_if_a_finished_run_is_damaged(tmp_path: Path, name: str, with_in
     refuses(tmp_path)
 
 
-def test_refuses_if_the_list_of_an_interrupted_run_is_damaged(tmp_path: Path) -> None:
+@pytest.mark.parametrize("with_index", [True, False])
+def test_refuses_if_the_list_of_an_interrupted_run_is_damaged(
+    tmp_path: Path, with_index: bool
+) -> None:
     data = build(tmp_path)
+    if not with_index:
+        shutil.rmtree(tmp_path / "index")
     [folder] = [path for path in (data / "runs").iterdir() if not (path / "run.json").exists()]
     path = folder / "changes.jsonl"
     lines = path.read_bytes().splitlines(keepends=True)
     path.write_bytes(b"".join([*lines[:100], b"\0\0\0\n", *lines[101:]]))
 
-    refuses(tmp_path)
+    refuses(tmp_path, match="cannot read")
 
 
 def test_refuses_without_finished_runs(tmp_path: Path) -> None:

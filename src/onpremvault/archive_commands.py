@@ -46,17 +46,44 @@ def run_reindex(env: Mapping[str, str]) -> int:
     return _run(env, reindex)
 
 
-def run_gc(env: Mapping[str, str]) -> int:
-    """List unreferenced content."""
+def run_gc(env: Mapping[str, str], *, delete: bool = False, yes: bool = False) -> int:
+    """List unreferenced content; with ``delete`` also remove it, after a question."""
 
     def gc(archive: Archive) -> list[str]:
         report = archive.gc()
         for file in report.files:
-            print(file)
-        print(f"{len(report.files)} unreferenced files, {report.size} bytes. Nothing was deleted.")
+            print(_printable(file))
+        for file in report.kept:
+            print(f"kept: {_printable(file)}")
+        found = f"{len(report.files)} unreferenced files, {report.size} bytes."
+        if not delete or not report.files:
+            print(f"{found} Nothing was deleted.")
+            return []
+        print(found)
+        # The archive is not locked here, so an open question cannot block a backup.
+        if not yes and not _confirmed("Delete these files permanently? [y/N] "):
+            print("Nothing was deleted.")
+            return []
+        result = archive.delete_garbage(report)
+        print(f"{len(result.files)} files, {result.size} bytes deleted. Log: {result.log}")
         return []
 
     return _run(env, gc)
+
+
+def _confirmed(question: str) -> bool:
+    if not sys.stdin.isatty():
+        raise ArchiveError("cannot ask for confirmation without a terminal; use --yes")
+    try:
+        return input(question).strip().lower() in ("y", "yes")
+    except EOFError:
+        print()
+        return False
+
+
+def _printable(path: str) -> str:
+    """Escape the bytes of a file name that are not valid UTF-8."""
+    return path.encode(errors="backslashreplace").decode()
 
 
 def _run(env: Mapping[str, str], command: Callable[[Archive], list[str]]) -> int:

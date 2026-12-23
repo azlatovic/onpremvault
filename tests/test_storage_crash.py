@@ -107,6 +107,10 @@ def test_power_failure_at_every_operation(tmp_path: Path, keep_names: bool) -> N
             assert archive.get_delta_link("library") == "link-2"
             live = dump_index(index)
             report = archive.reindex()
+            # What the crash left behind can be collected; nothing recorded is lost by it.
+            archive.delete_garbage(archive.gc())
+            assert archive.gc().files == []
+            check_archive(data)
         assert report.problems == []
         assert dump_index(index) == live
         assert not list((data / "store").rglob(".tmp-*"))

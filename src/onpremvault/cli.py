@@ -40,12 +40,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="rebuild the index from the archive",
         description="Rebuild the index from the archive and check that all content exists.",
     )
-    commands.add_parser(
+    gc = commands.add_parser(
         "gc",
-        help="report content that nothing refers to (deletes nothing)",
+        help="report content that nothing refers to, or delete it with --delete",
         description="Report files in store/ that no manifest and no change list refers to. "
-        "Nothing is deleted.",
+        "Nothing is deleted without --delete. Files in .versions/ are never deleted.",
     )
+    gc.add_argument(
+        "--delete", action="store_true", help="delete the reported files, after a confirmation"
+    )
+    gc.add_argument("--yes", action="store_true", help="with --delete: do not ask")
     return parser
 
 
@@ -60,6 +64,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "reindex":
         return run_reindex(os.environ)
     if args.command == "gc":
-        return run_gc(os.environ)
+        if args.yes and not args.delete:
+            parser.error("--yes needs --delete")
+        return run_gc(os.environ, delete=args.delete, yes=args.yes)
     parser.print_help()
     return 0
