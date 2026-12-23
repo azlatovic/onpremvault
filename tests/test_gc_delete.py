@@ -12,7 +12,7 @@ import pytest
 from archive_tools import (
     START,
     Clock,
-    content_path,
+    check_records,
     dump_index,
     read_changes,
     read_content,
@@ -25,8 +25,8 @@ from onpremvault.cli import main
 from onpremvault.storage import Archive, ArchiveError, ArchiveLocked, DamagedFile, Item, Retention
 from onpremvault.storage.disk import Disk
 
-GARBAGE = {"docs/leftover", "docs/moved", "old/left/behind"}
-KEPT = "docs/.versions/unknown"
+GARBAGE = {"docs/leftover", "docs/a.2020-01-01_0000.0123456789ab", "old/left/behind"}
+KEPT = "docs/link"
 RETENTION = Retention(daily=2, weekly=0, monthly=0)
 
 
@@ -76,14 +76,13 @@ def build(folder: Path, hardlinks: str = "auto") -> Path:
         clock.advance(days=1)
         interrupt(archive, clock)
         store(archive, clock, {"docs/a": b"a3"}, "3")
-        last = store(archive, clock, {"new": b"new"})
+        store(archive, clock, {"new": b"new"})
     assert len(list(data.glob("runs/*/manifest.jsonl.gz"))) == 2
 
-    # A crash after the old content moved away and before the new one was recorded.
-    entry = read_manifest(data, last)["docs/moved"]
-    (data / "store" / entry["store"]).rename(data / "store" / entry["version_store"])
-    for path in (*GARBAGE, KEPT):
+    # One name looks like a version of "docs/a", as after a crash before it was recorded.
+    for path in GARBAGE:
         write(data / "store" / path, b"garbage")
+    (data / "store" / KEPT).symlink_to(folder / "nowhere")
     return data
 
 
@@ -111,7 +110,8 @@ def referenced(data: Path) -> dict[tuple[str, str, str], bytes]:
         if (folder / "manifest.jsonl.gz").exists():
             entries += read_manifest(data, folder.name).values()
         for entry in entries:
-            found[folder.name, entry["key"], entry["version_store"]] = read_content(data, entry)
+            found[folder.name, entry["key"], entry["store"]] = read_content(data, entry)
+    check_records(data)
     return found
 
 
@@ -171,14 +171,16 @@ def test_only_unreferenced_content_is_deleted(tmp_path: Path, hardlinks: str) ->
         assert archive.gc().files == []
 
 
-def test_versions_are_never_deleted_even_if_asked(tmp_path: Path) -> None:
+def test_referenced_files_are_never_deleted_even_if_asked(tmp_path: Path) -> None:
     from onpremvault.storage import GarbageReport
 
     data = build(tmp_path)
     before = files(data)
+    contents = sorted(check_records(data))
+    assert len([path for path in contents if path.startswith("docs/a")]) == 3  # all versions
 
     with open_archive(tmp_path) as archive:
-        result = archive.delete_garbage(GarbageReport([KEPT, "docs/a", "../runs", "docs"]))
+        result = archive.delete_garbage(GarbageReport([KEPT, *contents, "../runs", "docs"]))
 
     assert (result.files, result.log) == ([], None)
     assert files(data) == before
@@ -265,7 +267,7 @@ def test_stale_index(tmp_path: Path) -> None:
     [
         "DELETE FROM contents WHERE key = 'new'",
         "UPDATE contents SET sha256 = 'x' WHERE key = 'new'",
-        "INSERT INTO contents VALUES ('.versions/x', 'docs/leftover', 'x', 7, 'x', '1')",
+        "INSERT INTO contents VALUES ('docs/leftover', 'x', 7, 'x', '1')",
         "UPDATE runs SET changes_sha256 = 'x'",
         "PRAGMA user_version = 99",
     ],
@@ -410,7 +412,7 @@ def test_power_failure_at_every_operation(tmp_path: Path, keep_names: bool) -> N
     template = tmp_path / "template"
     before = referenced(build(template))
     counter = CrashingDisk()
-    shutil.copytree(template, tmp_path / "count")
+    shutil.copytree(template, tmp_path / "count", symlinks=True)
     with open_archive(tmp_path / "count", disk=counter) as archive:
         archive.delete_garbage(archive.gc())
     total = len(counter.operations)
@@ -418,7 +420,7 @@ def test_power_failure_at_every_operation(tmp_path: Path, keep_names: bool) -> N
 
     for crash_at in range(1, total + 1):
         folder = tmp_path / str(crash_at)
-        shutil.copytree(template, folder)
+        shutil.copytree(template, folder, symlinks=True)
         data = folder / "data"
         all_files = files(data)
         disk = CrashingDisk(crash_at)
@@ -535,19 +537,3 @@ def test_yes_needs_delete(
     with pytest.raises(SystemExit):
         command(None, ["--yes"])
     assert "--yes needs --delete" in capsys.readouterr().err
-
-
-def test_content_path_helper(tmp_path: Path) -> None:
-    """The crash state in ``build`` is real: old content in .versions/, garbage in its place."""
-    data = build(tmp_path)
-    [entry] = [
-        change
-        for run in sorted((data / "runs").iterdir())
-        for change in read_changes(data, run.name)
-        if change["key"] == "docs/moved"
-    ]
-    assert ".versions" in content_path(data, entry).parts
-    with open_archive(tmp_path) as archive:
-        archive.delete_garbage(archive.gc())
-    assert not (data / "store/docs/moved").exists()
-    assert read_content(data, entry) == b"moved"

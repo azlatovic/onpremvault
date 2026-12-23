@@ -2,7 +2,12 @@
 
 import pytest
 
-from onpremvault.storage.names import MAX_NAME_BYTES, safe_name, safe_path, version_path
+from onpremvault.storage.names import (
+    MAX_NAME_BYTES,
+    safe_name,
+    safe_path,
+    version_path,
+)
 
 
 @pytest.mark.parametrize(
@@ -19,8 +24,6 @@ from onpremvault.storage.names import MAX_NAME_BYTES, safe_name, safe_path, vers
         ("con", "_con"),
         ("NUL.txt", "_NUL.txt"),
         ("console", "console"),
-        (".versions", "_.versions"),
-        (".Versions", "_.Versions"),
         (".tmp-1", "_.tmp-1"),
         ("bad\ud800surrogate", "bad_surrogate"),
         ("c\u030c", "č"),
@@ -46,14 +49,31 @@ def test_path_cannot_leave_the_folder() -> None:
     assert safe_path("/etc//x") == "_/etc/_/x"
 
 
+RUN = "2026-12-22_0030-02"
+SHA256 = "0123456789abcdef" * 4
+
+
 def test_version_path() -> None:
-    sha256 = "0123456789abcdef"
     assert (
-        version_path("a/b/Plan.v2.docx", "2026-12-22_0030", sha256)
-        == "a/b/.versions/Plan.v2.2026-12-22_0030.0123456789ab.docx"
+        version_path("a/b/Plan.v2.docx", "2026-12-22_0030", SHA256)
+        == "a/b/Plan.v2.2026-12-22_0030.0123456789ab.docx"
     )
-    assert version_path("README", "2026-12-22_0030-02", sha256) == (
-        ".versions/README.2026-12-22_0030-02.0123456789ab"
-    )
-    longest = version_path("x" * MAX_NAME_BYTES, "2026-12-22_0030-02", sha256)
-    assert len(longest.rpartition("/")[2]) <= 255
+    assert version_path("README", RUN, SHA256) == f"README.{RUN}.0123456789ab"
+    assert version_path("README", RUN, SHA256, 2) == f"README.{RUN}.0123456789ab~2"
+
+
+@pytest.mark.parametrize("stem", ["x" * 300, "č" * 150, "x" + "č" * 150, "x" * 150 + ". . " * 20])
+@pytest.mark.parametrize("extension", ["", ".docx", "." + "e" * 19])
+def test_suffixes_survive_shortening(stem: str, extension: str) -> None:
+    name = safe_name(stem + extension)
+
+    version = version_path(f"docs/{name}", RUN, SHA256)
+    second = version_path(f"docs/{name}", RUN, SHA256, 2)
+
+    assert version.endswith(f".{RUN}.0123456789ab{extension}")
+    assert second.endswith(f".{RUN}.0123456789ab~2{extension}")
+    for path in (version, second):
+        folder, _, last = path.partition("/")
+        assert folder == "docs"
+        assert len(last.encode()) <= MAX_NAME_BYTES < 255
+        assert safe_name(last) == last

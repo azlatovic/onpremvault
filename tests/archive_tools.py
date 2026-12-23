@@ -40,17 +40,35 @@ def read_changes(data: Path, run_id: str) -> list[dict[str, Any]]:
 
 
 def content_path(data: Path, entry: dict[str, Any]) -> Path:
-    """Find the content of a manifest or change line, as described in ADR 0001."""
-    moved = data / "store" / entry["version_store"]
-    return moved if moved.exists() else data / "store" / entry["store"]
+    """Find the content of a manifest or change line: always at ``store`` (ADR 0001)."""
+    return data / "store" / entry["store"]
 
 
 def read_content(data: Path, entry: dict[str, Any]) -> bytes:
     """Return the content of a manifest or change line, checked against its hash."""
     content = content_path(data, entry).read_bytes()
     assert hashlib.sha256(content).hexdigest() == entry["sha256"]
-    assert len(content) == entry["size"]
+    assert entry["op"] == "deleted" if "size" not in entry else len(content) == entry["size"]
     return content
+
+
+def check_records(data: Path) -> dict[str, str]:
+    """Check that every ``store`` path in every record exists and has the recorded hash.
+
+    Covers all complete lines of all change lists (also of unfinished runs, and deletions) and
+    all manifests. Returns the hash by path.
+    """
+    found: dict[str, str] = {}
+    for run in sorted((data / "runs").iterdir()):
+        records = read_changes(data, run.name) if (run / "changes.jsonl").exists() else []
+        if (run / "manifest.jsonl.gz").exists():
+            records += read_manifest(data, run.name).values()
+        for record in records:
+            assert "version_store" not in record
+            read_content(data, record)
+            assert found.setdefault(record["store"], record["sha256"]) == record["sha256"]
+            assert content_path(data, record).stat().st_mode & 0o777 == 0o444
+    return found
 
 
 def read_tree(root: Path) -> dict[str, bytes]:

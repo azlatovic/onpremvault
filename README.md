@@ -62,6 +62,15 @@ opv check
 `opv check` shows the certificate's expiry date and whether the app registration has the
 Graph permissions that the enabled features (`OPV_FEATURES`) need.
 
+`opv backup` backs up mail, calendars and contacts of the mailboxes in `OPV_MAILBOXES` (`all`,
+or a comma list of addresses) except those in `OPV_MAILBOX_EXCLUDE`. It downloads only what is
+new, and ends with a summary per mailbox. The exit code is 0 if everything worked, 1 if it
+finished with errors and 2 if there is no finished run. If it is interrupted, the next one
+continues with what is already stored. In-Place Archive mailboxes are not backed up yet.
+
+Deleting a mail in Outlook moves it to Deleted Items, which is backed up like any other
+folder. It is recorded as deleted once it is gone from there too.
+
 Commands for an existing archive (`OPV_DATA_DIR`, `OPV_INDEX_DIR`):
 
 ```bash
@@ -72,7 +81,11 @@ opv gc --delete                 # delete that content after a confirmation (--ye
 ```
 
 Files in a view can be hardlinks to the archive. To edit them, build the view with
-`OPV_HARDLINKS=off`. The storage format is described in
+`OPV_HARDLINKS=off`.
+
+Files in `store/` are written once and never renamed or replaced. A later version of an item is a
+new file with the run and hash in its name, so the plain name is the oldest version; use
+`opv view` to see the current state. The format is described in
 [ADR 0001](docs/adr/0001-storage-format.md).
 
 `.env` is git-ignored and must never be committed. Keep the certificate's private key

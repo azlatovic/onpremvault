@@ -1,8 +1,13 @@
 # 0001 — Storage format
 
 - Status: accepted
-- Date: 2026-12-22
-- Format version: 1
+- Date: 2026-12-22, changed on 2026-12-23 (format version 2)
+- Format version: 2
+
+**Version 2** makes `store/` strictly write-once. In version 1, new content took over the path of
+the old one, which moved to `.versions/`. Records are never rewritten, so an old record then
+named a path with other content, and readers needed a second path (`version_store`) to notice.
+Now a path means one content forever. Lines of deletions also show the item's last state.
 
 ## Context
 
@@ -12,9 +17,8 @@ and show the state of any earlier run. The SQLite index is only a cache.
 
 Two problems shape the format:
 
-1. **Current SharePoint files live at their normal path, and older versions move to
-   `.versions/`.** Manifests are never rewritten, so an old manifest names a path that may
-   now hold newer content. A crash can also happen between the move and the end of the run.
+1. **An item's content changes, but records do not.** Manifests and change lists are never
+   rewritten, so what an old record says about its content must stay true forever.
 2. **A first backup can take days.** If a run is interrupted, the next one must not download
    everything again, although an unfinished run does not count.
 
@@ -24,9 +28,8 @@ Two problems shape the format:
 
 ```
 /data
-├── store/                       content, files 0444
-│   ├── mail/ pim/ sharepoint/ sharepoint-lists/
-│   └── <any folder>/.versions/  superseded versions of files in that folder
+├── store/                       content, files 0444, each written once
+│   └── mail/ pim/ sharepoint/ sharepoint-lists/
 ├── runs/<run id>/
 │   ├── changes.jsonl            appended during the run, kept forever
 │   ├── added/                   optional hardlinks to new content; removed by pruning
@@ -67,7 +70,7 @@ Two problems shape the format:
 A small file, written atomically when the run finishes and kept forever:
 
 ```json
-{"format": 1, "tool": "0.1.0", "run": "2026-12-22_0030",
+{"format": 2, "tool": "0.1.0", "run": "2026-12-22_0030",
  "started": "2026-12-22T00:30:00Z", "finished": "2026-12-22T00:41:12Z",
  "items": 48210, "added": 112, "changed": 9, "deleted": 3, "errors": 0,
  "changes_lines": 124, "changes_sha256": "5feceb66ffc8..."}
@@ -81,7 +84,7 @@ its own.
 Gzip-compressed JSON Lines in UTF-8. The first line is the header:
 
 ```json
-{"format": 1, "tool": "0.1.0", "run": "2026-12-22_0030", "started": "2026-12-22T00:30:00Z", "finished": "2026-12-22T00:41:12Z", "items": 48210, "errors": 0}
+{"format": 2, "tool": "0.1.0", "run": "2026-12-22_0030", "started": "2026-12-22T00:30:00Z", "finished": "2026-12-22T00:41:12Z", "items": 48210, "errors": 0}
 ```
 
 Then one line per item that exists in Microsoft 365, sorted by `key` (wrapped here):
@@ -89,8 +92,7 @@ Then one line per item that exists in Microsoft 365, sorted by `key` (wrapped he
 ```json
 {"key": "sharepoint:<drive id>:<item id>", "scope": "sharepoint:<drive id>", "kind": "file",
  "path": "sharepoint/Sales/Documents/Plan.docx",
- "store": "sharepoint/Sales/Documents/Plan.docx",
- "version_store": "sharepoint/Sales/Documents/.versions/Plan.2026-12-22_0030.9f86d081884c.docx",
+ "store": "sharepoint/Sales/Documents/Plan.2026-12-22_0030.9f86d081884c.docx",
  "sha256": "9f86d081884c...", "size": 18211, "modified": "2026-12-20T09:14:00Z",
  "source_version": "<eTag or similar>", "meta": {}}
 ```
@@ -100,8 +102,7 @@ Then one line per item that exists in Microsoft 365, sorted by `key` (wrapped he
 | `key` | Stable identity, chosen by the caller; it must not change when the item moves |
 | `scope` | The listing the item belongs to, such as one mail folder or one library |
 | `path` | Where the item is in Microsoft 365, sanitised; used by `view` |
-| `store` | Where this content was written, relative to `store/` |
-| `version_store` | Where this content goes if something else takes its place |
+| `store` | Where this content is, relative to `store/` |
 | `source_version` | The caller's change marker; storage only compares it for equality |
 | `meta` | Free-form data from the caller, such as original names, sender, subject |
 
@@ -109,51 +110,61 @@ Then one line per item that exists in Microsoft 365, sorted by `key` (wrapped he
 
 ### Finding content
 
-To find the content of a manifest line, from any run:
+The content of any record, from any run, is the file at `store`.
 
-1. if `version_store` exists, it is that file;
-2. otherwise it is `store`.
+**A `store` path, once written and recorded, is never renamed, replaced or removed**, except by
+`opv gc --delete`, which removes only what no record names. So the path exists and has the
+record's `sha256`, however old the record is.
 
-The name in `version_store` contains the run that wrote the content and the first 12 digits
-of its SHA-256, so it cannot mean other content. This rule solves problem 1: old
-manifests stay correct without edits, and also if a crash follows the move.
+### File names
+
+- The first content at a path gets the plain name, such as `Plan.docx`.
+- If that name is taken by other content, new content is called
+  `<name>.<run id>.<first 12 digits of its SHA-256>.<ext>`, in the same folder. If that is taken
+  too, `~2`, `~3` and so on follow the digits.
+- "Taken" means that a record names the path for other content, even if the file is missing, or
+  that anything else is there on disk.
+- Names have at most 180 bytes. If a suffix does not fit, the name before it is cut, never the
+  suffix or the extension.
+- So the plain name is the **oldest** content at that path, not the current one. The newest
+  manifest says which file is current, and `opv view` shows it under its normal name.
 
 ### Writing content
 
 Each item is streamed into a temporary file `.tmp-<random>` in its target folder while its
-SHA-256 is computed. If the item's current content has the same SHA-256, or its
-`version_store` already exists, the content is already stored and the temporary file is
-discarded. Otherwise it gets its modification time and mode 0444 and joins the current batch.
+SHA-256 is computed. If the item already has stored content with the same SHA-256, also from an
+earlier version, that is used and the temporary file is discarded. Otherwise it gets its
+modification time, mode 0444 and a new name, and joins the current batch.
 
 A batch is committed after 200 items or 2 seconds, checked after each item, and when the run
-finishes. It is also committed before an item whose `store` is already used in the batch.
+finishes. It is also committed before an item whose key or name is already used in the batch.
 
 1. fsync every temporary file.
-2. Rename the occupants of the needed `store` paths to their own `version_store`; fsync the
-   `.versions/` folders.
-3. Rename the temporary files to `store`; fsync each affected folder once, and the parents
-   of new folders.
-4. Append the batch to `changes.jsonl` with one fsync.
+2. Rename the temporary files to their new names; fsync each affected folder once, and the
+   parents of new folders.
+3. Append the batch to `changes.jsonl` with one fsync.
 
 **Invariant: a line in `changes.jsonl` means that its content is already durable on disk.**
-A crash loses at most the batch in progress, which the next run downloads again. Step 2 is
-made durable before step 3, so that no filesystem can keep the new file but lose the move of
-the old one.
+A crash loses at most the batch in progress, which the next run downloads again.
 
-- Occupancy is checked on the filesystem, so names that differ only in case are handled on
+- Names are checked on the filesystem, so names that differ only in case are handled on
   case-insensitive shares. No step replaces an existing file.
-- An occupant that no manifest or change list knows (a crash between steps 3 and 4) is
-  hashed. If it matches the new content it is used, otherwise it moves to `.versions/`.
+- A file that no record names (a crash between steps 2 and 3) is hashed when its name is needed.
+  If it matches the new content it is used; otherwise it stays and the new content gets another
+  name.
 - **A rename or move in Microsoft 365 changes only `path`.** The file stays at `store`.
   So `store/` is not an exact mirror of current folder names; `view` produces that.
 - If two items have the same `path`, `view` adds a short hash of the key to one of them.
-- `.versions` and `.tmp-*` are reserved names; the sanitiser changes them in source names.
+- `.tmp-*` is a reserved name; the sanitiser changes it in source names.
 
 ### Changes, deletions and interrupted runs
 
 - `changes.jsonl` has one line per change: `{"op": "added" | "changed" | "deleted", ...}`
   with the full manifest fields for `added` and `changed`. If a key repeats, the last line
   counts. A move or metadata change is `changed` with `"content": false`.
+- A `deleted` line has `key` and the item's `kind`, `path`, `store` and `sha256` from the last
+  finished state, so the journal can be read without joining earlier runs. These fields only
+  inform people: applying a deletion needs just the `key`.
 - The new state is the previous finished state plus the changes. An item that was not
   mentioned stays: **silence never means deleted**, so a failed request cannot make items
   disappear. An item becomes a candidate for deletion if it is explicitly marked, or if a
@@ -200,13 +211,12 @@ a pause in backups does not remove history, and the newest finished run is alway
 - Unfinished runs are not pruned.
 
 **`opv gc`** reports content in `store/` that nothing refers to, for example a file left by a
-crash between steps 3 and 4 of a batch. Content that any manifest or any `changes.jsonl`
+crash between steps 2 and 3 of a batch. Content that any manifest or any `changes.jsonl`
 refers to, including those of unfinished runs, is never reported or removed.
 
 - It stops with an error if any manifest or change list is unreadable or damaged. An
   incomplete last line in the change list of an unfinished run is normal.
-- It only reports. Unreferenced files in `.versions/` and anything that is not a regular file
-  are reported as "kept".
+- It only reports. Anything that is not a regular file, such as a symlink, is reported as "kept".
 
 **`opv gc --delete`** removes the reported files, except the "kept" ones. It never runs
 automatically and asks for confirmation unless `--yes` is given.
@@ -230,10 +240,11 @@ automatically and asks for confirmation unless `--yes` is given.
 - One generic table `items` holds the manifest fields plus `valid_from_run` and
   `valid_to_run`. `valid_to_run` is the first run in which the row no longer applies, or
   NULL. An item is in run R if `valid_from_run <= R` and `valid_to_run` is NULL or `> R`.
-- `runs` holds the contents of each `run.json` and `delta` the delta links. A scratch table holds the
+- `runs` holds the contents of each `run.json`. `delta` holds the delta links and similar
+  bookmarks of the caller, such as a note that was already shown. A scratch table holds the
   changes of the current run and is not part of the state.
 - `contents` lists every content recorded in any change list, also of unfinished runs. It
-  finds content to reuse and tells which content occupies a path. It is rebuilt like `items`.
+  finds content to reuse and tells which paths are taken. It is rebuilt like `items`.
 - If the newest indexed run is missing on disk, for example because `/data` is not mounted,
   the index is left alone and the command stops with an error.
 - The live index and `reindex` use the same function, "apply the change list of a finished
@@ -262,20 +273,29 @@ automatically and asks for confirmation unless `--yes` is given.
 
 ### Changing the format
 
-A reader refuses a `format` newer than it knows and ignores unknown fields. A change that old
-readers would misunderstand increases `format` and needs a new ADR with a migration path.
-Migration never rewrites files in `store/`, and new versions keep reading old manifests.
+A reader ignores unknown fields. A change that old readers would misunderstand increases
+`format` and needs an ADR with a migration path. Migration never rewrites files in `store/`.
+
+- `install.json` records the format version. It is written before the first run folder, so every
+  archive names its format, also if its first run was interrupted. If the file is lost or damaged,
+  the newest `run.json` tells the version.
+- Every command that opens an archive first checks the version and refuses any other one.
+- **There is no migration from version 1.** It existed only for two days of development, with test
+  data. The error message says how to start a new archive.
 
 ## Consequences
 
 **Good**
 
 - `ls`, `zcat` and `sha256sum` are enough to read and verify an archive.
+- Every record can be checked on its own: hash the file at `store`.
 - A crash at any point leaves either the previous state or the complete new one.
 - Renaming a large folder in Microsoft 365 costs no disk work.
 
 **Costs**
 
+- In `store/` the plain name is the oldest version, and the current one may have a suffix. Browse
+  a `view` instead to see the current state.
 - Every run writes a full manifest. IDs and hashes hardly compress: synthetic mail entries
   took about 190 bytes each, so 500,000 items need about 95 MB per run. With the default
   retention, nightly runs keep about 87 manifests after one year (8 GB) and 133 after five
@@ -295,9 +315,9 @@ Migration never rewrites files in `store/`, and new versions keep reading old ma
   in `store/`, but nothing would refer to it.
 - *fsync per item:* safe, but slow for many small mails on hard disks.
 - *zstd:* not in the Python 3.13 standard library, and gzip can be read everywhere.
-- *Recording moves in the run that made them:* fails if that run never finishes.
+- *Moving old content to `.versions/` (version 1):* the newest file keeps the plain name, but a
+  recorded path changes its content, and every reader needs a rule to find the right file.
 - *Content-addressed store (files named by hash):* simplest to write, but not browsable.
-- *Rewriting old manifests after a move:* breaks write-once.
 
 **Documents updated with this decision**
 
@@ -305,4 +325,5 @@ Migration never rewrites files in `store/`, and new versions keep reading old ma
 - `CLAUDE.md` rule 5: `opv gc --delete` is the only exception, limited to unreferenced content.
 - `docs/PHASE1.md` M3: one `items` table instead of `mail`, `files` and `file_versions`
   (M4 and M5 can add views), and no copy fallback for `added/`.
+- `docs/PHASE1.md` and `docs/concept-hr.md`, version 2: no `.versions/`.
 - `docs/concept-hr.md`: version file names, UTC run IDs, one `items` table, retention, ownership.

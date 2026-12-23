@@ -4,10 +4,11 @@ import errno
 import hashlib
 import logging
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
+from itertools import batched
 from pathlib import Path
 from typing import BinaryIO
 
@@ -28,9 +29,22 @@ from onpremvault.storage.format import (
 )
 from onpremvault.storage.index import Index
 from onpremvault.storage.names import safe_path
-from onpremvault.storage.writer import Batch, Location
+from onpremvault.storage.writer import Batch
 
 log = logging.getLogger(__name__)
+
+PAGE = 1000
+
+
+@dataclass
+class ScopeSummary:
+    """One scope after a run: its current items, and what the run changed."""
+
+    items: int = 0
+    size: int = 0
+    added: int = 0
+    changed: int = 0
+    deleted: int = 0
 
 
 @dataclass(frozen=True)
@@ -43,6 +57,7 @@ class RunSummary:
     changed: int
     deleted: int
     errors: int
+    scopes: dict[str, ScopeSummary] = field(default_factory=dict)
 
 
 class Run:
@@ -93,13 +108,13 @@ class Run:
         Returns False if the content must be downloaded and given to ``put_item``.
         """
         with self._working():
-            if self._batch.conflicts(item.key, ""):
+            if self._batch.is_staged(item.key):
                 self._batch.commit()
             known = self._index.pending(item.key)
             if known is None or known.source_version != item.source_version:
                 known = self._index.with_source_version(item.key, item.source_version)
             if known:
-                location, sha256, size = _location(known), known.sha256, known.size
+                store, sha256, size = known.store, known.sha256, known.size
             else:
                 row = next(
                     (
@@ -111,9 +126,8 @@ class Run:
                 )
                 if row is None:
                     return False
-                location = Location(row["store"], row["version_store"])
-                sha256, size = row["sha256"], row["size"]
-            self._add(item, location, sha256, size, None)
+                store, sha256, size = row["store"], row["sha256"], row["size"]
+            self._add(item, store, sha256, size, None)
             return True
 
     def put_item(self, item: Item, stream: BinaryIO) -> None:
@@ -122,16 +136,14 @@ class Run:
             path = self._batch.prepare_folder(safe_path(item.path))
         temporary = self._batch.receive(path, stream, item.modified)
         with self._working():
-            if self._batch.conflicts(item.key, path):
+            if self._batch.is_staged(item.key):
                 self._batch.commit()
-            location, stored = self._find_location(item.key, path, temporary.sha256)
-            if self._batch.conflicts(item.key, location.store):
-                self._batch.commit()
+            store, stored = self._batch.place_for(item.key, path, temporary)
             if stored:
                 self._disk.unlink(temporary.path)
             self._add(
                 item,
-                location,
+                store,
                 temporary.sha256,
                 temporary.size,
                 None if stored else temporary.path,
@@ -164,6 +176,28 @@ class Run:
             self._index.add_seen(key)
         log.error("%s: %s", key, message)
 
+    def scopes(self, prefix: str) -> list[str]:
+        """Return the scopes that had items when the run started, by prefix."""
+        with self._working():
+            return self._index.scopes(prefix)
+
+    def items(self, scope: str) -> Iterator[Item]:
+        """Yield the items of a scope, including what this run changed so far.
+
+        Items may be stored or reused while iterating. Items marked as deleted are included,
+        because deletions are decided only at the end.
+        """
+        key = ""
+        while True:
+            with self._working():
+                self._batch.commit()
+                page = self._index.items_after(scope, key, PAGE)
+            for entry in page:
+                yield _item(entry)
+            if len(page) < PAGE:
+                return
+            key = page[-1].key
+
     def set_delta_link(self, name: str, link: str) -> None:
         """Remember where the next run continues; saved only when this run finishes."""
         with self._working():
@@ -175,9 +209,8 @@ class Run:
         """Make the run count and return its summary."""
         with self._working():
             self._batch.commit()
-            deletions = self._index.deletions()
-            if deletions:
-                self._append([Change("deleted", key) for key in deletions])
+            for entries in batched(self._index.deletions(), PAGE, strict=False):
+                self._append([Change("deleted", entry.key, last=entry) for entry in entries])
             self._changes.close()
             (self._folder / CHANGES).chmod(READ_ONLY)
             if self._links:
@@ -197,14 +230,22 @@ class Run:
             )
             self._disk.write_atomic(self._folder / RUN_FILE, [info.to_json()])
             # The run counts from here on.
+            changes = self._index.scope_changes()
             with self._index:
                 self._index.apply_changes(info, read_changes(self._folder, info))
                 self._index.check_count(info)
                 for name, link in self._delta_links.items():
                     self._index.set_delta_link(name, link)
+            scopes = {
+                scope: ScopeSummary(*sizes) for scope, sizes in self._index.scope_sizes().items()
+            }
+            for scope, op, count in changes:
+                setattr(scopes.setdefault(scope, ScopeSummary()), op, count)
             self._open = False
         self._on_finished(info)
-        return RunSummary(info.run, info.items, info.added, info.changed, info.deleted, info.errors)
+        return RunSummary(
+            info.run, info.items, info.added, info.changed, info.deleted, info.errors, scopes
+        )
 
     def abandon(self) -> None:
         """Stop without finishing. Touches nothing; the next run continues from here."""
@@ -216,24 +257,14 @@ class Run:
     def _working(self) -> "_Working":
         return _Working(self)
 
-    def _find_location(self, key: str, path: str, sha256: str) -> tuple[Location, bool]:
-        """Choose the place for new content, preferring content the item already has."""
-        now = self._index.pending(key) or self._index.current(key)
-        if now and now.sha256 == sha256:
-            return _location(now), True
-        return self._batch.location_for(key, path, sha256)
-
-    def _add(
-        self, item: Item, location: Location, sha256: str, size: int, temporary: Path | None
-    ) -> None:
+    def _add(self, item: Item, store: str, sha256: str, size: int, temporary: Path | None) -> None:
         """Add an item to the batch, unless nothing about it changed."""
         entry = Entry(
             key=item.key,
             scope=item.scope,
             kind=item.kind,
             path=safe_path(item.path),
-            store=location.store,
-            version_store=location.version_store,
+            store=store,
             sha256=sha256,
             size=size,
             modified=utc_text(item.modified),
@@ -244,7 +275,7 @@ class Run:
         previous = self._index.current(item.key)
         if (self._index.pending(item.key) or previous) == entry:
             return
-        new_content = previous is None or previous.version_store != entry.version_store
+        new_content = previous is None or previous.store != entry.store
         change = Change("changed" if previous else "added", item.key, entry, new_content)
         self._batch.add(change, temporary)
 
@@ -272,7 +303,7 @@ class Run:
             target = folder / change.entry.path
             try:
                 self._disk.make_folder(target.parent)
-                self._disk.link(find_content(self._store, change.entry), target)
+                self._disk.link(self._store / change.entry.store, target)
             except (FileExistsError, NotADirectoryError):
                 continue  # two items with one path; the folder is only a convenience
             except OSError as error:
@@ -299,12 +330,6 @@ class _Working:
         self._run._lock.release()
 
 
-def find_content(store: Path, entry: Entry) -> Path:
-    """Return where the content of an entry is now (ADR 0001, "Finding content")."""
-    moved = store / entry.version_store
-    return moved if moved.exists() else store / entry.store
-
-
 def remove_added(folder: Path) -> None:
     """Remove an ``added/`` folder: only hardlinks, the content stays in ``store/``."""
     if not folder.is_dir():
@@ -318,5 +343,13 @@ def remove_added(folder: Path) -> None:
         folder.rmdir()
 
 
-def _location(entry: Entry) -> Location:
-    return Location(entry.store, entry.version_store)
+def _item(entry: Entry) -> Item:
+    return Item(
+        key=entry.key,
+        scope=entry.scope,
+        kind=entry.kind,
+        path=entry.path,
+        modified=datetime.fromisoformat(entry.modified),
+        source_version=entry.source_version,
+        meta=entry.meta,
+    )

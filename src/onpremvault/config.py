@@ -1,6 +1,7 @@
 """Settings read from ``OPV_*`` environment variables."""
 
 import os
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -103,6 +104,42 @@ def load_storage_config(env: Mapping[str, str]) -> StorageConfig:
     if problems:
         raise ConfigError("\n".join(problems))
     return StorageConfig(data_dir, index_dir, "off" if hardlinks == "off" else "auto", retention)
+
+
+@dataclass(frozen=True)
+class MailboxConfig:
+    """Which mailboxes to back up. ``wanted`` is None for all; entries are lower case."""
+
+    wanted: tuple[str, ...] | None
+    excluded: tuple[str, ...] = ()
+
+
+def load_mailbox_config(env: Mapping[str, str]) -> MailboxConfig:
+    """Read the mailbox selection from ``env``, reporting all problems at once."""
+    problems: list[str] = []
+
+    def entries(name: str) -> tuple[str, ...]:
+        parts = [part.strip().lower() for part in env.get(name, "").split(",")]
+        return tuple(dict.fromkeys(part for part in parts if part))
+
+    def check(name: str, values: tuple[str, ...]) -> None:
+        wrong = [value for value in values if not _MAILBOX.fullmatch(value)]
+        if wrong:
+            problems.append(f"{name}: not an address or user ID: {', '.join(wrong)}")
+
+    wanted, excluded = entries("OPV_MAILBOXES"), entries("OPV_MAILBOX_EXCLUDE")
+    if not wanted:
+        problems.append("OPV_MAILBOXES is not set: use 'all' or a comma list of addresses")
+    elif wanted != ("all",):
+        check("OPV_MAILBOXES", wanted)
+    check("OPV_MAILBOX_EXCLUDE", excluded)
+
+    if problems:
+        raise ConfigError("\n".join(problems))
+    return MailboxConfig(None if wanted == ("all",) else wanted, excluded)
+
+
+_MAILBOX = re.compile(r"[^@\s/]+@[^@\s/]+|[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 
 
 def _parse_features(value: str, problems: list[str]) -> tuple[Feature, ...]:

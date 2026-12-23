@@ -184,7 +184,7 @@ def test_only_allowed_settings_are_saved(archive: Archive, clock: Clock, data: P
         "OPV_CLIENT_ID": "client",
     }
     install = json.loads((system / "install.json").read_text())
-    assert (install["format"], install["tenant_id"]) == (1, "tenant")
+    assert (install["format"], install["tenant_id"]) == (2, "tenant")
     for path in system.rglob("*"):
         assert path.is_dir() or not {b"hunter2", b"key.pem"} & set(path.read_bytes().split(b'"'))
 

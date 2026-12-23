@@ -7,6 +7,7 @@ from pathlib import Path
 
 from onpremvault import __version__
 from onpremvault.archive_commands import parse_time, run_gc, run_reindex, run_view
+from onpremvault.backup_command import run_backup
 from onpremvault.check import run_check
 
 
@@ -24,6 +25,13 @@ def build_parser() -> argparse.ArgumentParser:
         description="Check the certificate, sign-in and the Graph permissions that the "
         "enabled features need. Exit code: 0 all good, 1 a permission is missing or the "
         "certificate expires within 30 days, 2 configuration or sign-in error.",
+    )
+    commands.add_parser(
+        "backup",
+        help="back up mail, calendars and contacts",
+        description="Back up mail, calendars and contacts of the mailboxes in OPV_MAILBOXES. "
+        "Exit code: 0 all good, 1 finished with errors or a permission is missing, 2 the "
+        "backup could not run or was not finished.",
     )
     view = commands.add_parser(
         "view",
@@ -44,7 +52,7 @@ def build_parser() -> argparse.ArgumentParser:
         "gc",
         help="report content that nothing refers to, or delete it with --delete",
         description="Report files in store/ that no manifest and no change list refers to. "
-        "Nothing is deleted without --delete. Files in .versions/ are never deleted.",
+        "Nothing is deleted without --delete.",
     )
     gc.add_argument(
         "--delete", action="store_true", help="delete the reported files, after a confirmation"
@@ -59,6 +67,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.command == "check":
         return run_check(os.environ)
+    if args.command == "backup":
+        return run_backup(os.environ)
     if args.command == "view":
         return run_view(os.environ, args.date, args.folder)
     if args.command == "reindex":

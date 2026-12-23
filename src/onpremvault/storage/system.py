@@ -7,7 +7,8 @@ from pathlib import Path
 
 from onpremvault import __version__
 from onpremvault.storage.disk import WRITABLE, Disk
-from onpremvault.storage.format import FORMAT
+from onpremvault.storage.errors import ArchiveError
+from onpremvault.storage.format import FORMAT, RUN_FILE, is_finished, list_runs
 from onpremvault.storage.index import Index
 
 INDEX_BACKUPS = 7
@@ -17,11 +18,46 @@ SAVED_SETTINGS = (
     "OPV_TENANT_ID",
     "OPV_CLIENT_ID",
     "OPV_FEATURES",
+    "OPV_MAILBOXES",
+    "OPV_MAILBOX_EXCLUDE",
     "OPV_HARDLINKS",
     "OPV_KEEP_DAILY",
     "OPV_KEEP_WEEKLY",
     "OPV_KEEP_MONTHLY",
 )
+
+
+def check_format(data: Path) -> None:
+    """Refuse an archive of another format version; an empty folder is fine."""
+    found = _recorded_format(data)
+    if found is None or found == FORMAT:
+        return
+    if found > FORMAT:
+        raise ArchiveError(
+            f"{data} has storage format {found}, but this version of opv uses format {FORMAT}. "
+            "Use a newer version of opv."
+        )
+    raise ArchiveError(
+        f"{data} has storage format {found}, but this version of opv uses format {FORMAT}. "
+        f"Format {found} was used only during development and cannot be converted. Either set "
+        "OPV_DATA_DIR and OPV_INDEX_DIR to new empty folders and keep the old archive, or empty "
+        "both OPV_DATA_DIR and OPV_INDEX_DIR. Then run 'opv backup', which downloads everything "
+        "again."
+    )
+
+
+def _recorded_format(data: Path) -> int | None:
+    """Return the format version of an archive, or None if there is no archive yet."""
+    runs = data / "runs"
+    run_ids = list_runs(runs)
+    finished = [runs / run_id / RUN_FILE for run_id in run_ids if is_finished(runs / run_id)]
+    for path in (data / ".system" / "install.json", *reversed(finished)):
+        try:
+            return int(json.loads(path.read_bytes())["format"])
+        except (OSError, ValueError, KeyError, TypeError):
+            continue  # damaged or missing; another file tells it too
+    # Since format 2, install.json is older than any run. Before, it came after the first one.
+    return 1 if run_ids and not finished else None
 
 
 def save_settings(disk: Disk, system: Path, settings: Mapping[str, str]) -> None:

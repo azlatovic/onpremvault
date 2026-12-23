@@ -13,7 +13,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from onpremvault.storage.disk import Disk
-from onpremvault.storage.errors import ArchiveError
+from onpremvault.storage.errors import ArchiveError, DamagedFile
 from onpremvault.storage.format import (
     CHANGES,
     MANIFEST,
@@ -26,16 +26,14 @@ from onpremvault.storage.format import (
     read_run_info,
 )
 from onpremvault.storage.index import Content, read_known
-from onpremvault.storage.names import TEMP_PREFIX, VERSIONS_FOLDER
-from onpremvault.storage.run import find_content
+from onpremvault.storage.names import TEMP_PREFIX
 
 
 @dataclass
 class GarbageReport:
     """Files in ``store/`` that no manifest and no change list refers to.
 
-    ``kept`` lists unreferenced files that are never deleted: everything in ``.versions/``,
-    and what is not a regular file.
+    ``kept`` lists what is never deleted because it is not a regular file, such as symlinks.
     """
 
     files: list[str] = field(default_factory=list)
@@ -54,10 +52,9 @@ class DeletionResult:
 
 @dataclass
 class _References:
-    """Everything that the files in ``runs/`` say; contents by their ``version_store``."""
+    """Everything that the files in ``runs/`` say; contents by their ``store`` path."""
 
     contents: dict[str, Content] = field(default_factory=dict)
-    paths: dict[str, str] = field(default_factory=dict)  # version_store -> where it is now
     finished: dict[str, RunInfo] = field(default_factory=dict)
 
 
@@ -101,7 +98,7 @@ def delete_garbage(
 
 
 def _read_references(data: Path) -> _References:
-    runs, store = data / "runs", data / "store"
+    runs = data / "runs"
     references = _References()
     for run_id in list_runs(runs):
         folder = runs / run_id
@@ -109,12 +106,9 @@ def _read_references(data: Path) -> _References:
         if info:
             references.finished[run_id] = info
         for entry in _entries(folder, info):
-            if entry.version_store not in references.contents:
-                references.contents[entry.version_store] = Content(
-                    entry.store, entry.sha256, entry.size
-                )
-                path = find_content(store, entry).relative_to(store).as_posix()
-                references.paths[entry.version_store] = path
+            content = Content(entry.sha256, entry.size)
+            if references.contents.setdefault(entry.store, content) != content:
+                raise DamagedFile(f"{folder} records other content than before for {entry.store}")
     return references
 
 
@@ -130,21 +124,20 @@ def _entries(folder: Path, info: RunInfo | None) -> Iterator[Entry]:
 def _scan(store: Path, references: _References) -> tuple[dict[str, int], list[str], int, list[str]]:
     """Return the deletable files with their sizes, then the fields of a report."""
     # Without regard to case: on some network shares the name on disk may differ in case.
-    referenced = {path.casefold() for path in references.paths.values()}
+    referenced = {path.casefold() for path in references.contents}
     sizes: dict[str, int] = {}
     kept = []
     for folder, _, names in store.walk():
         relative = folder.relative_to(store)
-        in_versions = any(part.casefold() == VERSIONS_FOLDER for part in relative.parts)
         for name in names:
             path = (relative / name).as_posix()
             if name.startswith(TEMP_PREFIX) or path.casefold() in referenced:
                 continue
             status = (folder / name).lstat()
-            if in_versions or not stat.S_ISREG(status.st_mode):
-                kept.append(path)
-            else:
+            if stat.S_ISREG(status.st_mode):
                 sizes[path] = status.st_size
+            else:
+                kept.append(path)
     return sizes, sorted(sizes), sum(sizes.values()), sorted(kept)
 
 
@@ -175,14 +168,13 @@ def _check_index(folder: Path, references: _References) -> None:
 
 def _check_contents(store: Path, references: _References) -> None:
     """A missing file may only have another name now, and then it would look like garbage."""
-    for version_store, path in references.paths.items():
-        content = references.contents[version_store]
+    for path, content in references.contents.items():
         try:
             intact = (store / path).stat().st_size == content.size
         except (FileNotFoundError, NotADirectoryError):
             intact = False
         if not intact:
-            raise ArchiveError(f"content is missing or damaged: {content.store}")
+            raise ArchiveError(f"content is missing or damaged: {path}")
 
 
 # --- the log
