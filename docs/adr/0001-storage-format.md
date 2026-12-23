@@ -118,6 +118,10 @@ The name in `version_store` contains the run that wrote the content and the firs
 of its SHA-256, so it cannot mean other content. This rule solves problem 1: old
 manifests stay correct without edits, and also if a crash follows the move.
 
+`version_store` is a reserved name, so usually no such file exists. Every record has one, also
+if only its `path` changed: content can be replaced at any later time, and records are never
+rewritten. What must hold is that these two steps lead to content with the record's SHA-256.
+
 ### Writing content
 
 Each item is streamed into a temporary file `.tmp-<random>` in its target folder while its
