@@ -108,6 +108,21 @@ def test_temporary_errors_are_retried(
     assert sleeps == [17.0]
 
 
+def test_each_failed_attempt_is_logged_once(
+    fake_graph: FakeGraph, client: GraphClient, caplog: pytest.LogCaptureFixture
+) -> None:
+    busy = graph_error(503, "busy", request_id="r-1", client_request_id="c-1")
+    fake_graph.on("/v1.0/me", *[busy] * MAX_ATTEMPTS)
+
+    with pytest.raises(GraphError):
+        client.get_json("/me")
+
+    lines = [record.getMessage() for record in caplog.records]
+    assert len(lines) == MAX_ATTEMPTS
+    assert all("request-id r-1, client-request-id c-1" in line for line in lines)
+    assert all(f"attempt {n} of {MAX_ATTEMPTS}" in line for n, line in enumerate(lines, start=1))
+
+
 def test_retry_after_date(fake_graph: FakeGraph, client: GraphClient, sleeps: list[float]) -> None:
     when = format_datetime(datetime.now(UTC) + timedelta(seconds=60), usegmt=True)
     fake_graph.on("/v1.0/me", graph_error(429, "busy", Retry_After=when), Reply(json={}))

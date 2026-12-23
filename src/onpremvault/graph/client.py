@@ -153,6 +153,7 @@ class GraphClient:
         attempt = 1
         while True:
             retry_after: float | None = None
+            ids = ""
             try:
                 with self._session().get(
                     full_url,
@@ -166,11 +167,14 @@ class GraphClient:
                         return read(response)
                     error = _graph_error(shown_url, response)
                     retry_after = _retry_after(response)
+                    ids = _request_ids(response)
                 if error.status == 401 and not token_renewed:
+                    log.warning("%s%s; renewing the token", error, ids)
                     token_renewed = True
                     self._tokens.discard_token()
                     continue
                 if error.status not in RETRY_STATUSES:
+                    log.warning("%s%s", error, ids)
                     raise error
             except SignInUnavailable:
                 if attempt >= MAX_ATTEMPTS:
@@ -180,9 +184,12 @@ class GraphClient:
                 # Only the type: the text of these exceptions contains the whole URL.
                 error = GraphError(shown_url, 0, type(problem).__name__)
             if attempt >= MAX_ATTEMPTS:
+                log.warning("%s%s; attempt %d of %d, giving up", error, ids, attempt, MAX_ATTEMPTS)
                 raise error
             wait = _backoff(attempt) if retry_after is None else retry_after
-            log.warning("%s; attempt %d of %d, waiting %.0f s", error, attempt, MAX_ATTEMPTS, wait)
+            log.warning(
+                "%s%s; attempt %d of %d, waiting %.0f s", error, ids, attempt, MAX_ATTEMPTS, wait
+            )
             self._sleep(wait)
             attempt += 1
 
@@ -271,20 +278,20 @@ def safe_url(url: str) -> str:
 
 
 def _graph_error(url: str, response: requests.Response) -> GraphError:
-    """Build the error for a failed response and log Microsoft's IDs for support cases."""
+    """Build the error for a failed response."""
     try:
         details = response.json()["error"]
         code, message = str(details["code"]), str(details.get("message", ""))
     except (requests.JSONDecodeError, KeyError, TypeError, AttributeError):
         code, message = "unknownError", ""
-    error = GraphError(url, response.status_code, code, message)
-    log.warning(
-        "%s (request-id %s, client-request-id %s)",
-        error,
-        response.headers.get("request-id", "-"),
-        response.headers.get("client-request-id", "-"),
-    )
-    return error
+    return GraphError(url, response.status_code, code, message)
+
+
+def _request_ids(response: requests.Response) -> str:
+    """Return Microsoft's IDs for support cases, to log after the error."""
+    request_id = response.headers.get("request-id", "-")
+    client_request_id = response.headers.get("client-request-id", "-")
+    return f" (request-id {request_id}, client-request-id {client_request_id})"
 
 
 def _needs_resync(error: GraphError) -> bool:
