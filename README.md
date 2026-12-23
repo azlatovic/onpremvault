@@ -68,6 +68,7 @@ Commands for an existing archive (`OPV_DATA_DIR`, `OPV_INDEX_DIR`):
 opv view 2026-12-22 /tmp/view   # build a folder with the state at the end of that day
 opv reindex                     # rebuild the index from the archive and check all content
 opv gc                          # report content that nothing refers to; deletes nothing
+opv gc --delete                 # delete that content after a confirmation (--yes: do not ask)
 ```
 
 Files in a view can be hardlinks to the archive. To edit them, build the view with

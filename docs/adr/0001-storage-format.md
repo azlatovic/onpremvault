@@ -36,6 +36,7 @@ Two problems shape the format:
     ├── lock
     ├── install.json             format and tool version, tenant ID, client ID
     ├── config/settings.json     non-secret settings
+    ├── gc-<id>.log              files deleted by opv gc --delete
     └── index/index-<run id>.sqlite.gz    last 7
 ```
 
@@ -204,8 +205,23 @@ refers to, including those of unfinished runs, is never reported or removed.
 
 - It stops with an error if any manifest or change list is unreadable or damaged. An
   incomplete last line in the change list of an unfinished run is normal.
-- It only reports. A later `opv gc --delete` may remove exactly this content; it will never
-  run automatically.
+- It only reports. Unreferenced files in `.versions/` and anything that is not a regular file
+  are reported as "kept".
+
+**`opv gc --delete`** removes the reported files, except the "kept" ones. It never runs
+automatically and asks for confirmation unless `--yes` is given.
+
+- After the confirmation it takes the writer lock and reads everything again. It deletes only
+  files that were in the report and are still unreferenced.
+- What is referenced is decided only from the manifests and change lists on disk, never from
+  the index. The index is a cross-check: if its runs or contents differ from those on disk,
+  nothing is deleted. A missing index is not a difference; it is neither needed nor created.
+- It also refuses if there is no finished run, if the newest run is unfinished, or if any
+  referenced content is missing or has the wrong size. Older interrupted runs stay unfinished
+  forever, so they do not block it; everything in their change lists is protected.
+- The log `.system/gc-<id>.log` is JSONL; the ID is the UTC start time in the form of a run ID.
+  One line per file (`op`, `path`, `size`) is durable before the first file is deleted, and a
+  `finished` line follows at the end. Without that line, some listed files may still exist.
 
 ### Index
 

@@ -98,7 +98,8 @@ Povijest arhive vodi sam alat, ne datotečni sustav. Sadržaj se sprema jednom u
 │   ├── install.json                ← verzija, putanje, opcije, klijent, Tenant ID, Client ID
 │   ├── compose/                    ← docker-compose.yml + .env bez tajni
 │   ├── config/                     ← postavke (raspored, mailboxi, isključenja)
-│   └── index/index-<pokretanje>.sqlite.gz   ← zadnjih 7 kopija indeksa
+│   ├── index/index-<pokretanje>.sqlite.gz   ← zadnjih 7 kopija indeksa
+│   └── gc-<vrijeme>.log            ← što je obrisao opv gc --delete
 ├── store/                          ← sadržaj: svaka verzija zapisana JEDNOM, nikad mijenjana
 │   ├── mail/<adresa>/<mapa>/<datum>_<predmet>_<hash>.eml
 │   ├── pim/<adresa>/calendar.ics, contacts.vcf (+ JSON)
