@@ -103,8 +103,8 @@ Povijest arhive vodi sam alat, ne datotečni sustav. Sadržaj se sprema jednom u
 ├── store/                          ← sadržaj: svaka verzija zapisana JEDNOM, nikad mijenjana
 │   ├── mail/<adresa>/<mapa>/<datum>_<predmet>_<hash>.eml
 │   ├── pim/<adresa>/calendar/<kalendar>/…, contacts/<mapa>/…  (JSON + .ics/.vcf po stavci)
-│   ├── sharepoint/<site>/<biblioteka>/<putanja>/<ime>      (najnovija verzija)
-│   │   └── .versions/<ime>.<pokretanje>.<hash>.<ekst>     (starije verzije)
+│   ├── sharepoint/<site>/<biblioteka>/<putanja>/<ime>.<ekst>    (prva verzija)
+│   │   └── <ime>.<pokretanje>.<hash>.<ekst>      (kasnije verzije, u istoj mapi)
 │   └── sharepoint-lists/<site>/<lista>.json
 ├── runs/
 │   └── 2026-12-22_0030/            ← vrijeme početka u UTC-u
@@ -118,7 +118,7 @@ Povijest arhive vodi sam alat, ne datotečni sustav. Sadržaj se sprema jednom u
 
 **Pravila pohrane**
 
-1. **Svaka verzija zapisuje se jednom i nikad se ne mijenja.** Datoteke u `store/` su samo za čitanje. Nova verzija SharePoint datoteke je nova datoteka, a prethodna se premješta u `.versions/`. Preimenovanje u M365 mijenja samo putanju u manifestu, a datoteka u `store/` ostaje gdje je.
+1. **Svaka verzija zapisuje se jednom i nikad se ne mijenja.** Datoteke u `store/` su samo za čitanje. Nova verzija je nova datoteka u istoj mapi, s oznakom pokretanja i hashem u imenu, a prethodna ostaje gdje jest. Datoteka s običnim imenom zato je najstarija verzija; trenutno stanje pod običnim imenima prikazuje `opv view`. Preimenovanje u M365 mijenja samo putanju u manifestu, a datoteka u `store/` ostaje gdje je.
 2. **Brisanje u M365 se bilježi, ne izvršava.** Stavka ostaje u `store/`, a nestaje iz manifesta sljedećeg pokretanja i zapisuje se u `changes.jsonl`.
 3. **Pogled na datum** je manifest najbližeg pokretanja prije tog datuma koje još ima manifest. Admin sučelje ga prikazuje kao virtualno stablo mapa. Naredba `opv view <datum> <mapa>` gradi stvarnu mapu za pregled ili restore: od hardlinkova gdje ih datotečni sustav podržava, inače od kopija.
 4. **Mapa `added/`** po pokretanju je praktičan pregled novog, ali nije nužna. Ista informacija je u `changes.jsonl`. Nastaje samo ako rade hardlinkovi, nikad od kopija.
@@ -204,7 +204,7 @@ Svako noćno pokretanje dohvaća samo promjene od prethodnog. Prvo pokretanje sk
 2. Prijavi se certifikatom i provjeri rok certifikata (upozorenje 30 dana prije isteka).
 3. **Mail:** za svaki mailbox (paralelno, zadano 4) prođe mape i delta upitom dobije nove poruke. Indeks kaže što već postoji, bez čitanja diska. Nove poruke se spremaju kao `.eml` u `store/` i bilježe u manifestu i `runs/`.
 4. **Kalendar i kontakti:** pun popis u svakom pokretanju, a sprema se samo novo i promijenjeno: JSON i iz njega izveden `.ics` ili `.vcf`. Serija događaja je jedna datoteka s iznimkama i otkazanim terminima. Zadaci (To Do) dolaze kasnije.
-5. **SharePoint:** popis svih siteova (osim isključenih), za svaku biblioteku delta upit, promjena se prepoznaje po quickXorHashu iz Grapha. Nova verzija ide u `store/`, a prethodna se premješta u .versions/.
+5. **SharePoint:** popis svih siteova (osim isključenih), za svaku biblioteku delta upit, promjena se prepoznaje po quickXorHashu iz Grapha. Nova verzija ide u `store/` kao nova datoteka, a prethodna ostaje netaknuta.
 6. **Liste:** izvoz u JSON.
 7. Delta oznaka pomiče se samo ako je sve uspjelo, inače se idući put pokuša ponovno.
 8. Zapis u tablicu `runs`, kopija indeksa u `index-backup/`, obavijest o grešci (mail ili webhook).

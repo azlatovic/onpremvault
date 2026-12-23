@@ -32,7 +32,6 @@ def entry(key: str) -> Entry:
         kind="mail",
         path=f"mail/{key}.eml",
         store=f"mail/{key}.eml",
-        version_store=f"mail/.versions/{key}.eml",
         sha256="0" * 64,
         size=3,
         modified="2026-12-20T09:14:00Z",
@@ -98,14 +97,15 @@ def test_manifest_with_missing_items(folder: Path) -> None:
         list(read_manifest(folder))
 
 
-def test_newer_format_is_refused(folder: Path) -> None:
+@pytest.mark.parametrize("version", [1, 3])
+def test_other_formats_are_refused(folder: Path, version: int) -> None:
     with gzip.open(folder / "manifest.jsonl.gz", "wb") as file:
-        file.write(b'{"format": 2, "items": 0}\n')
-    (folder / "run.json").write_text('{"format": 2}')
+        file.write(b'{"format": %d, "items": 0}\n' % version)
+    (folder / "run.json").write_text(f'{{"format": {version}}}')
 
-    with pytest.raises(ArchiveError, match="format 2"):
+    with pytest.raises(ArchiveError, match=f"format {version}"):
         list(read_manifest(folder))
-    with pytest.raises(ArchiveError, match="format 2"):
+    with pytest.raises(ArchiveError, match=f"format {version}"):
         read_run_info(folder)
 
 
@@ -120,9 +120,17 @@ def test_changes_round_trip(folder: Path) -> None:
     changes = [
         Change("added", "a", entry("a")),
         Change("changed", "b", entry("b"), new_content=False),
-        Change("deleted", "c"),
+        Change("deleted", "c", last=entry("c")),
     ]
     content = b"".join(change.to_line() for change in changes)
+    assert json.loads(changes[2].to_line()) == {
+        "op": "deleted",
+        "key": "c",
+        "kind": "mail",
+        "path": "mail/c.eml",
+        "store": "mail/c.eml",
+        "sha256": "0" * 64,
+    }
     (folder / "changes.jsonl").write_bytes(content)
 
     assert list(read_changes(folder, info(0, content))) == changes

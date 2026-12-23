@@ -1,4 +1,4 @@
-"""The files in ``runs/``: manifests, change lists and ``run.json`` (format version 1)."""
+"""The files in ``runs/``: manifests, change lists and ``run.json`` (format version 2)."""
 
 import gzip
 import hashlib
@@ -18,7 +18,7 @@ from onpremvault.storage.errors import ArchiveError, DamagedFile
 
 log = logging.getLogger(__name__)
 
-FORMAT = 1
+FORMAT = 2
 MANIFEST = "manifest.jsonl.gz"
 CHANGES = "changes.jsonl"
 RUN_FILE = "run.json"
@@ -55,7 +55,6 @@ class Entry:
     kind: str
     path: str
     store: str
-    version_store: str
     sha256: str
     size: int
     modified: str
@@ -64,20 +63,27 @@ class Entry:
 
 
 ENTRY_FIELDS = tuple(f.name for f in fields(Entry))
+LAST_FIELDS = ("kind", "path", "store", "sha256")  # in the lines of deletions
 
 
 @dataclass(frozen=True)
 class Change:
-    """A line of a change list. ``entry`` is None for deletions."""
+    """A line of a change list.
+
+    ``entry`` is None for deletions. Their lines show the ``last`` known state for people who
+    read the list; it changes nothing, so it is not read back.
+    """
 
     op: Operation
     key: str
     entry: Entry | None = None
     new_content: bool = True
+    last: Entry | None = field(default=None, compare=False)
 
     def to_line(self) -> bytes:
         if self.entry is None:
-            return _line({"op": self.op, "key": self.key})
+            shown = {name: getattr(self.last, name) for name in LAST_FIELDS} if self.last else {}
+            return _line({"op": self.op, "key": self.key, **shown})
         extra = {} if self.new_content else {"content": False}
         return _line({"op": self.op, **extra, **asdict(self.entry)})
 
@@ -216,9 +222,9 @@ def _check_changes(path: Path, info: RunInfo) -> None:
 
 
 def _check_format(data: dict[str, Any], path: Path) -> None:
-    if data["format"] > FORMAT:
+    if data["format"] != FORMAT:
         raise ArchiveError(
-            f"{path} has format {data['format']}; this version of opv reads up to {FORMAT}"
+            f"{path} has format {data['format']}; this version of opv reads format {FORMAT}"
         )
 
 

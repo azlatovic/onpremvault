@@ -1,18 +1,15 @@
-"""Every record must lead to its content, at any later time (ADR 0001, "Finding content").
+"""Every ``store`` path in every record must exist and match its hash, at any later time.
 
-``version_store`` is a reserved name: the file appears there only when something else takes the
-place at ``store``. Old records are never rewritten, so they must name both places from the start.
+These tests run whole mail backups; ``test_storage_engine.py`` and ``test_storage_crash.py``
+check the same for storage alone and after a crash at any point.
 """
 
-import gzip
-import hashlib
-import json
 from collections.abc import Iterator
 from datetime import timedelta
 from pathlib import Path
-from typing import Any
 
 import pytest
+from archive_tools import check_records, read_changes, read_content
 from backup_tools import Setup
 from fake_mailbox import FakeMailbox, FakeTenant
 
@@ -36,31 +33,6 @@ def box(tenant: FakeTenant) -> FakeMailbox:
     return box
 
 
-def records(data: Path) -> list[dict[str, Any]]:
-    """Return every record with content of every change list and manifest."""
-    lines: list[bytes] = []
-    for run in sorted((data / "runs").iterdir()):
-        lines += (run / "changes.jsonl").read_bytes().splitlines()
-        if (run / "manifest.jsonl.gz").exists():
-            lines += gzip.decompress((run / "manifest.jsonl.gz").read_bytes()).splitlines()[1:]
-    return [record for record in map(json.loads, lines) if "store" in record]
-
-
-def check_records(data: Path) -> int:
-    """Check every record against the disk; return how many contents have been moved."""
-    moved = set()
-    for record in records(data):
-        store, version_store = (data / "store" / record[n] for n in ("store", "version_store"))
-        path = version_store if version_store.exists() else store
-        assert path.is_file(), record
-        assert hashlib.sha256(path.read_bytes()).hexdigest() == record["sha256"], record
-        if path == version_store:
-            moved.add(version_store)
-    on_disk = {path for path in (data / "store").rglob(".versions/*") if path.is_file()}
-    assert moved == on_disk
-    return len(moved)
-
-
 def check_tools(setup: Setup, tmp_path: Path, expected: set[str]) -> None:
     """``reindex``, ``view`` and ``gc --delete`` must cope with all records."""
     setup.check_reindex()
@@ -81,27 +53,35 @@ def test_moved_mail_whose_content_is_replaced_later(
     box.move("m1", "vazno")
     setup.back_up(changed=1)
 
-    [change] = [r for r in records(setup.data) if r.get("op") == "changed"]
-    assert change["content"] is False
+    [change] = read_changes(setup.data, setup.run_id)
+    assert (change["op"], change["content"]) == ("changed", False)
     assert "/Vazno/" in change["path"]
     assert "/Inbox/" in change["store"]
-    assert not (setup.data / "store" / change["version_store"]).exists()
-    assert check_records(setup.data) == 0
+    assert len(check_records(setup.data)) == 2
     check_tools(setup, tmp_path, {"first", "other"})
 
-    # Back in the first folder with other content under the same name: it takes the place.
+    # Back in the first folder with other content under the same name: it gets a new name.
     box.move("m1", "in")
     box.edit("m1", mime=b"second")
     setup.back_up(changed=1)
 
-    assert (setup.data / "store" / change["store"]).read_bytes() == b"second"
-    assert (setup.data / "store" / change["version_store"]).read_bytes() == b"first"
-    assert check_records(setup.data) == 1
+    [new] = read_changes(setup.data, setup.run_id)
+    assert new["path"] == change["store"]
+    assert new["store"] == change["store"].replace(
+        ".eml", f".{setup.run_id}.{new['sha256'][:12]}.eml"
+    )
+    assert read_content(setup.data, new) == b"second"
+    assert read_content(setup.data, change) == b"first"
+    assert len(check_records(setup.data)) == 3
     check_tools(setup, tmp_path, {"second", "other"})
 
     box.delete("m1")
     setup.back_up(deleted=1)
-    assert check_records(setup.data) == 1
+    [deleted] = read_changes(setup.data, setup.run_id)
+    assert deleted == {"op": "deleted"} | {
+        name: new[name] for name in ("key", "kind", "path", "store", "sha256")
+    }
+    assert len(check_records(setup.data)) == 3
     check_tools(setup, tmp_path, {"other"})
 
 

@@ -1,7 +1,6 @@
 """The public interface of the storage engine."""
 
 import logging
-import os
 import sqlite3
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
@@ -27,7 +26,7 @@ from onpremvault.storage.lock import WriterLock
 from onpremvault.storage.names import TEMP_PREFIX
 from onpremvault.storage.retention import Retention, prune
 from onpremvault.storage.run import Run
-from onpremvault.storage.system import back_up_index, save_settings
+from onpremvault.storage.system import back_up_index, check_format, save_settings
 from onpremvault.storage.view import ViewResult, build_view
 
 log = logging.getLogger(__name__)
@@ -84,10 +83,13 @@ class Archive:
     ) -> Self:
         """Open an archive in an existing folder. Nothing is written yet.
 
+        Raises ``ArchiveError`` if the archive has another format version.
+
         ``settings`` are the ``OPV_*`` settings; the harmless ones are saved in ``.system/``.
         """
         if not data.is_dir():
             raise ArchiveError(f"the data folder {data} does not exist")
+        check_format(data)
         return cls(
             data,
             index_folder,
@@ -124,6 +126,8 @@ class Archive:
         self._lock.acquire()
         try:
             index = self._current_index()
+            # Before the first run folder exists, so that every archive names its format.
+            save_settings(self._disk, self._data / ".system", self._settings)
             self._clean_up()
             started = self._clock().astimezone(UTC)
             self._run = Run(
@@ -184,9 +188,8 @@ class Archive:
                 self._load_unfinished(index)
                 report.items = index.item_count()
             for row in index.all_contents():
-                paths = (self._data / "store" / row[name] for name in ("version_store", "store"))
-                found = next((path for path in paths if os.path.lexists(path)), None)
-                if found is None or found.stat().st_size != row["size"]:
+                path = self._data / "store" / row["store"]
+                if not path.is_file() or path.stat().st_size != row["size"]:
                     report.problems.append(f"content is missing or damaged: {row['store']}")
         return report
 
@@ -230,7 +233,6 @@ class Archive:
         try:
             if pruned := prune(self._disk, self._runs, self._retention):
                 log.info("removed the manifests of %d old runs", len(pruned))
-            save_settings(self._disk, system, self._settings)
             back_up_index(self._disk, system, self._index, info.run)
         except (OSError, sqlite3.Error) as error:
             log.error("run %s is complete, but housekeeping failed: %s", info.run, error)

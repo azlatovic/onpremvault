@@ -14,6 +14,7 @@ import pytest
 from archive_tools import (
     START,
     Clock,
+    check_records,
     content_path,
     dump_index,
     index_rows,
@@ -102,7 +103,16 @@ def test_deleted_item_stays_in_store(
 
     assert read_manifest(data, first).keys() == {"docs/a.txt", "docs/b.txt"}
     assert read_manifest(data, second).keys() == {"docs/b.txt"}
-    assert [(c["op"], c["key"]) for c in read_changes(data, second)] == [("deleted", "docs/a.txt")]
+    assert read_changes(data, second) == [
+        {
+            "op": "deleted",
+            "key": "docs/a.txt",
+            "kind": "file",
+            "path": "docs/a.txt",
+            "store": "docs/a.txt",
+            "sha256": hashlib.sha256(b"keep me").hexdigest(),
+        }
+    ]
     assert (data / "store/docs/a.txt").read_bytes() == b"keep me"
 
 
@@ -116,9 +126,13 @@ def test_changed_file_keeps_its_old_version(
             runs.append(put(archive, {"docs/Plan.docx": content}, version=str(number)))
             clock.advance(days=1)
 
-    assert (data / "store/docs/Plan.docx").read_bytes() == b"version three"
-    assert len(list((data / "store/docs/.versions").iterdir())) == 2
-    # Old manifests were not rewritten, and still lead to the content of their time.
+    # The first version keeps the plain name; the others have the run and hash in theirs.
+    names = ["Plan.docx"] + [
+        f"Plan.{run_id}.{hashlib.sha256(content).hexdigest()[:12]}.docx"
+        for run_id, content in zip(runs[1:], versions[1:], strict=True)
+    ]
+    assert read_tree(data / "store/docs") == dict(zip(names, versions, strict=True))
+    assert len(check_records(data)) == 3
     for run_id, content in zip(runs, versions, strict=True):
         assert read_content(data, read_manifest(data, run_id)["docs/Plan.docx"]) == content
 

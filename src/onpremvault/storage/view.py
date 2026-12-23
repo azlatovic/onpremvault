@@ -17,7 +17,6 @@ from onpremvault.storage.format import (
     read_run_info,
 )
 from onpremvault.storage.names import key_suffix, with_suffix
-from onpremvault.storage.run import find_content
 
 
 @dataclass
@@ -80,23 +79,20 @@ def _parents(path: str) -> list[str]:
 
 def _materialise(store: Path, entry: Entry, target: Path, links: bool) -> str | None:
     """Create one file of the view; return a description if that is impossible."""
-    for _ in range(2):  # a running backup may move the file between finding and using it
-        source = find_content(store, entry)
+    source = store / entry.store
+    try:
+        intact = source.stat().st_size == entry.size
+    except (FileNotFoundError, NotADirectoryError):
+        intact = False
+    if not intact:
+        return "content is missing or has the wrong size"
+    if links:
         try:
-            if source.stat().st_size != entry.size:
-                continue
-            if links:
-                try:
-                    os.link(source, target)
-                    return None
-                except FileNotFoundError:
-                    raise
-                except OSError:
-                    pass
-            shutil.copyfile(source, target)
-            shutil.copystat(source, target)
-            target.chmod(0o640)
+            os.link(source, target)
             return None
-        except (FileNotFoundError, NotADirectoryError):
-            continue
-    return "content is missing or has the wrong size"
+        except OSError:
+            pass
+    shutil.copyfile(source, target)
+    shutil.copystat(source, target)
+    target.chmod(0o640)
+    return None

@@ -8,8 +8,8 @@ import pytest
 from archive_tools import (
     START,
     Clock,
+    check_records,
     dump_index,
-    read_changes,
     read_content,
     read_manifest,
     stored_contents,
@@ -58,11 +58,7 @@ def check_archive(data: Path) -> None:
     for run_id, state in zip(runs, expected, strict=False):
         manifest = read_manifest(data, run_id)
         assert {key: read_content(data, entry) for key, entry in manifest.items()} == state
-    for folder in (data / "runs").iterdir():
-        if (folder / "changes.jsonl").exists():
-            for change in read_changes(data, folder.name):
-                if change["op"] != "deleted":
-                    read_content(data, change)
+    check_records(data)
     assert set(FIRST.values()) <= stored_contents(data)
 
 
@@ -99,11 +95,13 @@ def test_power_failure_at_every_operation(tmp_path: Path, keep_names: bool) -> N
         archive.close()
         disk.fail(keep_names=keep_names)
         check_archive(data)
+        recorded = check_records(data)
 
         clock.advance(days=1)
         with Archive.open(data, index, clock=clock) as archive:
             run_second(archive)
             check_archive(data)
+            assert recorded.items() <= check_records(data).items()  # nothing recorded moved
             assert archive.get_delta_link("library") == "link-2"
             live = dump_index(index)
             report = archive.reindex()
@@ -135,6 +133,7 @@ def test_content_is_durable_before_it_is_recorded(tmp_path: Path) -> None:
         batch = [(name, path) for name, path in disk.operations[start:end] if store in path.parents]
         names = [name for name, _ in batch if name != "create"]
         assert names.count("sync_file") == names.count("rename") == count
+        assert "unlink" not in names
         assert names.index("rename") >= count  # all files are synced before the first rename
         synced = [path for name, path in batch if name == "sync_folder"]
         assert len(synced) == len(set(synced))  # each folder once

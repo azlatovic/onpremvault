@@ -52,7 +52,7 @@ def build_parser() -> argparse.ArgumentParser:
         "gc",
         help="report content that nothing refers to, or delete it with --delete",
         description="Report files in store/ that no manifest and no change list refers to. "
-        "Nothing is deleted without --delete. Files in .versions/ are never deleted.",
+        "Nothing is deleted without --delete.",
     )
     gc.add_argument(
         "--delete", action="store_true", help="delete the reported files, after a confirmation"

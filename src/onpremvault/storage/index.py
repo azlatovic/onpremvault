@@ -12,7 +12,7 @@ from onpremvault.storage.disk import FOLDER_MODE
 from onpremvault.storage.errors import ArchiveError, DamagedFile
 from onpremvault.storage.format import ENTRY_FIELDS, Change, Entry, RunInfo
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 FILE_NAME = "index.sqlite"
 
 _ENTRY_COLUMNS = ", ".join(ENTRY_FIELDS)
@@ -31,9 +31,8 @@ CREATE TABLE items ({_ENTRY_SCHEMA},
     PRIMARY KEY (key, valid_from_run));
 CREATE UNIQUE INDEX items_current ON items (key) WHERE valid_to_run IS NULL;
 CREATE TABLE contents (
-    version_store TEXT PRIMARY KEY, store TEXT NOT NULL, sha256 TEXT NOT NULL,
-    size INTEGER NOT NULL, key TEXT NOT NULL, source_version TEXT NOT NULL);
-CREATE INDEX contents_store ON contents (store);
+    store TEXT PRIMARY KEY, sha256 TEXT NOT NULL, size INTEGER NOT NULL,
+    key TEXT NOT NULL, source_version TEXT NOT NULL);
 CREATE INDEX contents_key ON contents (key);
 CREATE TABLE loaded (run TEXT PRIMARY KEY);
 CREATE TABLE runs ({", ".join(f"{name} NOT NULL" for name in _RUN_FIELDS)}, PRIMARY KEY (run));
@@ -52,13 +51,13 @@ CREATE TEMP TABLE pending ({_ENTRY_SCHEMA}, op TEXT NOT NULL, PRIMARY KEY (key))
 CREATE TEMP TABLE seen (key TEXT PRIMARY KEY);
 CREATE TEMP TABLE candidates (key TEXT PRIMARY KEY);
 CREATE TEMP TABLE complete (scope TEXT PRIMARY KEY);
+CREATE TEMP TABLE deletions (key TEXT PRIMARY KEY);
 """
 
 
 class Content(NamedTuple):
-    """A stored content, without the name that identifies it."""
+    """A stored content, without the place that identifies it."""
 
-    store: str
     sha256: str
     size: int
 
@@ -79,10 +78,8 @@ def read_known(folder: Path) -> tuple[dict[str, RunInfo], dict[str, Content]] | 
                 RunInfo(*row) for row in db.execute(f"SELECT {', '.join(_RUN_FIELDS)} FROM runs")
             ]
             contents = {
-                version_store: Content(*values)
-                for version_store, *values in db.execute(
-                    "SELECT version_store, store, sha256, size FROM contents"
-                )
+                store: Content(*values)
+                for store, *values in db.execute("SELECT store, sha256, size FROM contents")
             }
     except sqlite3.Error as error:
         raise ArchiveError(f"cannot read the index {path}: {error}") from error
@@ -193,15 +190,8 @@ class Index:
 
     def add_content(self, entry: Entry) -> None:
         self._db.execute(
-            "INSERT OR IGNORE INTO contents VALUES (?, ?, ?, ?, ?, ?)",
-            (
-                entry.version_store,
-                entry.store,
-                entry.sha256,
-                entry.size,
-                entry.key,
-                entry.source_version,
-            ),
+            "INSERT OR IGNORE INTO contents VALUES (?, ?, ?, ?, ?)",
+            (entry.store, entry.sha256, entry.size, entry.key, entry.source_version),
         )
 
     def is_loaded(self, run: str) -> bool:
@@ -210,20 +200,13 @@ class Index:
     def set_loaded(self, run: str) -> None:
         self._db.execute("INSERT OR IGNORE INTO loaded VALUES (?)", (run,))
 
-    def contents_at(self, store: str) -> Iterator[sqlite3.Row]:
-        """Yield the contents written to one place, newest first."""
-        return self._contents("store = ? ORDER BY rowid DESC", store)
-
-    def contents_with_hash(self, sha256: str) -> Iterator[sqlite3.Row]:
-        """Yield the contents with one hash. Slow (no index), only for repairs."""
-        return self._contents("sha256 = ?", sha256)
-
     def contents_of(self, key: str) -> Iterator[sqlite3.Row]:
         """Yield every content ever stored for an item, newest first."""
         return self._contents("key = ? ORDER BY rowid DESC", key)
 
-    def content(self, version_store: str) -> sqlite3.Row | None:
-        return next(self._contents("version_store = ?", version_store), None)
+    def content(self, store: str) -> sqlite3.Row | None:
+        """Return the content recorded for one place."""
+        return next(self._contents("store = ?", store), None)
 
     def all_contents(self) -> Iterator[sqlite3.Row]:
         return self._contents("true")
@@ -267,7 +250,7 @@ class Index:
     # --- the run in progress
 
     def reset_scratch(self) -> None:
-        for table in ("pending", "seen", "candidates", "complete"):
+        for table in ("pending", "seen", "candidates", "complete", "deletions"):
             self._db.execute(f"DELETE FROM temp.{table}")
 
     def pending(self, key: str) -> Entry | None:
@@ -291,19 +274,23 @@ class Index:
     def add_complete_scope(self, scope: str) -> None:
         self._db.execute("INSERT OR IGNORE INTO temp.complete VALUES (?)", (scope,))
 
-    def deletions(self) -> list[str]:
-        """Decide which items this run deletes: candidates that were not seen anywhere."""
-        rows = self._db.execute(
-            "SELECT key FROM items WHERE valid_to_run IS NULL"
+    def deletions(self) -> Iterator[Entry]:
+        """Decide which items this run deletes: candidates that were not seen anywhere.
+
+        Yields their last state, sorted by key.
+        """
+        self._db.execute("DELETE FROM temp.deletions")
+        self._db.execute(
+            "INSERT INTO temp.deletions SELECT key FROM items WHERE valid_to_run IS NULL"
             " AND (key IN (SELECT key FROM temp.candidates)"
             "      OR scope IN (SELECT scope FROM temp.complete))"
-            " AND key NOT IN (SELECT key FROM temp.seen) ORDER BY key"
-        ).fetchall()  # read to the end before the tables below change
-        self._db.execute("CREATE TEMP TABLE IF NOT EXISTS deletions (key TEXT PRIMARY KEY)")
-        self._db.execute("DELETE FROM temp.deletions")
-        keys = [row[0] for row in rows]
-        self._db.executemany("INSERT INTO temp.deletions VALUES (?)", ((key,) for key in keys))
-        return keys
+            " AND key NOT IN (SELECT key FROM temp.seen)"
+        )
+        rows = self._db.execute(
+            f"SELECT {_ENTRY_COLUMNS} FROM items WHERE valid_to_run IS NULL"
+            " AND key IN (SELECT key FROM temp.deletions) ORDER BY key"
+        )
+        return (_from_row(row) for row in rows)
 
     def new_state(self) -> Iterator[Entry]:
         """Yield the full state after the run in progress, sorted by key."""

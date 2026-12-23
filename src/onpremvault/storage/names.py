@@ -6,8 +6,8 @@ import re
 import unicodedata
 
 MAX_NAME_BYTES = 180
-VERSIONS_FOLDER = ".versions"
 TEMP_PREFIX = ".tmp-"
+HASH_DIGITS = 12
 
 _FORBIDDEN = re.compile(r'[\\/:*?"<>|\x00-\x1f\x7f\ud800-\udfff]')
 _DEVICE = re.compile(r"(con|prn|aux|nul|com[0-9]|lpt[0-9])(\..*)?", re.IGNORECASE)
@@ -20,7 +20,7 @@ def safe_name(name: str) -> str:
     if not name:
         return "_"
     lower = name.lower()
-    if lower == VERSIONS_FOLDER or lower.startswith(TEMP_PREFIX) or _DEVICE.fullmatch(name):
+    if lower.startswith(TEMP_PREFIX) or _DEVICE.fullmatch(name):
         name = "_" + name
     return _shorten(name)
 
@@ -30,19 +30,18 @@ def safe_path(path: str) -> str:
     return "/".join(safe_name(part) for part in path.split("/"))
 
 
-def version_path(path: str, run_id: str, sha256: str) -> str:
-    """Return where the content written to ``path`` in this run goes once superseded."""
-    folder, _, name = path.rpartition("/")
-    stem, extension = split_extension(name)
-    parts = [folder] if folder else []
-    return "/".join([*parts, VERSIONS_FOLDER, f"{stem}.{run_id}.{sha256[:12]}{extension}"])
+def version_path(path: str, run_id: str, sha256: str, number: int = 1) -> str:
+    """Return the name for new content if ``path`` is taken by other content.
+
+    A ``number`` above 1 gives further names, in case that one is taken too.
+    """
+    end = f"~{number}" if number > 1 else ""
+    return _insert(path, f".{run_id}.{sha256[:HASH_DIGITS]}{end}")
 
 
 def with_suffix(path: str, suffix: str) -> str:
     """Insert ``~suffix`` before the extension of the last part of ``path``."""
-    folder, slash, name = path.rpartition("/")
-    stem, extension = split_extension(name)
-    return f"{folder}{slash}{stem}~{suffix}{extension}"
+    return _insert(path, f"~{suffix}")
 
 
 def key_suffix(key: str) -> str:
@@ -58,11 +57,20 @@ def split_extension(name: str) -> tuple[str, str]:
     return stem, extension
 
 
-def _shorten(name: str) -> str:
-    """Cut the stem so that the name fits, without splitting a character."""
-    if len(name.encode()) <= MAX_NAME_BYTES:
-        return name
+def _insert(path: str, text: str) -> str:
+    """Insert ``text`` before the extension of the last part, which stays short enough."""
+    folder, slash, name = path.rpartition("/")
     stem, extension = split_extension(name)
-    room = MAX_NAME_BYTES - len(extension.encode())
-    stem = stem.encode()[:room].decode(errors="ignore").rstrip(". ")
-    return stem + extension
+    return f"{folder}{slash}{_fit(stem, text + extension)}"
+
+
+def _shorten(name: str) -> str:
+    return name if len(name.encode()) <= MAX_NAME_BYTES else _fit(*split_extension(name))
+
+
+def _fit(stem: str, ending: str) -> str:
+    """Join both; if that is too long, cut the stem, without splitting a character."""
+    room = MAX_NAME_BYTES - len(ending.encode())
+    if len(stem.encode()) > room:
+        stem = stem.encode()[:room].decode(errors="ignore").rstrip(". ")
+    return stem + ending

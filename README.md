@@ -81,7 +81,11 @@ opv gc --delete                 # delete that content after a confirmation (--ye
 ```
 
 Files in a view can be hardlinks to the archive. To edit them, build the view with
-`OPV_HARDLINKS=off`. The storage format is described in
+`OPV_HARDLINKS=off`.
+
+Files in `store/` are written once and never renamed or replaced. A later version of an item is a
+new file with the run and hash in its name, so the plain name is the oldest version; use
+`opv view` to see the current state. The format is described in
 [ADR 0001](docs/adr/0001-storage-format.md).
 
 `.env` is git-ignored and must never be committed. Keep the certificate's private key

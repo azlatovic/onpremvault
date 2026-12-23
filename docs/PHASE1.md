@@ -35,8 +35,9 @@ test tenant shows the 5 granted permissions.
 
 Format: `docs/adr/0001-storage-format.md`.
 
-- `store/` writer: temp file + atomic rename, read-only after write, never overwrite;
-  new versions as new files (`.versions/` for SharePoint)
+- `store/` writer: temp file + atomic rename into a new name, read-only after write; a stored
+  file is never renamed or replaced; new versions as new files with the run and hash in the
+  name (`Plan.<run id>.<hash>.docx`)
 - Run lifecycle: `runs/<YYYY-MM-DD_HHMM>/manifest.jsonl.gz`, `changes.jsonl`,
   optional `added/` (hardlinks only, no copies), `run.json` (makes the run finished)
 - Group commit: content is durable on disk before its line is written to `changes.jsonl`

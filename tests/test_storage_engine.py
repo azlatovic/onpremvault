@@ -12,6 +12,7 @@ import pytest
 from archive_tools import (
     START,
     Clock,
+    check_records,
     dump_index,
     index_rows,
     read_changes,
@@ -124,6 +125,8 @@ def test_content_changes_back(one_run: OneRun, data: Path) -> None:
     ]
 
     assert (data / "store/a").read_bytes() == b"A"
+    assert len(read_tree(data / "store")) == 2
+    check_records(data)
     assert [read_content(data, read_manifest(data, run)["a"]) for run in runs] == contents
 
 
@@ -220,19 +223,128 @@ def test_folder_replaces_file_and_back(one_run: OneRun, archive: Archive, data: 
 
 @pytest.mark.parametrize("left_behind", [b"new", b"something else"])
 def test_unknown_file_in_the_way(one_run: OneRun, data: Path, left_behind: bytes) -> None:
+    """A crash can leave a file that no record names: it is used if equal, and else stays."""
     one_run(lambda run: put(run, "a", b"old", "docs/a"))
     (data / "store/docs/b").write_bytes(left_behind)
+    inode = (data / "store/docs/b").stat().st_ino
 
     run_id = one_run(lambda run: put(run, "b", b"new", "docs/b"))
 
     assert read_content(data, read_manifest(data, run_id)["b"]) == b"new"
     assert stored_contents(data) == {b"old", b"new", left_behind}
+    assert len(read_tree(data / "store")) == len({b"old", b"new", left_behind})
+    assert (data / "store/docs/b").read_bytes() == left_behind
+    assert (data / "store/docs/b").stat().st_ino == inode
+    check_records(data)
+
+
+@pytest.mark.parametrize("kind", ["symlink", "folder", "broken symlink"])
+def test_something_else_in_the_way(one_run: OneRun, data: Path, kind: str) -> None:
+    (data / "store/docs").mkdir(parents=True)
+    (data / "outside").write_bytes(b"new")
+    if kind == "folder":
+        (data / "store/docs/b").mkdir()
+    else:
+        target = "outside" if kind == "symlink" else "nowhere"
+        (data / "store/docs/b").symlink_to(data / target)
+
+    run_id = one_run(lambda run: put(run, "b", b"new", "docs/b"))
+
+    assert read_manifest(data, run_id)["b"]["store"] != "docs/b"
+    check_records(data)
+
+
+def test_version_names_do_not_collide(
+    one_run: OneRun, archive: Archive, data: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Contents whose version names are equal, by hash prefix or by shortening, stay apart."""
+    from onpremvault.storage import names
+
+    monkeypatch.setattr(names, "HASH_DIGITS", 0)
+    long = "x" * 178
+
+    def steps(run: Run) -> None:
+        for n in range(4):
+            put(run, "same", b"same %d" % n, "docs/same.txt", version=str(n))
+            for end in "ab":  # equal once they are shortened for the suffix
+                put(run, end, b"%s %d" % (end.encode(), n), f"docs/{long}{end}", version=str(n))
+
+    run_id = one_run(steps)
+
+    assert len(check_records(data)) == len(read_tree(data / "store")) == 12
+    manifest = read_manifest(data, run_id)
+    assert read_content(data, manifest["same"]) == b"same 3"
+    assert read_content(data, manifest["a"]) == b"a 3"
+    assert read_content(data, manifest["b"]) == b"b 3"
+    assert all(len(path.name.encode()) <= 180 for path in (data / "store/docs").iterdir())
+    assert archive.gc().files == []
+
+
+def test_missing_content_is_restored_but_never_replaced(one_run: OneRun, data: Path) -> None:
+    """A recorded place stays reserved for its content, even if the file has disappeared."""
+    one_run(lambda run: put(run, "a", b"first"))
+    (data / "store/a").unlink()
+
+    one_run(lambda run: put(run, "a", b"second", version="2"))
+    assert not (data / "store/a").exists()
+
+    one_run(lambda run: put(run, "a", b"first", version="3"))
+    assert (data / "store/a").read_bytes() == b"first"
+    check_records(data)
+
+
+def test_damaged_content_is_stored_again_under_a_new_name(one_run: OneRun, data: Path) -> None:
+    one_run(lambda run: put(run, "a", b"first"))
+    (data / "store/a").chmod(0o644)
+    (data / "store/a").write_bytes(b"fir")
+
+    run_id = one_run(lambda run: put(run, "a", b"first", version="2"))
+
+    entry = read_manifest(data, run_id)["a"]
+    assert entry["store"] != "a"
+    assert read_content(data, entry) == b"first"
+    assert (data / "store/a").read_bytes() == b"fir"
+
+
+def test_stored_files_never_change(one_run: OneRun, archive: Archive, data: Path) -> None:
+    """After every kind of change, each file is still the same one at the same place."""
+
+    def files() -> dict[str, tuple[int, int, bytes]]:
+        return {
+            str(path.relative_to(data)): (
+                path.stat().st_ino,
+                path.stat().st_mtime_ns,
+                path.read_bytes(),
+            )
+            for path in (data / "store").rglob("*")
+            if path.is_file()
+        }
+
+    steps: list[Callable[[Run], object]] = [
+        lambda run: [put(run, "a", b"a1", "in/a"), put(run, "b", b"b1", "in/b")],
+        lambda run: run.reuse(item("a", "moved/a")),
+        lambda run: put(run, "a", b"a2", "in/a", version="2"),
+        lambda run: [put(run, "a", b"a3", "in/b", version="3"), run.mark_deleted("b")],
+        lambda run: put(run, "c", b"c1", "in/a"),
+        lambda run: put(run, "a", b"a1", "in/a", version="4"),
+        lambda run: run.scope_complete("s"),
+    ]
+    before: dict[str, tuple[int, int, bytes]] = {}
+    for step in steps:
+        one_run(step)
+        after = files()
+        assert before.items() <= after.items()
+        before = after
+        check_records(data)
+        assert archive.gc().files == []
+        assert archive.reindex().problems == []
+    assert sorted(content for *_, content in before.values()) == [b"a1", b"a2", b"a3", b"b1", b"c1"]
 
 
 def test_paths_are_sanitised(one_run: OneRun, data: Path) -> None:
-    one_run(lambda run: put(run, "a", b"x", "../a:b/.versions/č?.txt"))
+    one_run(lambda run: put(run, "a", b"x", "../a:b/.tmp-x/č?.txt"))
 
-    assert list(read_tree(data / "store")) == ["_/a_b/_.versions/č_.txt"]
+    assert list(read_tree(data / "store")) == ["_/a_b/_.tmp-x/č_.txt"]
 
 
 def test_failed_download_changes_nothing(one_run: OneRun, data: Path) -> None:

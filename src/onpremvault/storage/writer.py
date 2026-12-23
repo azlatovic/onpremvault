@@ -1,11 +1,15 @@
-"""Writing content into ``store/`` in batches (group commit, see ADR 0001)."""
+"""Writing content into ``store/`` in batches (group commit, see ADR 0001).
+
+A file in ``store/`` is written once, under a new name. This module never renames, replaces or
+removes one; it only removes its own temporary files.
+"""
 
 import hashlib
 import os
 import secrets
-import sqlite3
+import stat
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -29,14 +33,6 @@ class Temporary:
     path: Path
     sha256: str
     size: int
-
-
-@dataclass(frozen=True)
-class Location:
-    """Where content is or will be, relative to ``store/``."""
-
-    store: str
-    version_store: str
 
 
 @dataclass(frozen=True)
@@ -103,21 +99,37 @@ class Batch:
             raise
         return Temporary(temporary, digest.hexdigest(), size)
 
-    def location_for(self, key: str, path: str, sha256: str) -> tuple[Location, bool]:
-        """Choose where content goes; the second value tells whether it is already there."""
+    def place_for(self, key: str, path: str, content: Temporary) -> tuple[str, bool]:
+        """Choose where content goes; the second value tells whether it is already there.
+
+        A place that is recorded for other content, or taken by anything else, is never used.
+        """
+        now = self._index.pending(key) or self._index.current(key)
+        if now and now.sha256 == content.sha256 and self._is_intact(now.store, content.size):
+            return now.store, True
         for row in self._index.contents_of(key):
-            if row["sha256"] == sha256 and self._occupies_store(row):
-                return Location(row["store"], row["version_store"]), True
+            if row["sha256"] == content.sha256 and self._is_intact(row["store"], content.size):
+                return row["store"], True
         while (self._store / path).is_dir():
             path = with_suffix(path, "file")
-        version_store = version_path(path, self._run_id, sha256)
-        if row := self._index.content(version_store):
-            return Location(row["store"], version_store), True
-        return Location(path, version_store), False
+        for candidate in self._names(path, content.sha256):
+            if candidate.casefold() in self._stores:
+                self.commit()
+            recorded = self._index.content(candidate)
+            if recorded and recorded["sha256"] != content.sha256:
+                continue
+            if not os.path.lexists(self._store / candidate):
+                return candidate, False
+            if recorded:
+                if self._is_intact(candidate, content.size):
+                    return candidate, True
+            elif self._adopt(self._store / candidate, content.sha256):
+                return candidate, True
+        raise ArchiveError(f"cannot find a free name for {path}")
 
-    def conflicts(self, key: str, path: str) -> bool:
+    def is_staged(self, key: str) -> bool:
         """Tell whether the batch must be committed before this item can be handled."""
-        return key in self._keys or path.casefold() in self._stores
+        return key in self._keys
 
     def add(self, change: Change, temporary: Path | None) -> None:
         """Add a change, and commit the batch if it is large or old enough."""
@@ -136,30 +148,15 @@ class Batch:
         if not self._staged:
             return
         new = [
-            (staged.temporary, staged.change.entry)
+            (staged.temporary, self._store / staged.change.entry.store)
             for staged in self._staged
             if staged.temporary and staged.change.entry
         ]
         for temporary, _ in new:
             self._disk.sync_file(temporary)
-
-        renames: list[tuple[Path, Path]] = []
-        version_folders: set[Path] = set()
-        for temporary, entry in new:
-            target = self._store / entry.store
-            if os.path.lexists(target):
-                version_store, sha256 = self._identify(target)
-                if version_store is None and sha256 == entry.sha256:
-                    self._disk.unlink(temporary)  # already here since a crash
-                    continue
-                version_folders.update(self._move_away(target, version_store, sha256))
-            renames.append((temporary, target))
-        for folder in sorted(version_folders):
-            self._disk.sync_folder(folder)
-
-        for temporary, target in renames:
-            self._disk.rename(temporary, target)
-        for folder in sorted(self._folders | {temporary.parent for temporary, _ in new}):
+        for temporary, target in new:
+            self._disk.rename(temporary, target)  # fails if the name exists
+        for folder in sorted(self._folders | {target.parent for _, target in new}):
             self._disk.sync_folder(folder)
 
         self._record([staged.change for staged in self._staged])
@@ -168,47 +165,31 @@ class Batch:
         self._keys.clear()
         self._folders.clear()
 
-    def _identify(self, target: Path) -> tuple[str | None, str | None]:
-        """Find out which content is at ``target``: its reserved place, or else its hash."""
-        store = target.relative_to(self._store).as_posix()
-        for row in self._index.contents_at(store):
-            if self._occupies_store(row):
-                return row["version_store"], None
-        # Not known under this name: left by a crash, or a name that differs only in case.
-        with target.open("rb") as file:
-            sha256 = hashlib.file_digest(file, "sha256").hexdigest()
-        for row in self._index.contents_with_hash(sha256):
-            if row["store"].casefold() == store.casefold() and self._occupies_store(row):
-                return row["version_store"], sha256
-        return None, sha256
+    def _names(self, path: str, sha256: str) -> Iterator[str]:
+        """Yield the names to try for new content, the best one first."""
+        yield path
+        for number in range(1, 1000):
+            yield version_path(path, self._run_id, sha256, number)
 
-    def _move_away(self, target: Path, version_store: str | None, sha256: str | None) -> list[Path]:
-        """Move the file at ``target`` to ``.versions/``; return the folders to fsync."""
-        if version_store is None:
-            assert sha256 is not None
-            store = target.relative_to(self._store).as_posix()
-            version_store = self._free_version_path(store, sha256)
-        destination = self._store / version_store
-        folders = self._disk.make_folder(destination.parent)
-        self._disk.rename(target, destination)
-        return [*folders, destination.parent]
-
-    def _free_version_path(self, store: str, sha256: str) -> str:
-        """Return an unused name for content that no change list knows."""
-        first = version_path(store, self._run_id, sha256)
-        for name in (first, *(with_suffix(first, str(n)) for n in range(2, 100))):
-            if not os.path.lexists(self._store / name):
-                return name
-        raise ArchiveError(f"cannot find a free name for {store}")
-
-    def _occupies_store(self, row: sqlite3.Row) -> bool:
-        """Tell whether this content is still at the place where it was written."""
-        if os.path.lexists(self._store / row["version_store"]):
+    def _adopt(self, target: Path, sha256: str) -> bool:
+        """Use a file that no record names, left by a crash, if it has the right content."""
+        if not stat.S_ISREG(target.lstat().st_mode):
             return False
+        with target.open("rb") as file:
+            if hashlib.file_digest(file, "sha256").hexdigest() != sha256:
+                return False
+        target.chmod(READ_ONLY)
+        self._disk.sync_file(target)
+        self._folders.add(target.parent)
+        return True
+
+    def _is_intact(self, store: str, size: int) -> bool:
+        """Tell whether recorded content is still there, as far as its size shows."""
         try:
-            return (self._store / row["store"]).stat().st_size == row["size"]
+            status = (self._store / store).lstat()
         except (FileNotFoundError, NotADirectoryError):
             return False
+        return stat.S_ISREG(status.st_mode) and status.st_size == size
 
     def _is_file(self, path: str) -> bool:
         return (
