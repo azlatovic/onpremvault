@@ -3,7 +3,7 @@
 import json
 import threading
 from collections import defaultdict, deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import TracebackType
@@ -13,13 +13,18 @@ from urllib.parse import parse_qs, urlsplit
 
 @dataclass(frozen=True)
 class Reply:
-    """One scripted answer. ``cut_after`` drops the connection after that many bytes."""
+    """One scripted answer. ``cut_after`` drops the connection after that many bytes.
+
+    ``chunks`` produces a large body piece by piece; it needs a ``length``.
+    """
 
     status: int = 200
     json: Any = None
     body: bytes = b""
     headers: dict[str, str] = field(default_factory=dict)
     cut_after: int | None = None
+    chunks: Callable[[], Iterable[bytes]] | None = None
+    length: int = 0
 
     def content(self) -> bytes:
         return self.body if self.json is None else json.dumps(self.json).encode()
@@ -102,6 +107,9 @@ class FakeGraph:
         handler.send_response(reply.status)
         for name, value in reply.headers.items():
             handler.send_header(name, value)
-        handler.send_header("Content-Length", str(len(content)))
+        handler.send_header("Content-Length", str(reply.length or len(content)))
         handler.end_headers()
-        handler.wfile.write(content[: reply.cut_after])
+        if reply.chunks:
+            handler.wfile.writelines(reply.chunks())
+        else:
+            handler.wfile.write(content[: reply.cut_after])
