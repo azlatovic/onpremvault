@@ -434,7 +434,7 @@ def test_free_space(
     assert ("OPV_FREE_MIN" in capsys.readouterr().err) == (backup == 2)
     caplog.clear()
     assert main(["reindex"]) == 0
-    assert any("free" in r.message for r in caplog.records if r.levelname == "WARNING") == (
+    assert any("GB free in" in r.message for r in caplog.records if r.levelname == "WARNING") == (
         free < 50
     )
     assert main(["gc", "--delete", "--yes"]) == 0
