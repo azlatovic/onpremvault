@@ -1,11 +1,13 @@
 """``opv check`` with sign-in replaced by a stub."""
 
 import base64
+import errno
 import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+from archive_tools import guard, read_tree
 from certs import write_certificate
 
 from onpremvault import check
@@ -13,6 +15,9 @@ from onpremvault.cli import main
 from onpremvault.features import DEFAULT_FEATURES
 from onpremvault.graph.auth import AuthError
 from onpremvault.graph.permissions import is_read_only
+from onpremvault.storage import create_archive
+from onpremvault.storage import guard as storage_guard
+from onpremvault.storage.disk import Disk
 
 ALL_FIVE = [feature.permission for feature in DEFAULT_FEATURES]
 
@@ -28,12 +33,24 @@ class Setup:
         monkeypatch.setenv("OPV_TENANT_ID", "tenant")
         monkeypatch.setenv("OPV_CLIENT_ID", "client")
         monkeypatch.delenv("OPV_FEATURES", raising=False)
+        self.data = directory / "data"
+        self.data.mkdir()
+        monkeypatch.setenv("OPV_DATA_DIR", str(self.data))
+        monkeypatch.setenv("OPV_INDEX_DIR", str(directory / "index"))
+        monkeypatch.setenv("OPV_ARCHIVE_ID", create_archive(self.data, guard()))
+        # Not the filesystem of the machine that runs the tests.
+        self.mount("xfs")
         self.certificate_expires_in(timedelta(days=365))
 
     def certificate_expires_in(self, period: timedelta) -> None:
         cert_file, key_file = write_certificate(self.directory, datetime.now(UTC) + period)
         self.monkeypatch.setenv("OPV_CERT_FILE", str(cert_file))
         self.monkeypatch.setenv("OPV_KEY_FILE", str(key_file))
+
+    def mount(self, filesystem: str) -> None:
+        mountinfo = self.directory / "mountinfo"
+        mountinfo.write_text(f"1 0 8:1 / {self.data} rw - {filesystem} /dev/sdb1 rw\n")
+        self.monkeypatch.setattr(storage_guard, "MOUNTINFO", mountinfo)
 
     def token(self) -> str:
         if self.error:
@@ -163,3 +180,98 @@ def test_sign_in_error(setup: Setup, capsys: pytest.CaptureFixture[str]) -> None
 )
 def test_is_read_only(permission: str, expected: bool) -> None:
     assert is_read_only(permission) is expected
+
+
+# --- storage
+
+
+def test_storage(setup: Setup, capsys: pytest.CaptureFixture[str]) -> None:
+    before = read_tree(setup.data)
+    assert main(["check"]) == 0
+
+    output = capsys.readouterr().out
+    assert f"xfs mounted at {setup.data}" in output
+    assert "Write test  OK" in output
+    assert "Hardlinks   supported" in output
+    assert "5 of 5 permissions granted" in output
+    assert read_tree(setup.data) == before
+
+
+@pytest.mark.parametrize("filesystem", ["nfs4", "cifs"])
+def test_network_filesystem_is_only_a_warning(
+    setup: Setup, capsys: pytest.CaptureFixture[str], filesystem: str
+) -> None:
+    setup.mount(filesystem)
+    assert main(["check"]) == 0
+    assert f"network filesystem ({filesystem})" in capsys.readouterr().out
+
+
+def test_no_hardlinks(
+    setup: Setup, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def refuse(self: Disk, source: Path, target: Path) -> None:
+        raise PermissionError(errno.EPERM, "Operation not permitted")
+
+    monkeypatch.setattr(Disk, "link", refuse)
+    assert main(["check"]) == 0
+    assert "Hardlinks   not supported" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(("free", "code"), [(60, 0), (40, 1), (5, 2)])
+def test_free_space(
+    setup: Setup,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    free: int,
+    code: int,
+) -> None:
+    monkeypatch.setenv("OPV_FREE_WARN", "")  # the defaults: 50G and 10G
+    monkeypatch.setenv("OPV_FREE_MIN", "")
+    monkeypatch.setattr(Disk, "free_space", lambda self, path: free << 30)
+    assert main(["check"]) == code
+    captured = capsys.readouterr()
+    assert ("only" in captured.out + captured.err) == (code > 0)
+
+
+@pytest.mark.parametrize(
+    "problem",
+    ["unmounted", "no marker", "wrong ID", "no ID", "tenant", "no settings", "EIO", "gone"],
+)
+def test_storage_problem_does_not_hide_the_rest(
+    setup: Setup, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], problem: str
+) -> None:
+    def fail(self: Disk, path: Path) -> bytes:
+        raise OSError(errno.EIO, "Input/output error", str(path))
+
+    if problem == "unmounted":
+        monkeypatch.setenv("OPV_ALLOW_UNMOUNTED", "")
+        storage_guard.MOUNTINFO.write_text("1 0 8:1 / / rw - ext4 /dev/sda1 rw\n")
+    elif problem == "no marker":
+        (setup.data / ".system/install.json").unlink()
+    elif problem == "wrong ID":
+        monkeypatch.setenv("OPV_ARCHIVE_ID", "other")
+    elif problem == "no ID":
+        monkeypatch.delenv("OPV_ARCHIVE_ID")
+    elif problem == "tenant":
+        monkeypatch.setenv("OPV_TENANT_ID", "other")
+    elif problem == "no settings":
+        monkeypatch.delenv("OPV_DATA_DIR")
+    elif problem == "EIO":
+        monkeypatch.setattr(Disk, "read", fail)
+    else:
+        setup.data.rename(setup.data.with_name("moved"))
+
+    assert main(["check"]) == 2
+
+    captured = capsys.readouterr()
+    assert "ERROR" in captured.err
+    assert "5 of 5 permissions granted" in captured.out
+    assert "Write test" not in captured.out
+
+
+def test_connection_problem_does_not_hide_the_storage(
+    setup: Setup, capsys: pytest.CaptureFixture[str]
+) -> None:
+    setup.error = AuthError("Sign-in failed")
+    assert main(["check"]) == 2
+    assert "Write test  OK" in capsys.readouterr().out

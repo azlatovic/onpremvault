@@ -225,9 +225,12 @@ class Archive:
             log.warning("%s", error)
         return build_view(self._data, when, target, links=self._links)
 
-    def gc(self) -> GarbageReport:
-        """Report content that no manifest and no change list refers to."""
-        with self._writing():
+    def gc(self, *, to_delete: bool = False) -> GarbageReport:
+        """Report content that no manifest and no change list refers to.
+
+        With ``to_delete``, an archive of another tenant is refused already here.
+        """
+        with self._writing(tenant=to_delete):
             return find_garbage(self._data)
 
     def delete_garbage(self, report: GarbageReport) -> DeletionResult:

@@ -17,7 +17,7 @@ from archive_tools import (
 )
 from crashing_disk import CrashingDisk, PowerFailure
 
-from onpremvault.storage import Archive, Item
+from onpremvault.storage import Archive, Item, RunSummary
 
 FIRST = {"docs/a": b"a1", "docs/b": b"b1", "docs/c": b"c1"}
 SECOND = {"docs/a": b"a2", "docs/b": b"b1", "docs/sub/d": b"d1", "e": b"e1"}
@@ -35,7 +35,7 @@ def run_first(archive: Archive) -> None:
     run.finish_run()
 
 
-def run_second(archive: Archive) -> None:
+def run_second(archive: Archive) -> RunSummary:
     """Bring the archive to ``SECOND``, from any point an interrupted run left it at."""
     link = archive.get_delta_link("library")
     assert link in ("link-1", "link-2")
@@ -45,7 +45,7 @@ def run_second(archive: Archive) -> None:
             run.put_item(item(key, content.decode()), io.BytesIO(content))
     run.scope_complete("library")
     run.set_delta_link("library", "link-2")
-    run.finish_run()
+    return run.finish_run()
 
 
 def finished_runs(data: Path) -> list[str]:

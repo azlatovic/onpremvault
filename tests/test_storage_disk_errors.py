@@ -60,8 +60,8 @@ def test_error_at_every_operation(tmp_path: Path, template: Path, once: bool) ->
             data, index, clock=clock, disk=FailingDisk(fail_at, once=once)
         ) as archive:
             try:
-                run_second(archive)
                 failed = False
+                assert run_second(archive).problem  # no error goes unnoticed
             except OSError as error:
                 assert error.errno == errno.EIO
                 failed = True

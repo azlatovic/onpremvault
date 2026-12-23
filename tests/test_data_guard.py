@@ -123,13 +123,17 @@ def test_identity(
     assert archive.tenant.requests(".") == []
 
 
+@pytest.mark.parametrize("garbage", [True, False])
 @pytest.mark.parametrize("command", ["backup", "gc --delete", "reindex"])
 def test_disk_of_another_customer(
     archive: Setup,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     command: str,
+    garbage: bool,
 ) -> None:
+    if not garbage:
+        (archive.data / "store/garbage").unlink()
     monkeypatch.setenv("OPV_TENANT_ID", "other-tenant")
     before = snapshot(archive.data)
 

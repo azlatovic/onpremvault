@@ -21,10 +21,11 @@ def build_parser() -> argparse.ArgumentParser:
     commands = parser.add_subparsers(dest="command", metavar="<command>")
     commands.add_parser(
         "check",
-        help="check the certificate, sign-in and Graph permissions",
+        help="check Graph permissions and the archive's disk",
         description="Check the certificate, sign-in and the Graph permissions that the "
-        "enabled features need. Exit code: 0 all good, 1 a permission is missing or the "
-        "certificate expires within 30 days, 2 configuration or sign-in error.",
+        "enabled features need, and whether a backup can write to the archive. Exit code: "
+        "0 all good, 1 a permission is missing, the certificate expires within 30 days or "
+        "space is low, 2 configuration or sign-in error, or a backup cannot write.",
     )
     init = commands.add_parser(
         "init",

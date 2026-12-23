@@ -74,7 +74,7 @@ def run_gc(env: Mapping[str, str], *, delete: bool = False, yes: bool = False) -
     """List unreferenced content; with ``delete`` also remove it, after a question."""
 
     def gc(archive: Archive) -> list[str]:
-        report = archive.gc()
+        report = archive.gc(to_delete=delete)
         for file in report.files:
             print(_printable(file))
         for file in report.kept:

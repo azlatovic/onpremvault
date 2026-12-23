@@ -1,10 +1,10 @@
-"""``opv check``: is the certificate valid, does sign-in work, are permissions granted?"""
+"""``opv check``: could a backup run now? Checks Microsoft 365 and the archive's disk."""
 
 import sys
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 
-from onpremvault.config import ConfigError, load_connection_config
+from onpremvault.config import ConfigError, load_connection_config, load_storage_config
 from onpremvault.graph.auth import (
     AuthError,
     Certificate,
@@ -13,16 +13,43 @@ from onpremvault.graph.auth import (
     token_roles,
 )
 from onpremvault.graph.permissions import check_permissions, is_read_only
+from onpremvault.storage import Archive, ArchiveError, describe_error
+from onpremvault.storage.guard import size_text
 
 EXPIRY_WARNING = timedelta(days=30)
 
 EXIT_OK = 0
-EXIT_PROBLEM = 1  # permission missing, or certificate expired or about to expire
-EXIT_CANNOT_CHECK = 2  # configuration or sign-in error
+EXIT_PROBLEM = 1  # permission missing, certificate about to expire, or little free space
+EXIT_CANNOT_CHECK = 2  # configuration or sign-in error, or the archive cannot be written
 
 
 def run_check(env: Mapping[str, str]) -> int:
-    """Print the state of the Graph connection and return the process exit code."""
+    """Print the state of both sides and return the worse exit code."""
+    print("Microsoft 365")
+    connection = _check_connection(env)
+    print("\nStorage")
+    return max(connection, _check_storage(env))
+
+
+def _check_storage(env: Mapping[str, str]) -> int:
+    try:
+        config = load_storage_config(env)
+        with Archive.open(config.data_dir, config.index_dir, guard=config.guard) as archive:
+            state = archive.check()
+    except (ConfigError, ArchiveError, OSError) as error:
+        print(f"ERROR: {describe_error(error)}", file=sys.stderr)
+        return EXIT_CANNOT_CHECK
+    print(f"  Archive     {config.guard.archive_id} in {config.data_dir}")
+    print(f"  Disk        {state.mount.filesystem} mounted at {state.mount.path}")
+    print(f"  Free space  {size_text(state.free)}")
+    print("  Write test  OK")
+    print(f"  Hardlinks   {'supported' if state.hardlinks else 'not supported'}")
+    for warning in state.warnings:
+        print(f"WARNING: {warning}")
+    return EXIT_PROBLEM if state.low_space else EXIT_OK
+
+
+def _check_connection(env: Mapping[str, str]) -> int:
     try:
         config = load_connection_config(env)
         certificate = load_certificate(config.cert_file)

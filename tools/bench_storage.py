@@ -41,6 +41,7 @@ import sys
 import time
 from collections import Counter
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import BinaryIO
@@ -136,13 +137,14 @@ def benchmark(folder: Path, mode: str, count: int) -> None:
     commits: list[tuple[float, int]] = []
     record_commits(commits)
     now = FIRST_RUN
+    guard = Guard(None, free_warn=0, free_min=0)
     megabytes = sum(source.sizes) / 1e6
     print(f"OPV_HARDLINKS={mode}: {count} items, {megabytes:.0f} MB in {folder}")
 
     with Archive.open(
         data,
         folder / "index",
-        guard=Guard(create_archive(data, Guard(None))),
+        guard=replace(guard, archive_id=create_archive(data, guard)),
         hardlinks="off" if mode == "off" else "auto",
         clock=lambda: now,
         disk=disk,
