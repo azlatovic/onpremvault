@@ -298,7 +298,7 @@ class Index:
             " AND (key IN (SELECT key FROM temp.candidates)"
             "      OR scope IN (SELECT scope FROM temp.complete))"
             " AND key NOT IN (SELECT key FROM temp.seen) ORDER BY key"
-        )
+        ).fetchall()  # read to the end before the tables below change
         self._db.execute("CREATE TEMP TABLE IF NOT EXISTS deletions (key TEXT PRIMARY KEY)")
         self._db.execute("DELETE FROM temp.deletions")
         keys = [row[0] for row in rows]

@@ -1,0 +1,80 @@
+"""A test setup for whole backups: fake tenant, archive and clock."""
+
+import re
+from pathlib import Path
+from typing import Any
+
+from archive_tools import Clock, dump_index, read_changes, read_content, read_manifest
+from fake_mailbox import FakeTenant
+
+from onpremvault.backup import BackupResult, back_up
+from onpremvault.config import MailboxConfig
+from onpremvault.graph.client import GraphClient
+from onpremvault.storage import Archive
+
+
+class Tokens:
+    def get_token(self) -> str:
+        return "secret-token"
+
+    def discard_token(self) -> None:
+        pass
+
+
+class Setup:
+    """Runs backups of a fake tenant and reads the archive without the storage API."""
+
+    def __init__(self, folder: Path, tenant: FakeTenant) -> None:
+        self.data = folder / "data"
+        self.data.mkdir()
+        self.index = folder / "index"
+        self.tenant = tenant
+        self.clock = Clock()
+        self.features = ["mail"]
+        self.mailboxes = MailboxConfig(None)
+        self.run_id = ""
+
+    def open(self) -> Archive:
+        return Archive.open(self.data, self.index, clock=self.clock)
+
+    def client(self) -> GraphClient:
+        return GraphClient(Tokens(), base_url=self.tenant.server.url, sleep=lambda _: None)
+
+    def back_up(self, **expected: int) -> BackupResult:
+        """Run a backup; ``expected`` are the wanted totals, everything not named must be 0."""
+        self.tenant.forget_requests()
+        with self.open() as archive:
+            result = back_up(self.client(), archive, self.mailboxes, self.features)
+        self.clock.advance(days=1)
+        self.run_id = result.run.run_id
+        names = ("added", "changed", "deleted", "errors")
+        found = {name: getattr(result.run, name) for name in names if getattr(result.run, name)}
+        assert found == expected
+        return result
+
+    def manifest(self) -> dict[str, dict[str, Any]]:
+        return read_manifest(self.data, self.run_id)
+
+    def paths(self) -> dict[str, str]:
+        """Return the content of all current items by path, without the hashes in the names."""
+        return {
+            re.sub(r"_[0-9a-f]{8}(\.\w+)$", r"\1", entry["path"]): read_content(
+                self.data, entry
+            ).decode()
+            for entry in self.manifest().values()
+        }
+
+    def changes(self) -> list[tuple[str, str]]:
+        return [(line["op"], line["key"]) for line in read_changes(self.data, self.run_id)]
+
+    def downloads(self) -> list[str]:
+        return self.tenant.requests(r"\$value$")
+
+    def stored_files(self) -> int:
+        return sum(path.is_file() for path in (self.data / "store").rglob("*"))
+
+    def check_reindex(self) -> None:
+        live = dump_index(self.index)
+        with self.open() as archive:
+            assert archive.reindex().problems == []
+        assert dump_index(self.index) == live
