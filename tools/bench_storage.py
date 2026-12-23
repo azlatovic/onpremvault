@@ -45,7 +45,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import BinaryIO
 
-from onpremvault.storage import Archive, Item, Run
+from onpremvault.storage import Archive, Guard, Item, Run, create_archive
 from onpremvault.storage.disk import Disk
 from onpremvault.storage.writer import Batch
 
@@ -142,6 +142,7 @@ def benchmark(folder: Path, mode: str, count: int) -> None:
     with Archive.open(
         data,
         folder / "index",
+        guard=Guard(create_archive(data)),
         hardlinks="off" if mode == "off" else "auto",
         clock=lambda: now,
         disk=disk,

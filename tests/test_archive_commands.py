@@ -5,12 +5,12 @@ from datetime import datetime
 from pathlib import Path
 
 import pytest
-from archive_tools import START, Clock, read_tree
+from archive_tools import START, TENANT, Clock, archive_id, open_archive, read_tree
 
 from onpremvault.archive_commands import parse_time
 from onpremvault.cli import main
 from onpremvault.config import ConfigError, load_storage_config
-from onpremvault.storage import Archive, Item, Retention
+from onpremvault.storage import Item, Retention
 
 
 @pytest.fixture
@@ -21,10 +21,12 @@ def data(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("OPV_DATA_DIR", str(data))
     monkeypatch.setenv("OPV_INDEX_DIR", str(index))
-    with Archive.open(data, index, clock=Clock()) as archive:
+    with open_archive(data, index, clock=Clock()) as archive:
         run = archive.begin_run()
         run.put_item(Item("a", "s", "file", "docs/a.txt", START, "1"), io.BytesIO(b"content"))
         run.finish_run()
+    monkeypatch.setenv("OPV_TENANT_ID", TENANT)
+    monkeypatch.setenv("OPV_ARCHIVE_ID", str(archive_id(data)))
     return data
 
 

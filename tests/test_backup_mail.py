@@ -439,7 +439,7 @@ def test_lookup_failure_starts_no_run(setup: Setup, tenant: FakeTenant) -> None:
     tenant.failures["^/users$"] = DENIED
     with pytest.raises(GraphError):
         setup.back_up()
-    assert not (setup.data / "runs").exists()
+    assert list((setup.data / "runs").iterdir()) == []
 
 
 # --- concurrency and logs

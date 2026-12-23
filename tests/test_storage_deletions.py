@@ -4,9 +4,9 @@ import io
 from pathlib import Path
 
 import pytest
-from archive_tools import START, Clock, read_changes, read_manifest
+from archive_tools import START, Clock, open_archive, read_changes, read_manifest
 
-from onpremvault.storage import Archive, Item
+from onpremvault.storage import Item
 
 
 @pytest.mark.parametrize("by_scope", [False, True], ids=["marked", "complete scope"])
@@ -22,7 +22,7 @@ def test_deletions_after_reopening(tmp_path: Path, deleted: int, kept: int, by_s
     data.mkdir()
     clock = Clock()
     gone = [f"gone{n}" for n in range(deleted)]
-    with Archive.open(data, tmp_path / "index", clock=clock) as archive:
+    with open_archive(data, tmp_path / "index", clock=clock) as archive:
         run = archive.begin_run()
         for key in (*gone, *(f"kept{n}" for n in range(kept))):
             item = Item(key, f"scope-{key[:4]}", "file", key, START, "1")
@@ -30,7 +30,7 @@ def test_deletions_after_reopening(tmp_path: Path, deleted: int, kept: int, by_s
         run.finish_run()
     clock.advance(days=1)
 
-    with Archive.open(data, tmp_path / "index", clock=clock) as archive:
+    with open_archive(data, tmp_path / "index", clock=clock) as archive:
         run = archive.begin_run()
         if by_scope:
             run.scope_complete("scope-gone")

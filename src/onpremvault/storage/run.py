@@ -76,6 +76,7 @@ class Run:
         started: datetime,
         clock: Callable[[], datetime],
         links: bool,
+        before_end: Callable[[], None],
         on_finished: Callable[[RunInfo], None],
     ) -> None:
         self.run_id = run_id
@@ -86,6 +87,7 @@ class Run:
         self._started = started
         self._clock = clock
         self._links = links
+        self._before_end = before_end
         self._on_finished = on_finished
         self._lock = threading.RLock()
         self._open = True
@@ -228,6 +230,7 @@ class Run:
             self._disk.write_atomic(
                 self._folder / MANIFEST, manifest_chunks(info, self._index.new_state())
             )
+            self._before_end()
             self._disk.write_atomic(self._folder / RUN_FILE, [info.to_json()])
             # The run counts from here on.
             changes = self._index.scope_changes()

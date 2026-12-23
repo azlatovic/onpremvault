@@ -21,6 +21,7 @@ from onpremvault.storage.format import (
     read_run_info,
 )
 from onpremvault.storage.gc import DeletionResult, GarbageReport, delete_garbage, find_garbage
+from onpremvault.storage.guard import Guard, check_identity, read_marker, tenant_problem
 from onpremvault.storage.index import Index
 from onpremvault.storage.lock import WriterLock
 from onpremvault.storage.names import TEMP_PREFIX
@@ -51,6 +52,7 @@ class Archive:
         data: Path,
         index_folder: Path,
         *,
+        guard: Guard,
         hardlinks: Hardlinks,
         retention: Retention,
         settings: Mapping[str, str],
@@ -58,6 +60,7 @@ class Archive:
         disk: Disk,
     ) -> None:
         self._data = data
+        self._guard = guard
         self._runs = data / "runs"
         self._index_folder = index_folder
         self._links = hardlinks == "auto"
@@ -75,24 +78,27 @@ class Archive:
         data: Path,
         index_folder: Path,
         *,
+        guard: Guard,
         hardlinks: Hardlinks = "auto",
         retention: Retention | None = None,
         settings: Mapping[str, str] | None = None,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         disk: Disk | None = None,
     ) -> Self:
-        """Open an archive in an existing folder. Nothing is written yet.
+        """Open an archive. Nothing is written yet; ``create_archive`` makes a new one.
 
-        Raises ``ArchiveError`` if the archive has another format version.
+        Raises ``ArchiveError`` if the archive has another format version. ``guard`` says which
+        archive it must be; that is checked before anything is written.
 
         ``settings`` are the ``OPV_*`` settings; the harmless ones are saved in ``.system/``.
         """
         if not data.is_dir():
-            raise ArchiveError(f"the data folder {data} does not exist")
+            raise ArchiveError(f"the data folder {data} does not exist. Is the disk mounted?")
         check_format(data)
         return cls(
             data,
             index_folder,
+            guard=guard,
             hardlinks=hardlinks,
             retention=retention or Retention(),
             settings=settings or {},
@@ -116,18 +122,30 @@ class Archive:
             self._index = None
         self._lock.release()
 
+    def check(self, *, tenant: bool = True) -> None:
+        """Raise ``ArchiveError`` unless this is the expected archive.
+
+        Without ``tenant``, an archive of another tenant only gives a warning.
+        """
+        check_identity(self._data, self._guard)
+        problem = tenant_problem(self._data, read_marker(self._data) or {}, self._guard.tenant_id)
+        if problem and tenant:
+            raise ArchiveError(problem)
+        if problem:
+            log.warning("%s", problem)
+
     # --- runs
 
     def begin_run(self) -> Run:
         """Start a run; only one can be in progress per archive."""
         if self._run:
             raise ArchiveError(f"run {self._run.run_id} is still in progress")
+        self.check()
         self._prepare()
         self._lock.acquire()
         try:
             index = self._current_index()
-            # Before the first run folder exists, so that every archive names its format.
-            save_settings(self._disk, self._data / ".system", self._settings)
+            save_settings(self._disk, self._data, self._settings, self._guard)
             self._clean_up()
             started = self._clock().astimezone(UTC)
             self._run = Run(
@@ -138,6 +156,7 @@ class Archive:
                 started=started,
                 clock=self._clock,
                 links=self._links,
+                before_end=self.check,
                 on_finished=self._after_run,
             )
         except BaseException:
@@ -156,7 +175,15 @@ class Archive:
     # --- other operations
 
     def view(self, when: datetime, target: Path) -> ViewResult:
-        """Build a folder with the state at a time. Needs neither the index nor the lock."""
+        """Build a folder with the state at a time. Needs neither the index nor the lock.
+
+        It must also work on a rescued disk, so an unexpected archive only gives a warning.
+        """
+        try:
+            if self._guard.archive_id:
+                check_identity(self._data, self._guard)
+        except ArchiveError as error:
+            log.warning("%s", error)
         return build_view(self._data, when, target, links=self._links)
 
     def gc(self) -> GarbageReport:
@@ -169,13 +196,13 @@ class Archive:
 
         Raises ``ArchiveError`` without deleting anything if the archive is not in order.
         """
-        with self._writing():
+        with self._writing(tenant=True):
             return delete_garbage(self._disk, self._data, self._index_folder, report, self._clock())
 
     def reindex(self) -> ReindexReport:
         """Rebuild the index from ``runs/`` and check that all content exists."""
         report = ReindexReport()
-        with self._writing():
+        with self._writing(tenant=True):
             index = self._open_index()
             if index.last_run() and not self._finished_runs():
                 raise ArchiveError(f"{self._runs} is empty. Is the right disk mounted?")
@@ -248,10 +275,11 @@ class Archive:
                 self._disk.sync_folder(folder)
 
     @contextmanager
-    def _writing(self) -> Iterator[None]:
+    def _writing(self, *, tenant: bool = False) -> Iterator[None]:
         """Hold the writer lock outside a run."""
         if self._run:
             raise ArchiveError(f"run {self._run.run_id} is still in progress")
+        self.check(tenant=tenant)
         self._prepare()
         self._lock.acquire()
         try:

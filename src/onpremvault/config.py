@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Literal
 
 from onpremvault.features import DEFAULT_FEATURES, FEATURES, Feature
-from onpremvault.storage import Retention
+from onpremvault.storage import Guard, Retention
 
 
 class ConfigError(Exception):
@@ -64,6 +64,7 @@ class StorageConfig:
     index_dir: Path
     hardlinks: Literal["auto", "off"]
     retention: Retention
+    guard: Guard
 
 
 def load_storage_config(env: Mapping[str, str]) -> StorageConfig:
@@ -103,7 +104,13 @@ def load_storage_config(env: Mapping[str, str]) -> StorageConfig:
 
     if problems:
         raise ConfigError("\n".join(problems))
-    return StorageConfig(data_dir, index_dir, "off" if hardlinks == "off" else "auto", retention)
+    guard = Guard(
+        archive_id=env.get("OPV_ARCHIVE_ID", "").strip() or None,
+        tenant_id=env.get("OPV_TENANT_ID", "").strip() or None,
+    )
+    return StorageConfig(
+        data_dir, index_dir, "off" if hardlinks == "off" else "auto", retention, guard
+    )
 
 
 @dataclass(frozen=True)

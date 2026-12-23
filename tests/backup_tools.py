@@ -3,6 +3,7 @@
 import base64
 import json
 import logging
+import os
 import re
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -10,14 +11,22 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from archive_tools import Clock, dump_index, read_changes, read_content, read_manifest
+from archive_tools import (
+    TENANT,
+    Clock,
+    dump_index,
+    open_archive,
+    read_changes,
+    read_content,
+    read_manifest,
+)
 from fake_mailbox import FakeTenant
 
 from onpremvault import backup_command
 from onpremvault.backup import BackupResult, back_up
 from onpremvault.config import MailboxConfig
 from onpremvault.graph.client import GraphClient
-from onpremvault.storage import Archive
+from onpremvault.storage import Archive, create_archive
 
 
 class Tokens:
@@ -42,10 +51,11 @@ class Setup:
         self.run_id = ""
 
     def create(self) -> None:
-        """Create the archive, unless there is one."""
+        """Create the archive and put its ID into the environment."""
+        os.environ["OPV_ARCHIVE_ID"] = create_archive(self.data, tenant_id=TENANT)
 
     def open(self) -> Archive:
-        return Archive.open(self.data, self.index, clock=self.clock)
+        return open_archive(self.data, self.index, clock=self.clock)
 
     def client(self) -> GraphClient:
         return GraphClient(Tokens(), base_url=self.tenant.server.url, sleep=lambda _: None)
@@ -130,7 +140,8 @@ def command_setup(
     for name in ("cert.pem", "key.pem"):
         (folder / name).write_text("placeholder")
     settings = {
-        "OPV_TENANT_ID": "tenant",
+        "OPV_TENANT_ID": TENANT,
+        "OPV_ARCHIVE_ID": "",
         "OPV_CLIENT_ID": "client",
         "OPV_CERT_FILE": str(folder / "cert.pem"),
         "OPV_KEY_FILE": str(folder / "key.pem"),

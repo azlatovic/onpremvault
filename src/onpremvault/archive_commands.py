@@ -1,4 +1,4 @@
-"""``opv view``, ``opv reindex`` and ``opv gc``.
+"""``opv init``, ``opv view``, ``opv reindex`` and ``opv gc``.
 
 Exit codes: 0 success, 1 problems found in the archive, 2 the command could not run.
 """
@@ -10,7 +10,7 @@ from datetime import datetime, time
 from pathlib import Path
 
 from onpremvault.config import ConfigError, load_storage_config
-from onpremvault.storage import Archive, ArchiveError
+from onpremvault.storage import Archive, ArchiveError, create_archive
 
 
 def parse_time(value: str) -> datetime:
@@ -22,6 +22,27 @@ def parse_time(value: str) -> datetime:
     if len(value) <= len("YYYY-MM-DD"):
         when = datetime.combine(when, time.max)
     return when if when.tzinfo else when.astimezone()
+
+
+def run_init(env: Mapping[str, str], *, existing: bool = False) -> int:
+    """Create an archive, or give an existing one an ID, and print the setting for it."""
+    try:
+        config = load_storage_config(env)
+        if not config.guard.tenant_id:
+            raise ConfigError("OPV_TENANT_ID is not set")
+        archive_id = create_archive(
+            config.data_dir,
+            tenant_id=config.guard.tenant_id,
+            client_id=env.get("OPV_CLIENT_ID", "").strip() or None,
+            existing=existing,
+        )
+    except (ConfigError, ArchiveError, OSError) as error:
+        print(f"ERROR: {error}", file=sys.stderr)
+        return 2
+    print(f"{config.data_dir}: {'archive ID added' if existing else 'archive created'}.")
+    print("Put this line into .env, replacing any other OPV_ARCHIVE_ID, and load the file again:")
+    print(f"OPV_ARCHIVE_ID={archive_id}")
+    return 0
 
 
 def run_view(env: Mapping[str, str], when: datetime, folder: Path) -> int:
@@ -92,6 +113,7 @@ def _run(env: Mapping[str, str], command: Callable[[Archive], list[str]]) -> int
         with Archive.open(
             config.data_dir,
             config.index_dir,
+            guard=config.guard,
             hardlinks=config.hardlinks,
             retention=config.retention,
         ) as archive:

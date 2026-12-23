@@ -16,7 +16,7 @@ from onpremvault.cli import main
 from onpremvault.storage import disk
 
 GIGABYTE = 1 << 30
-pytestmark = pytest.mark.xfail(strict=True, reason="not implemented yet")
+to_do = pytest.mark.xfail(strict=True, reason="not implemented yet")
 WRITING = {
     "backup": ["backup"],
     "gc": ["gc"],
@@ -68,7 +68,9 @@ def install_file(setup: Setup) -> Path:
 def edit(path: Path, **values: object) -> None:
     content = {**json.loads(path.read_text()), **values}
     path.chmod(0o640)
-    path.write_text(json.dumps({name: value for name, value in content.items() if value}))
+    path.write_text(
+        json.dumps({name: value for name, value in content.items() if value is not None})
+    )
 
 
 def snapshot(folder: Path) -> dict[str, tuple[int, bytes]]:
@@ -264,6 +266,7 @@ def test_init_existing_refuses_another_tenant(
 # --- the disk
 
 
+@to_do
 @pytest.mark.parametrize("command", [*WRITING, "init"])
 def test_unmounted_disk(
     archive: Setup,
@@ -288,6 +291,7 @@ def test_unmounted_disk(
     assert main(["reindex"]) == 0
 
 
+@pytest.mark.xfail(reason="needs the write probe")
 @pytest.mark.skipif(os.geteuid() == 0, reason="root can write everywhere")
 @pytest.mark.parametrize("command", WRITING)
 def test_read_only_folder(archive: Setup, capsys: pytest.CaptureFixture[str], command: str) -> None:
@@ -302,6 +306,7 @@ def test_read_only_folder(archive: Setup, capsys: pytest.CaptureFixture[str], co
         system.chmod(0o750)
 
 
+@to_do
 @pytest.mark.parametrize("code", [errno.EIO, errno.EROFS, errno.ENOSPC])
 def test_disk_failure_during_a_run(
     archive: Setup,
@@ -335,6 +340,7 @@ def test_disk_failure_during_a_run(
     assert b"new" in {content for _, content in snapshot(archive.data / "store").values()}
 
 
+@to_do
 @pytest.mark.parametrize(
     ("free", "backup", "init_code"), [(60, 0, 0), (49, 0, 0), (9, 2, 2)], ids=["ok", "low", "none"]
 )

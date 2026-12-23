@@ -111,7 +111,7 @@ def test_problems_before_the_run(
 
     monkeypatch.setattr(backup_command, "sign_in", fail)
     assert main(["backup"]) == 2
-    assert not (setup.data / "runs").exists()
+    assert list((setup.data / "runs").iterdir()) == []
 
 
 def test_ctrl_c(

@@ -40,6 +40,15 @@ def run_backup(env: Mapping[str, str]) -> int:
         connection = load_connection_config(env)
         mailboxes = load_mailbox_config(env)
         storage = load_storage_config(env)
+        archive = Archive.open(
+            storage.data_dir,
+            storage.index_dir,
+            guard=storage.guard,
+            hardlinks=storage.hardlinks,
+            retention=storage.retention,
+            settings=env,
+        )
+        archive.check()
         tokens = sign_in(connection)
         report = check_permissions(connection.features, token_roles(tokens.get_token()))
         features = [feature.name for feature in report.granted if feature.name in KINDS]
@@ -53,13 +62,7 @@ def run_backup(env: Mapping[str, str]) -> int:
             print(f"WARNING: {feature.name} is skipped: {feature.permission} is not granted")
         if not features:
             raise ConfigError("nothing to back up: check OPV_FEATURES and run 'opv check'")
-        with Archive.open(
-            storage.data_dir,
-            storage.index_dir,
-            hardlinks=storage.hardlinks,
-            retention=storage.retention,
-            settings=env,
-        ) as archive:
+        with archive:
             result = back_up(connect(tokens), archive, mailboxes, features)
     except (ConfigError, AuthError, GraphError, ArchiveError, OSError, sqlite3.Error) as error:
         print(f"ERROR: {error}", file=sys.stderr)
