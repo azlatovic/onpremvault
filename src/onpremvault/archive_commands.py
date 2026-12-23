@@ -9,6 +9,7 @@ from collections.abc import Callable, Mapping
 from datetime import datetime, time
 from pathlib import Path
 
+from onpremvault.commands import show_progress
 from onpremvault.config import ConfigError, load_storage_config
 from onpremvault.storage import Archive, ArchiveError, create_archive
 
@@ -26,13 +27,14 @@ def parse_time(value: str) -> datetime:
 
 def run_init(env: Mapping[str, str], *, existing: bool = False) -> int:
     """Create an archive, or give an existing one an ID, and print the setting for it."""
+    show_progress()
     try:
         config = load_storage_config(env)
         if not config.guard.tenant_id:
             raise ConfigError("OPV_TENANT_ID is not set")
         archive_id = create_archive(
             config.data_dir,
-            tenant_id=config.guard.tenant_id,
+            config.guard,
             client_id=env.get("OPV_CLIENT_ID", "").strip() or None,
             existing=existing,
         )
@@ -108,6 +110,7 @@ def _printable(path: str) -> str:
 
 
 def _run(env: Mapping[str, str], command: Callable[[Archive], list[str]]) -> int:
+    show_progress()
     try:
         config = load_storage_config(env)
         with Archive.open(

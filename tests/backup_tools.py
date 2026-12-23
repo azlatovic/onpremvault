@@ -2,7 +2,6 @@
 
 import base64
 import json
-import logging
 import os
 import re
 from collections.abc import Iterator
@@ -15,6 +14,7 @@ from archive_tools import (
     TENANT,
     Clock,
     dump_index,
+    guard,
     open_archive,
     read_changes,
     read_content,
@@ -52,7 +52,7 @@ class Setup:
 
     def create(self) -> None:
         """Create the archive and put its ID into the environment."""
-        os.environ["OPV_ARCHIVE_ID"] = create_archive(self.data, tenant_id=TENANT)
+        os.environ["OPV_ARCHIVE_ID"] = create_archive(self.data, guard())
 
     def open(self) -> Archive:
         return open_archive(self.data, self.index, clock=self.clock)
@@ -160,7 +160,4 @@ def command_setup(
         "connect",
         lambda tokens: GraphClient(tokens, base_url=tenant.server.url, sleep=lambda _: None),
     )
-    logger = logging.getLogger("onpremvault")
-    level = logger.level
     yield Setup(folder, tenant)
-    logger.setLevel(level)

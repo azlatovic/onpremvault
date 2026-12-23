@@ -142,7 +142,7 @@ def benchmark(folder: Path, mode: str, count: int) -> None:
     with Archive.open(
         data,
         folder / "index",
-        guard=Guard(create_archive(data)),
+        guard=Guard(create_archive(data, Guard(None))),
         hardlinks="off" if mode == "off" else "auto",
         clock=lambda: now,
         disk=disk,

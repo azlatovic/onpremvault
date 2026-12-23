@@ -5,7 +5,8 @@ power failure.
 """
 
 import os
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import BinaryIO
 
@@ -57,9 +58,21 @@ class Disk:
 
     def append(self, file: BinaryIO, content: bytes) -> None:
         """Append to an open file and make it durable."""
-        file.write(content)
-        file.flush()
-        os.fsync(file.fileno())
+        with _naming(Path(file.name)):
+            file.write(content)
+            file.flush()
+            os.fsync(file.fileno())
+
+    def read(self, path: Path) -> bytes:
+        """Read a small file, if possible from the disk and not from memory."""
+        with path.open("rb") as file, _naming(path):
+            os.posix_fadvise(file.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+            return file.read()
+
+    def free_space(self, path: Path) -> int | None:
+        """Return the bytes that this user may still write; None if unknown."""
+        status = os.statvfs(path)
+        return status.f_bavail * status.f_frsize if status.f_blocks else None
 
     def link(self, source: Path, target: Path) -> None:
         """Create a hardlink."""
@@ -75,7 +88,7 @@ class Disk:
         """Write a whole file so that it either exists completely or not at all."""
         temporary = path.with_name(f".tmp-{path.name}")
         temporary.unlink(missing_ok=True)
-        with self.create(temporary, mode) as file:
+        with self.create(temporary, mode) as file, _naming(temporary):
             for chunk in chunks:
                 file.write(chunk)
         self.sync_file(temporary)
@@ -89,6 +102,18 @@ class Disk:
 def _fsync(path: Path) -> None:
     descriptor = os.open(path, os.O_RDONLY)
     try:
-        os.fsync(descriptor)
+        with _naming(path):
+            os.fsync(descriptor)
     finally:
         os.close(descriptor)
+
+
+@contextmanager
+def _naming(path: Path) -> Iterator[None]:
+    """Add the path to errors of operations on open files, which do not know it."""
+    try:
+        yield
+    except OSError as error:
+        if error.filename is None:
+            error.filename = str(path)
+        raise

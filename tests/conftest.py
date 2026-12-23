@@ -1,5 +1,6 @@
 """Fixtures shared by all unit tests."""
 
+import logging
 import socket
 from collections.abc import Iterator
 from typing import Any
@@ -29,6 +30,23 @@ def no_network(monkeypatch: pytest.MonkeyPatch) -> None:
     for name in ("http_proxy", "https_proxy", "all_proxy"):
         monkeypatch.delenv(name, raising=False)
         monkeypatch.delenv(name.upper(), raising=False)
+
+
+@pytest.fixture(autouse=True)
+def any_disk(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Let the commands use a temporary folder, wherever it is and however full its disk is."""
+    monkeypatch.setenv("OPV_ALLOW_UNMOUNTED", "1")
+    monkeypatch.setenv("OPV_FREE_WARN", "0")
+    monkeypatch.setenv("OPV_FREE_MIN", "0")
+
+
+@pytest.fixture(autouse=True)
+def log_level() -> Iterator[None]:
+    """Undo what the commands set."""
+    logger = logging.getLogger("onpremvault")
+    level = logger.level
+    yield
+    logger.setLevel(level)
 
 
 @pytest.fixture

@@ -266,7 +266,6 @@ def test_init_existing_refuses_another_tenant(
 # --- the disk
 
 
-@to_do
 @pytest.mark.parametrize("command", [*WRITING, "init"])
 def test_unmounted_disk(
     archive: Setup,
@@ -291,7 +290,6 @@ def test_unmounted_disk(
     assert main(["reindex"]) == 0
 
 
-@pytest.mark.xfail(reason="needs the write probe")
 @pytest.mark.skipif(os.geteuid() == 0, reason="root can write everywhere")
 @pytest.mark.parametrize("command", WRITING)
 def test_read_only_folder(archive: Setup, capsys: pytest.CaptureFixture[str], command: str) -> None:
@@ -340,7 +338,6 @@ def test_disk_failure_during_a_run(
     assert b"new" in {content for _, content in snapshot(archive.data / "store").values()}
 
 
-@to_do
 @pytest.mark.parametrize(
     ("free", "backup", "init_code"), [(60, 0, 0), (49, 0, 0), (9, 2, 2)], ids=["ok", "low", "none"]
 )

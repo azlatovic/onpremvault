@@ -76,6 +76,7 @@ class Run:
         started: datetime,
         clock: Callable[[], datetime],
         links: bool,
+        check_space: Callable[[], None],
         before_end: Callable[[], None],
         on_finished: Callable[[RunInfo], None],
     ) -> None:
@@ -100,7 +101,7 @@ class Run:
         disk.sync_folder(self._folder.parent)
         self._changes = disk.create(self._folder / CHANGES, WRITABLE)
         disk.sync_folder(self._folder)
-        self._batch = Batch(disk, self._store, run_id, index, self._record)
+        self._batch = Batch(disk, self._store, run_id, index, self._record, check_space=check_space)
 
     # --- items
 

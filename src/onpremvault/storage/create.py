@@ -1,6 +1,7 @@
 """``opv init``: the only way an archive comes into being."""
 
 import json
+import logging
 import uuid
 from collections.abc import Iterator
 from pathlib import Path
@@ -16,9 +17,20 @@ from onpremvault.storage.format import (
     list_runs,
     read_run_info,
 )
-from onpremvault.storage.guard import INSTALL_FILE, read_marker, same_tenant, tenant_problem
+from onpremvault.storage.guard import (
+    INSTALL_FILE,
+    Guard,
+    check_disk,
+    check_mount,
+    read_marker,
+    same_tenant,
+    space_problem,
+    tenant_problem,
+)
 from onpremvault.storage.lock import WriterLock
 from onpremvault.storage.system import SETTINGS_FILE, check_format, write_json
+
+log = logging.getLogger(__name__)
 
 FOLDERS = (".system", "store", "runs")
 IGNORED = {"lost+found"}
@@ -26,8 +38,8 @@ IGNORED = {"lost+found"}
 
 def create_archive(
     data: Path,
+    guard: Guard,
     *,
-    tenant_id: str | None = None,
     client_id: str | None = None,
     existing: bool = False,
     disk: Disk | None = None,
@@ -35,12 +47,17 @@ def create_archive(
     """Create an archive in an empty folder and return its new ID.
 
     With ``existing``, give an ID to an archive that has none; only ``install.json`` changes.
+    The ID in ``guard`` is not used.
     """
     disk = disk or Disk()
+    tenant_id = guard.tenant_id
     if not data.is_dir():
         raise ArchiveError(f"the data folder {data} does not exist. Is the disk mounted?")
+    check_mount(data, guard)
     check_format(data)
     _check_folder(data, tenant_id, existing)
+    if problem := space_problem(disk, data, guard):
+        raise ArchiveError(problem)
     for name in FOLDERS:
         for folder in disk.make_folder(data / name):
             disk.sync_folder(folder)
@@ -48,6 +65,8 @@ def create_archive(
     lock.acquire()
     try:
         marker = _check_folder(data, tenant_id, existing)  # nobody else can change it now
+        for warning in check_disk(data, guard, disk, need_space=True).warnings:
+            log.warning("%s", warning)
         archive_id = str(uuid.uuid4())
         new = {
             "format": FORMAT,

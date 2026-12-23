@@ -21,7 +21,16 @@ from onpremvault.storage.format import (
     read_run_info,
 )
 from onpremvault.storage.gc import DeletionResult, GarbageReport, delete_garbage, find_garbage
-from onpremvault.storage.guard import Guard, check_identity, read_marker, tenant_problem
+from onpremvault.storage.guard import (
+    DiskState,
+    Guard,
+    check_disk,
+    check_identity,
+    check_mount,
+    read_marker,
+    space_problem,
+    tenant_problem,
+)
 from onpremvault.storage.index import Index
 from onpremvault.storage.lock import WriterLock
 from onpremvault.storage.names import TEMP_PREFIX
@@ -71,6 +80,8 @@ class Archive:
         self._lock = WriterLock(data / ".system" / "lock")
         self._index: Index | None = None
         self._run: Run | None = None
+        self._logged: set[str] = set()
+        self._state_logged = False
 
     @classmethod
     def open(
@@ -122,17 +133,42 @@ class Archive:
             self._index = None
         self._lock.release()
 
-    def check(self, *, tenant: bool = True) -> None:
-        """Raise ``ArchiveError`` unless this is the expected archive.
+    def check(self) -> DiskState:
+        """Raise an error unless a backup could write here now; otherwise describe the disk."""
+        self._check_archive(tenant=True)
+        return check_disk(self._data, self._guard, self._disk, need_space=True)
 
-        Without ``tenant``, an archive of another tenant only gives a warning.
+    def check_and_log(self, *, tenant: bool = True, need_space: bool = True) -> None:
+        """Check everything before writing, and log what was not logged before.
+
+        ``begin_run`` and all other operations that write do this themselves.
         """
+        self._check_archive(tenant=tenant)
+        state = check_disk(self._data, self._guard, self._disk, need_space=need_space)
+        if not self._state_logged:
+            log.info("%s: %s", self._data, state)
+            self._state_logged = True
+        for warning in state.warnings:
+            self._warn(warning)
+
+    def _warn(self, warning: str) -> None:
+        if warning not in self._logged:
+            log.warning("%s", warning)
+        self._logged.add(warning)
+
+    def _check_space(self) -> None:
+        if problem := space_problem(self._disk, self._data, self._guard):
+            raise ArchiveError(problem)
+
+    def _check_archive(self, *, tenant: bool) -> None:
+        """Refuse any other archive; with ``tenant`` also one of another tenant."""
+        check_mount(self._data, self._guard)  # an unmounted folder explains a missing file
         check_identity(self._data, self._guard)
         problem = tenant_problem(self._data, read_marker(self._data) or {}, self._guard.tenant_id)
         if problem and tenant:
             raise ArchiveError(problem)
         if problem:
-            log.warning("%s", problem)
+            self._warn(problem)
 
     # --- runs
 
@@ -140,7 +176,7 @@ class Archive:
         """Start a run; only one can be in progress per archive."""
         if self._run:
             raise ArchiveError(f"run {self._run.run_id} is still in progress")
-        self.check()
+        self.check_and_log()
         self._prepare()
         self._lock.acquire()
         try:
@@ -156,7 +192,8 @@ class Archive:
                 started=started,
                 clock=self._clock,
                 links=self._links,
-                before_end=self.check,
+                check_space=self._check_space,
+                before_end=lambda: self._check_archive(tenant=True),
                 on_finished=self._after_run,
             )
         except BaseException:
@@ -279,7 +316,7 @@ class Archive:
         """Hold the writer lock outside a run."""
         if self._run:
             raise ArchiveError(f"run {self._run.run_id} is still in progress")
-        self.check(tenant=tenant)
+        self.check_and_log(tenant=tenant, need_space=False)
         self._prepare()
         self._lock.acquire()
         try:

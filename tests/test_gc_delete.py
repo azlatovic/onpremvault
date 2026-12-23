@@ -397,8 +397,12 @@ def test_failed_deletion_leaves_the_log_unfinished(
 ) -> None:
     data = build(tmp_path)
 
+    real = Disk.unlink
+
     def fail(self: Disk, path: Path) -> None:
-        raise PermissionError(13, "Permission denied", str(path))
+        if data / "store" in path.parents:
+            raise PermissionError(13, "Permission denied", str(path))
+        real(self, path)
 
     with open_archive(tmp_path) as archive:
         report = archive.gc()

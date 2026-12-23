@@ -203,7 +203,7 @@ from onpremvault.storage import Archive, Guard, Item
 
 data, index, archive_id, hardlinks, started = sys.argv[1:]
 now = datetime.fromisoformat(started)
-guard = Guard(archive_id, 'tenant')
+guard = Guard(archive_id, 'tenant', allow_unmounted=True, free_warn=0, free_min=0)
 archive = Archive.open(Path(data), Path(index), guard=guard, hardlinks=hardlinks, clock=lambda: now)
 run = archive.begin_run()
 for n in range(250):

@@ -30,8 +30,13 @@ class Clock:
 def open_archive(data: Path, index: Path, **options: Any) -> Archive:  # noqa: ANN401
     """Open the archive in ``data`` with its own ID; create one if the folder is empty."""
     if not any(data.iterdir()):
-        create_archive(data, tenant_id=TENANT)
-    return Archive.open(data, index, guard=Guard(archive_id(data), TENANT), **options)
+        create_archive(data, guard())
+    return Archive.open(data, index, guard=guard(archive_id(data)), **options)
+
+
+def guard(archive_id: str | None = None) -> Guard:
+    """Expect an archive of the test tenant, on any disk."""
+    return Guard(archive_id, TENANT, allow_unmounted=True, free_warn=0, free_min=0)
 
 
 def archive_id(data: Path) -> str | None:

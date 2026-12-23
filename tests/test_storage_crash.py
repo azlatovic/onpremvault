@@ -127,7 +127,11 @@ def test_content_is_durable_before_it_is_recorded(tmp_path: Path) -> None:
         run.finish_run()
 
     store = data / "store"
-    appends = [n for n, (name, _) in enumerate(disk.operations) if name == "append"]
+    appends = [
+        n
+        for n, (name, path) in enumerate(disk.operations)
+        if name == "append" and path.name == "changes.jsonl"
+    ]
     assert len(appends) == 2
     start = 0
     for end, count in zip(appends, (200, 50), strict=True):

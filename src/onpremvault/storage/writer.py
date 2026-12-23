@@ -56,6 +56,7 @@ class Batch:
         index: Index,
         record: Callable[[list[Change]], None],
         monotonic: Callable[[], float] = time.monotonic,
+        check_space: Callable[[], None] = lambda: None,
     ) -> None:
         self._disk = disk
         self._store = store
@@ -63,6 +64,7 @@ class Batch:
         self._index = index
         self._record = record
         self._monotonic = monotonic
+        self._check_space = check_space
         self._staged: list[_Staged] = []
         self._stores: set[str] = set()
         self._keys: set[str] = set()
@@ -147,6 +149,7 @@ class Batch:
         """Make everything in the batch durable, then record it."""
         if not self._staged:
             return
+        self._check_space()
         new = [
             (staged.temporary, self._store / staged.change.entry.store)
             for staged in self._staged

@@ -3,12 +3,12 @@
 Exit codes: 0 success, 1 finished with errors or without a permission, 2 no finished run.
 """
 
-import logging
 import sqlite3
 import sys
 from collections.abc import Mapping
 
 from onpremvault.backup import KINDS, BackupResult, MailboxResult, back_up
+from onpremvault.commands import show_progress
 from onpremvault.config import (
     ConfigError,
     ConnectionConfig,
@@ -35,7 +35,7 @@ EXIT_FAILED = 2
 
 def run_backup(env: Mapping[str, str]) -> int:
     """Back up everything that is configured and print a summary."""
-    _show_progress()
+    show_progress()
     try:
         connection = load_connection_config(env)
         mailboxes = load_mailbox_config(env)
@@ -48,7 +48,7 @@ def run_backup(env: Mapping[str, str]) -> int:
             retention=storage.retention,
             settings=env,
         )
-        archive.check()
+        archive.check_and_log()
         tokens = sign_in(connection)
         report = check_permissions(connection.features, token_roles(tokens.get_token()))
         features = [feature.name for feature in report.granted if feature.name in KINDS]
@@ -117,13 +117,3 @@ def _numbers(mailbox: MailboxResult) -> list[int]:
         summary.deleted,
         mailbox.errors,
     ]
-
-
-def _show_progress() -> None:
-    """Log our own progress to standard error, and only warnings of the libraries."""
-    logging.basicConfig(
-        stream=sys.stderr,
-        level=logging.WARNING,
-        format="%(asctime)s %(levelname)s %(message)s",
-    )
-    logging.getLogger("onpremvault").setLevel(logging.INFO)
