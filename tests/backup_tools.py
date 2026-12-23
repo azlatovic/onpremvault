@@ -1,12 +1,19 @@
 """A test setup for whole backups: fake tenant, archive and clock."""
 
+import base64
+import json
+import logging
 import re
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
+import pytest
 from archive_tools import Clock, dump_index, read_changes, read_content, read_manifest
 from fake_mailbox import FakeTenant
 
+from onpremvault import backup_command
 from onpremvault.backup import BackupResult, back_up
 from onpremvault.config import MailboxConfig
 from onpremvault.graph.client import GraphClient
@@ -33,6 +40,9 @@ class Setup:
         self.features = ["mail"]
         self.mailboxes = MailboxConfig(None)
         self.run_id = ""
+
+    def create(self) -> None:
+        """Create the archive, unless there is one."""
 
     def open(self) -> Archive:
         return Archive.open(self.data, self.index, clock=self.clock)
@@ -78,3 +88,68 @@ class Setup:
         with self.open() as archive:
             assert archive.reindex().problems == []
         assert dump_index(self.index) == live
+
+
+# --- the command
+
+ALL = ("Mail.Read", "Calendars.Read", "Contacts.Read", "User.Read.All", "Sites.Read.All")
+
+
+class RoleTokens(Tokens):
+    """Tokens that carry Graph permissions."""
+
+    def __init__(self, *roles: str) -> None:
+        claims = base64.urlsafe_b64encode(json.dumps({"roles": roles}).encode()).decode()
+        self.token = f"x.{claims}.x"
+
+    def get_token(self) -> str:
+        return self.token
+
+
+def grant(monkeypatch: pytest.MonkeyPatch, *roles: str) -> None:
+    monkeypatch.setattr(backup_command, "sign_in", lambda config: RoleTokens(*roles))
+
+
+@contextmanager
+def two_mailboxes() -> Iterator[FakeTenant]:
+    """A tenant with two users who have one mail each."""
+    tenant = FakeTenant()
+    for n, name in enumerate(("ana", "biro")):
+        box = tenant.add_mailbox(f"u{n}", f"{name}@example.com")
+        box.add_folder(f"in{n}", "Tajna mapa")
+        box.add(f"m{n}", f"in{n}", "Tajni predmet", mime=b"x" * 1500)
+    with tenant.server:
+        yield tenant
+
+
+@contextmanager
+def command_setup(
+    folder: Path, tenant: FakeTenant, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[Setup]:
+    """Set the environment of ``opv`` to a fake tenant and an empty data folder."""
+    for name in ("cert.pem", "key.pem"):
+        (folder / name).write_text("placeholder")
+    settings = {
+        "OPV_TENANT_ID": "tenant",
+        "OPV_CLIENT_ID": "client",
+        "OPV_CERT_FILE": str(folder / "cert.pem"),
+        "OPV_KEY_FILE": str(folder / "key.pem"),
+        "OPV_FEATURES": "",
+        "OPV_MAILBOXES": "all",
+        "OPV_MAILBOX_EXCLUDE": "",
+        "OPV_DATA_DIR": str(folder / "data"),
+        "OPV_INDEX_DIR": str(folder / "index"),
+        "OPV_HARDLINKS": "",
+    }
+    for name, value in settings.items():
+        monkeypatch.setenv(name, value)
+    grant(monkeypatch, *ALL)
+    monkeypatch.setattr(
+        backup_command,
+        "connect",
+        lambda tokens: GraphClient(tokens, base_url=tenant.server.url, sleep=lambda _: None),
+    )
+    logger = logging.getLogger("onpremvault")
+    level = logger.level
+    yield Setup(folder, tenant)
+    logger.setLevel(level)
