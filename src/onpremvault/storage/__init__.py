@@ -5,7 +5,7 @@ from onpremvault.storage.errors import ArchiveError, ArchiveLocked, DamagedFile
 from onpremvault.storage.format import Item
 from onpremvault.storage.gc import DeletionResult, GarbageReport
 from onpremvault.storage.retention import Retention
-from onpremvault.storage.run import Run, RunSummary
+from onpremvault.storage.run import Run, RunSummary, ScopeSummary
 from onpremvault.storage.view import ViewResult
 
 __all__ = [
@@ -20,5 +20,6 @@ __all__ = [
     "Retention",
     "Run",
     "RunSummary",
+    "ScopeSummary",
     "ViewResult",
 ]

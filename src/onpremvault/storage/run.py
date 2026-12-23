@@ -4,9 +4,9 @@ import errno
 import hashlib
 import logging
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import BinaryIO
@@ -32,6 +32,19 @@ from onpremvault.storage.writer import Batch, Location
 
 log = logging.getLogger(__name__)
 
+PAGE = 1000
+
+
+@dataclass
+class ScopeSummary:
+    """One scope after a run: its current items, and what the run changed."""
+
+    items: int = 0
+    size: int = 0
+    added: int = 0
+    changed: int = 0
+    deleted: int = 0
+
 
 @dataclass(frozen=True)
 class RunSummary:
@@ -43,6 +56,7 @@ class RunSummary:
     changed: int
     deleted: int
     errors: int
+    scopes: dict[str, ScopeSummary] = field(default_factory=dict)
 
 
 class Run:
@@ -164,6 +178,28 @@ class Run:
             self._index.add_seen(key)
         log.error("%s: %s", key, message)
 
+    def scopes(self, prefix: str) -> list[str]:
+        """Return the scopes that had items when the run started, by prefix."""
+        with self._working():
+            return self._index.scopes(prefix)
+
+    def items(self, scope: str) -> Iterator[Item]:
+        """Yield the items of a scope, including what this run changed so far.
+
+        Items may be stored or reused while iterating. Items marked as deleted are included,
+        because deletions are decided only at the end.
+        """
+        key = ""
+        while True:
+            with self._working():
+                self._batch.commit()
+                page = self._index.items_after(scope, key, PAGE)
+            for entry in page:
+                yield _item(entry)
+            if len(page) < PAGE:
+                return
+            key = page[-1].key
+
     def set_delta_link(self, name: str, link: str) -> None:
         """Remember where the next run continues; saved only when this run finishes."""
         with self._working():
@@ -197,14 +233,22 @@ class Run:
             )
             self._disk.write_atomic(self._folder / RUN_FILE, [info.to_json()])
             # The run counts from here on.
+            changes = self._index.scope_changes()
             with self._index:
                 self._index.apply_changes(info, read_changes(self._folder, info))
                 self._index.check_count(info)
                 for name, link in self._delta_links.items():
                     self._index.set_delta_link(name, link)
+            scopes = {
+                scope: ScopeSummary(*sizes) for scope, sizes in self._index.scope_sizes().items()
+            }
+            for scope, op, count in changes:
+                setattr(scopes.setdefault(scope, ScopeSummary()), op, count)
             self._open = False
         self._on_finished(info)
-        return RunSummary(info.run, info.items, info.added, info.changed, info.deleted, info.errors)
+        return RunSummary(
+            info.run, info.items, info.added, info.changed, info.deleted, info.errors, scopes
+        )
 
     def abandon(self) -> None:
         """Stop without finishing. Touches nothing; the next run continues from here."""
@@ -316,6 +360,18 @@ def remove_added(folder: Path) -> None:
             (path / name).rmdir()
     with suppress(FileNotFoundError):
         folder.rmdir()
+
+
+def _item(entry: Entry) -> Item:
+    return Item(
+        key=entry.key,
+        scope=entry.scope,
+        kind=entry.kind,
+        path=entry.path,
+        modified=datetime.fromisoformat(entry.modified),
+        source_version=entry.source_version,
+        meta=entry.meta,
+    )
 
 
 def _location(entry: Entry) -> Location:

@@ -41,6 +41,11 @@ CREATE TABLE delta (name TEXT PRIMARY KEY, link TEXT NOT NULL);
 PRAGMA user_version = {SCHEMA_VERSION};
 """
 
+# Created whenever it is missing, so that an existing index does not have to be rebuilt.
+_SCOPE_INDEX = """
+CREATE INDEX IF NOT EXISTS items_scope ON items (scope, key) WHERE valid_to_run IS NULL
+"""
+
 # State of the run in progress; temporary tables vanish with the connection.
 _SCRATCH = f"""
 CREATE TEMP TABLE pending ({_ENTRY_SCHEMA}, op TEXT NOT NULL, PRIMARY KEY (key));
@@ -95,6 +100,7 @@ class Index:
         self._db.execute("PRAGMA synchronous = NORMAL")
         if self._db.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
             self._recreate()
+        self._db.execute(_SCOPE_INDEX)
         self._db.executescript(_SCRATCH)
 
     def close(self) -> None:
@@ -242,6 +248,22 @@ class Index:
             source_version,
         )
 
+    def scopes(self, prefix: str) -> list[str]:
+        """Return the scopes of the items of the last finished run, by prefix."""
+        rows = self._db.execute(
+            "SELECT DISTINCT scope FROM items WHERE valid_to_run IS NULL"
+            " AND scope >= ? AND substr(scope, 1, ?) = ? ORDER BY scope",
+            (prefix, len(prefix), prefix),
+        )
+        return [row[0] for row in rows]
+
+    def scope_sizes(self) -> dict[str, tuple[int, int]]:
+        """Return the number of current items and their size, by scope."""
+        rows = self._db.execute(
+            "SELECT scope, count(*), sum(size) FROM items WHERE valid_to_run IS NULL GROUP BY scope"
+        )
+        return {scope: (count, size) for scope, count, size in rows}
+
     # --- the run in progress
 
     def reset_scratch(self) -> None:
@@ -292,6 +314,29 @@ class Index:
             f" UNION ALL SELECT {_ENTRY_COLUMNS} FROM temp.pending ORDER BY key"
         )
         return (_from_row(row) for row in rows)
+
+    def items_after(self, scope: str, key: str, limit: int) -> list[Entry]:
+        """Return items of a scope in key order, as changed by the run in progress."""
+        rows = self._db.execute(
+            f"SELECT {_ENTRY_COLUMNS} FROM items WHERE valid_to_run IS NULL"
+            " AND scope = ?1 AND key > ?2 AND key NOT IN (SELECT key FROM temp.pending)"
+            f" UNION ALL SELECT {_ENTRY_COLUMNS} FROM temp.pending WHERE scope = ?1 AND key > ?2"
+            " ORDER BY key LIMIT ?3",
+            (scope, key, limit),
+        )
+        return [_from_row(row) for row in rows]
+
+    def scope_changes(self) -> list[tuple[str, str, int]]:
+        """Count the changes of the run in progress by scope and operation.
+
+        Needs the result of ``deletions``, and must be called before the run is applied.
+        """
+        return self._db.execute(
+            "SELECT scope, op, count(*) FROM temp.pending GROUP BY scope, op"
+            " UNION ALL SELECT scope, 'deleted', count(*) FROM items"
+            " WHERE valid_to_run IS NULL AND key IN (SELECT key FROM temp.deletions)"
+            " GROUP BY scope"
+        ).fetchall()
 
     def new_counts(self) -> dict[str, int]:
         """Count the items and changes of the run in progress."""
