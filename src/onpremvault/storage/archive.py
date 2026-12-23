@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Literal, Self
 
 from onpremvault.storage.disk import Disk
-from onpremvault.storage.errors import ArchiveError, DamagedFile
+from onpremvault.storage.errors import ArchiveError, DamagedFile, describe_error
 from onpremvault.storage.format import (
     MANIFEST,
     RunInfo,
@@ -21,6 +21,16 @@ from onpremvault.storage.format import (
     read_run_info,
 )
 from onpremvault.storage.gc import DeletionResult, GarbageReport, delete_garbage, find_garbage
+from onpremvault.storage.guard import (
+    DiskState,
+    Guard,
+    check_disk,
+    check_identity,
+    check_mount,
+    read_marker,
+    space_problem,
+    tenant_problem,
+)
 from onpremvault.storage.index import Index
 from onpremvault.storage.lock import WriterLock
 from onpremvault.storage.names import TEMP_PREFIX
@@ -51,6 +61,7 @@ class Archive:
         data: Path,
         index_folder: Path,
         *,
+        guard: Guard,
         hardlinks: Hardlinks,
         retention: Retention,
         settings: Mapping[str, str],
@@ -58,6 +69,7 @@ class Archive:
         disk: Disk,
     ) -> None:
         self._data = data
+        self._guard = guard
         self._runs = data / "runs"
         self._index_folder = index_folder
         self._links = hardlinks == "auto"
@@ -68,6 +80,8 @@ class Archive:
         self._lock = WriterLock(data / ".system" / "lock")
         self._index: Index | None = None
         self._run: Run | None = None
+        self._logged: set[str] = set()
+        self._state_logged = False
 
     @classmethod
     def open(
@@ -75,24 +89,27 @@ class Archive:
         data: Path,
         index_folder: Path,
         *,
+        guard: Guard,
         hardlinks: Hardlinks = "auto",
         retention: Retention | None = None,
         settings: Mapping[str, str] | None = None,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         disk: Disk | None = None,
     ) -> Self:
-        """Open an archive in an existing folder. Nothing is written yet.
+        """Open an archive. Nothing is written yet; ``create_archive`` makes a new one.
 
-        Raises ``ArchiveError`` if the archive has another format version.
+        Raises ``ArchiveError`` if the archive has another format version. ``guard`` says which
+        archive it must be; that is checked before anything is written.
 
         ``settings`` are the ``OPV_*`` settings; the harmless ones are saved in ``.system/``.
         """
         if not data.is_dir():
-            raise ArchiveError(f"the data folder {data} does not exist")
+            raise ArchiveError(f"the data folder {data} does not exist. Is the disk mounted?")
         check_format(data)
         return cls(
             data,
             index_folder,
+            guard=guard,
             hardlinks=hardlinks,
             retention=retention or Retention(),
             settings=settings or {},
@@ -108,13 +125,52 @@ class Archive:
 
     def close(self) -> None:
         """Release everything. A run in progress stays unfinished."""
-        if self._run:
-            self._run.abandon()
-            self._run = None
-        if self._index:
-            self._index.close()
-            self._index = None
-        self._lock.release()
+        try:
+            if self._run:
+                self._run.abandon()
+                self._run = None
+            if self._index:
+                self._index.close()
+                self._index = None
+        finally:
+            self._lock.release()
+
+    def check(self) -> DiskState:
+        """Raise an error unless a backup could write here now; otherwise describe the disk."""
+        self._check_archive(tenant=True)
+        return check_disk(self._data, self._guard, self._disk, need_space=True)
+
+    def check_and_log(self, *, tenant: bool = True, need_space: bool = True) -> None:
+        """Check everything before writing, and log what was not logged before.
+
+        ``begin_run`` and all other operations that write do this themselves.
+        """
+        self._check_archive(tenant=tenant)
+        state = check_disk(self._data, self._guard, self._disk, need_space=need_space)
+        if not self._state_logged:
+            log.info("%s: %s", self._data, state)
+            self._state_logged = True
+        for warning in state.warnings:
+            self._warn(warning)
+
+    def _warn(self, warning: str) -> None:
+        if warning not in self._logged:
+            log.warning("%s", warning)
+        self._logged.add(warning)
+
+    def _check_space(self) -> None:
+        if problem := space_problem(self._disk, self._data, self._guard):
+            raise ArchiveError(problem)
+
+    def _check_archive(self, *, tenant: bool) -> None:
+        """Refuse any other archive; with ``tenant`` also one of another tenant."""
+        check_mount(self._data, self._guard)  # an unmounted folder explains a missing file
+        check_identity(self._data, self._guard)
+        problem = tenant_problem(self._data, read_marker(self._data) or {}, self._guard.tenant_id)
+        if problem and tenant:
+            raise ArchiveError(problem)
+        if problem:
+            self._warn(problem)
 
     # --- runs
 
@@ -122,12 +178,12 @@ class Archive:
         """Start a run; only one can be in progress per archive."""
         if self._run:
             raise ArchiveError(f"run {self._run.run_id} is still in progress")
+        self.check_and_log()
         self._prepare()
         self._lock.acquire()
         try:
             index = self._current_index()
-            # Before the first run folder exists, so that every archive names its format.
-            save_settings(self._disk, self._data / ".system", self._settings)
+            save_settings(self._disk, self._data, self._settings, self._guard)
             self._clean_up()
             started = self._clock().astimezone(UTC)
             self._run = Run(
@@ -138,6 +194,9 @@ class Archive:
                 started=started,
                 clock=self._clock,
                 links=self._links,
+                guard=self._guard,
+                check_space=self._check_space,
+                before_end=lambda: self._check_archive(tenant=True),
                 on_finished=self._after_run,
             )
         except BaseException:
@@ -156,12 +215,23 @@ class Archive:
     # --- other operations
 
     def view(self, when: datetime, target: Path) -> ViewResult:
-        """Build a folder with the state at a time. Needs neither the index nor the lock."""
+        """Build a folder with the state at a time. Needs neither the index nor the lock.
+
+        It must also work on a rescued disk, so an unexpected archive only gives a warning.
+        """
+        try:
+            if self._guard.archive_id:
+                check_identity(self._data, self._guard)
+        except ArchiveError as error:
+            log.warning("%s", error)
         return build_view(self._data, when, target, links=self._links)
 
-    def gc(self) -> GarbageReport:
-        """Report content that no manifest and no change list refers to."""
-        with self._writing():
+    def gc(self, *, to_delete: bool = False) -> GarbageReport:
+        """Report content that no manifest and no change list refers to.
+
+        With ``to_delete``, an archive of another tenant is refused already here.
+        """
+        with self._writing(tenant=to_delete):
             return find_garbage(self._data)
 
     def delete_garbage(self, report: GarbageReport) -> DeletionResult:
@@ -169,13 +239,13 @@ class Archive:
 
         Raises ``ArchiveError`` without deleting anything if the archive is not in order.
         """
-        with self._writing():
+        with self._writing(tenant=True):
             return delete_garbage(self._disk, self._data, self._index_folder, report, self._clock())
 
     def reindex(self) -> ReindexReport:
         """Rebuild the index from ``runs/`` and check that all content exists."""
         report = ReindexReport()
-        with self._writing():
+        with self._writing(tenant=True):
             index = self._open_index()
             if index.last_run() and not self._finished_runs():
                 raise ArchiveError(f"{self._runs} is empty. Is the right disk mounted?")
@@ -225,33 +295,36 @@ class Archive:
             report.problems.append(f"run {run_id}: change list and manifest differ")
         return False
 
-    def _after_run(self, info: RunInfo) -> None:
-        """Housekeeping. The run already counts, so problems here are only logged."""
+    def _after_run(self, info: RunInfo) -> str | None:
+        """Housekeeping. The run already counts, so a problem here is only returned."""
         assert self._index is not None
-        system = self._data / ".system"
         self._run = None
         try:
             if pruned := prune(self._disk, self._runs, self._retention):
                 log.info("removed the manifests of %d old runs", len(pruned))
-            back_up_index(self._disk, system, self._index, info.run)
+            back_up_index(self._disk, self._data, self._index, info.run)
         except (OSError, sqlite3.Error) as error:
-            log.error("run %s is complete, but housekeeping failed: %s", info.run, error)
+            return (
+                f"run {info.run} is complete, but the work after it failed: {describe_error(error)}"
+            )
         finally:
             self._lock.release()
+        return None
 
     def _finished_runs(self) -> list[str]:
         return [run_id for run_id in list_runs(self._runs) if is_finished(self._runs / run_id)]
 
     def _prepare(self) -> None:
         for name in ("store", "runs", ".system"):
-            for folder in self._disk.make_folder(self._data / name):
+            for folder in self._disk.make_folder(self._data / name, self._data):
                 self._disk.sync_folder(folder)
 
     @contextmanager
-    def _writing(self) -> Iterator[None]:
+    def _writing(self, *, tenant: bool = False) -> Iterator[None]:
         """Hold the writer lock outside a run."""
         if self._run:
             raise ArchiveError(f"run {self._run.run_id} is still in progress")
+        self.check_and_log(tenant=tenant, need_space=False)
         self._prepare()
         self._lock.acquire()
         try:

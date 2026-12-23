@@ -7,7 +7,7 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from archive_tools import START, Clock
+from archive_tools import START, Clock, open_archive
 
 from onpremvault.storage import Archive, Item, ScopeSummary
 from onpremvault.storage import run as run_module
@@ -25,7 +25,7 @@ def clock() -> Clock:
 @pytest.fixture
 def archive(tmp_path: Path, clock: Clock) -> Iterator[Archive]:
     (tmp_path / "data").mkdir()
-    with Archive.open(tmp_path / "data", tmp_path / "index", clock=clock) as archive:
+    with open_archive(tmp_path / "data", tmp_path / "index", clock=clock) as archive:
         run = archive.begin_run()
         for key in "abc":
             run.put_item(item(key), io.BytesIO(b"123"))

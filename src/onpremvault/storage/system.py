@@ -7,11 +7,13 @@ from pathlib import Path
 
 from onpremvault import __version__
 from onpremvault.storage.disk import WRITABLE, Disk
-from onpremvault.storage.errors import ArchiveError
+from onpremvault.storage.errors import ArchiveError, raise_if_unreadable
 from onpremvault.storage.format import FORMAT, RUN_FILE, is_finished, list_runs
+from onpremvault.storage.guard import INSTALL_FILE, Guard
 from onpremvault.storage.index import Index
 
 INDEX_BACKUPS = 7
+SETTINGS_FILE = Path(".system", "config", "settings.json")
 
 # Only these settings are ever written to the data disk. Never add a secret, or the path of one.
 SAVED_SETTINGS = (
@@ -41,8 +43,8 @@ def check_format(data: Path) -> None:
         f"{data} has storage format {found}, but this version of opv uses format {FORMAT}. "
         f"Format {found} was used only during development and cannot be converted. Either set "
         "OPV_DATA_DIR and OPV_INDEX_DIR to new empty folders and keep the old archive, or empty "
-        "both OPV_DATA_DIR and OPV_INDEX_DIR. Then run 'opv backup', which downloads everything "
-        "again."
+        "both OPV_DATA_DIR and OPV_INDEX_DIR. Then run 'opv init' and 'opv backup', which "
+        "downloads everything again."
     )
 
 
@@ -51,32 +53,34 @@ def _recorded_format(data: Path) -> int | None:
     runs = data / "runs"
     run_ids = list_runs(runs)
     finished = [runs / run_id / RUN_FILE for run_id in run_ids if is_finished(runs / run_id)]
-    for path in (data / ".system" / "install.json", *reversed(finished)):
+    for path in (data / INSTALL_FILE, *reversed(finished)):
         try:
             return int(json.loads(path.read_bytes())["format"])
-        except (OSError, ValueError, KeyError, TypeError):
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            raise_if_unreadable(error)
             continue  # damaged or missing; another file tells it too
     # Since format 2, install.json is older than any run. Before, it came after the first one.
     return 1 if run_ids and not finished else None
 
 
-def save_settings(disk: Disk, system: Path, settings: Mapping[str, str]) -> None:
-    """Write ``install.json`` and ``config/settings.json``."""
+def save_settings(disk: Disk, data: Path, settings: Mapping[str, str], guard: Guard) -> None:
+    """Bring ``install.json`` and ``config/settings.json`` up to date."""
     saved = {name: settings[name] for name in SAVED_SETTINGS if settings.get(name)}
     install = {
         "format": FORMAT,
         "tool": __version__,
-        "tenant_id": saved.get("OPV_TENANT_ID"),
+        "tenant_id": guard.tenant_id,
         "client_id": saved.get("OPV_CLIENT_ID"),
+        "archive_id": guard.archive_id,
     }
-    _write_json(disk, system / "install.json", install)
-    _write_json(disk, system / "config" / "settings.json", saved)
+    write_json(disk, data, INSTALL_FILE, install)
+    write_json(disk, data, SETTINGS_FILE, saved)
 
 
-def back_up_index(disk: Disk, system: Path, index: Index, run_id: str) -> None:
+def back_up_index(disk: Disk, data: Path, index: Index, run_id: str) -> None:
     """Save a compressed copy of the index and remove all but the newest copies."""
-    folder = system / "index"
-    disk.make_folder(folder)
+    folder = data / ".system" / "index"
+    disk.make_folder(folder, data)
     # SQLite works on the local disk only; the data disk may be a network filesystem.
     local = index.path.with_name("backup.tmp")
     try:
@@ -90,8 +94,10 @@ def back_up_index(disk: Disk, system: Path, index: Index, run_id: str) -> None:
         disk.unlink(old)
 
 
-def _write_json(disk: Disk, path: Path, data: Mapping[str, object]) -> None:
-    disk.make_folder(path.parent)
+def write_json(disk: Disk, root: Path, name: Path, data: Mapping[str, object]) -> None:
+    """Write a file in ``.system/``, unless it has this content already."""
+    path = root / name
+    disk.make_folder(path.parent, root)
     content = json.dumps(data, indent=2, ensure_ascii=False).encode() + b"\n"
     if not path.exists() or path.read_bytes() != content:
         disk.write_atomic(path, [content], mode=WRITABLE, replace=True)

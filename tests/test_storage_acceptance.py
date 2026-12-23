@@ -14,6 +14,7 @@ import pytest
 from archive_tools import (
     START,
     Clock,
+    archive_id,
     check_records,
     content_path,
     dump_index,
@@ -24,6 +25,7 @@ from archive_tools import (
     read_tree,
     stored_contents,
 )
+from archive_tools import open_archive as open_test_archive
 
 if TYPE_CHECKING:
     from onpremvault.storage import Archive, Item
@@ -62,9 +64,7 @@ def clock() -> Clock:
 @pytest.fixture
 def open_archive(data: Path, index: Path, clock: Clock, hardlinks: str) -> Callable[..., "Archive"]:
     def open_(**options: Any) -> "Archive":  # noqa: ANN401
-        from onpremvault.storage import Archive
-
-        return Archive.open(data, index, hardlinks=hardlinks, clock=clock, **options)
+        return open_test_archive(data, index, hardlinks=hardlinks, clock=clock, **options)
 
     return open_
 
@@ -199,11 +199,12 @@ CRASHING_RUN = """
 import io, os, sys
 from datetime import UTC, datetime
 from pathlib import Path
-from onpremvault.storage import Archive, Item
+from onpremvault.storage import Archive, Guard, Item
 
-data, index, hardlinks, started = sys.argv[1:]
+data, index, archive_id, hardlinks, started = sys.argv[1:]
 now = datetime.fromisoformat(started)
-archive = Archive.open(Path(data), Path(index), hardlinks=hardlinks, clock=lambda: now)
+guard = Guard(archive_id, 'tenant', allow_unmounted=True, free_warn=0, free_min=0)
+archive = Archive.open(Path(data), Path(index), guard=guard, hardlinks=hardlinks, clock=lambda: now)
 run = archive.begin_run()
 for n in range(250):
     item = Item(key=f"k{n}", scope="library", kind="file", path=f"new/{n}.txt",
@@ -221,7 +222,7 @@ def test_crash_in_the_middle_of_a_batch(
         before = dump_index(index)
     clock.advance(days=1)
 
-    arguments = [str(data), str(index), hardlinks, clock.now.isoformat()]
+    arguments = [str(data), str(index), str(archive_id(data)), hardlinks, clock.now.isoformat()]
     crashed = subprocess.run([sys.executable, "-c", CRASHING_RUN, *arguments], timeout=60)
     assert crashed.returncode == 9
 

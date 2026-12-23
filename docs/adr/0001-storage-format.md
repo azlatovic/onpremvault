@@ -1,7 +1,7 @@
 # 0001 — Storage format
 
 - Status: accepted
-- Date: 2026-12-22, changed on 2026-12-23 (format version 2)
+- Date: 2026-12-22, changed on 2026-12-23 (format version 2, then the archive ID)
 - Format version: 2
 
 **Version 2** makes `store/` strictly write-once. In version 1, new content took over the path of
@@ -37,7 +37,7 @@ Two problems shape the format:
 │   └── run.json                 written last; its presence makes the run finished
 └── .system/
     ├── lock
-    ├── install.json             format and tool version, tenant ID, client ID
+    ├── install.json             archive ID, format and tool version, tenant ID, client ID
     ├── config/settings.json     non-secret settings
     ├── gc-<id>.log              files deleted by opv gc --delete
     └── index/index-<run id>.sqlite.gz    last 7
@@ -73,8 +73,13 @@ A small file, written atomically when the run finishes and kept forever:
 {"format": 2, "tool": "0.1.0", "run": "2026-12-22_0030",
  "started": "2026-12-22T00:30:00Z", "finished": "2026-12-22T00:41:12Z",
  "items": 48210, "added": 112, "changed": 9, "deleted": 3, "errors": 0,
- "changes_lines": 124, "changes_sha256": "5feceb66ffc8..."}
+ "changes_lines": 124, "changes_sha256": "5feceb66ffc8...",
+ "tenant_id": "11111111-...", "archive_id": "22222222-..."}
 ```
+
+- `tenant_id` and `archive_id` say whose run it is, so an archive that has lost `.system/` can
+  still be matched to its customer. Runs from before these fields were added lack them, which is
+  valid. They are additional fields, so the format version stays 2.
 
 The last two fields reveal a damaged or shortened `changes.jsonl`, which has no checksum of
 its own.
@@ -240,7 +245,7 @@ automatically and asks for confirmation unless `--yes` is given.
 - One generic table `items` holds the manifest fields plus `valid_from_run` and
   `valid_to_run`. `valid_to_run` is the first run in which the row no longer applies, or
   NULL. An item is in run R if `valid_from_run <= R` and `valid_to_run` is NULL or `> R`.
-- `runs` holds the contents of each `run.json`. `delta` holds the delta links and similar
+- `runs` holds the contents of each `run.json`, except the two IDs. `delta` holds the delta links and similar
   bookmarks of the caller, such as a note that was already shown. A scratch table holds the
   changes of the current run and is not part of the state.
 - `contents` lists every content recorded in any change list, also of unfinished runs. It
@@ -261,6 +266,31 @@ automatically and asks for confirmation unless `--yes` is given.
 - This applies to `view`. `added/` is created only with hardlinks: as copies it would store
   all new content twice, and `changes.jsonl` has the same information.
 
+### Identity of an archive
+
+A backup into the wrong folder, for example on the root disk because `/data` is not mounted,
+would look like a success. So an archive has an identity:
+
+- `install.json` holds `archive_id`, a random UUID. The expected ID is kept outside the data disk,
+  in `OPV_ARCHIVE_ID`. `backup`, `gc` and `reindex` refuse if the file is missing or damaged or
+  names another ID, before they create anything. `view` only reads, so it only warns.
+- `backup`, `gc --delete` and `reindex` also refuse if `tenant_id` differs from `OPV_TENANT_ID`:
+  the disk belongs to another customer.
+- Only `opv init` creates an archive, and only in an empty folder. No other command does.
+- `opv init --existing` gives an ID to an archive that has none in `install.json`: the
+  `archive_id` of the newest finished run that records one, otherwise a new one. If
+  `install.json` is lost, it requires `store/` and at least one finished run, and refuses if a
+  tenant ID recorded in any `run.json` or in `settings.json` is not `OPV_TENANT_ID`.
+- A run checks the ID again just before it writes `run.json`.
+- `archive_id` is an additional field, so the format version stays 2. Archives from before it
+  need `opv init --existing` once; nothing else in them changes.
+
+Commands that write also check, in this order, that the data folder is on a mounted disk (not on
+`/`), the format, the identity, that a small file in `.system/` can be written, synced and read
+back, and the free space. Any disk error ends a run. It stays unfinished, nothing recorded is
+removed, and the next run continues from it. The one doubtful point is the last fsync after
+`run.json` got its name: the command fails, but the next one finds a complete run.
+
 ### System folder and lock
 
 - `settings.json` is built from an explicit list of allowed settings, so a new secret
@@ -276,7 +306,7 @@ automatically and asks for confirmation unless `--yes` is given.
 A reader ignores unknown fields. A change that old readers would misunderstand increases
 `format` and needs an ADR with a migration path. Migration never rewrites files in `store/`.
 
-- `install.json` records the format version. It is written before the first run folder, so every
+- `install.json` records the format version. `opv init` writes it before there is any run, so every
   archive names its format, also if its first run was interrupted. If the file is lost or damaged,
   the newest `run.json` tells the version.
 - Every command that opens an archive first checks the version and refuses any other one.

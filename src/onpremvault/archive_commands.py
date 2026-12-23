@@ -1,16 +1,18 @@
-"""``opv view``, ``opv reindex`` and ``opv gc``.
+"""``opv init``, ``opv view``, ``opv reindex`` and ``opv gc``.
 
 Exit codes: 0 success, 1 problems found in the archive, 2 the command could not run.
 """
 
 import argparse
+import sqlite3
 import sys
 from collections.abc import Callable, Mapping
 from datetime import datetime, time
 from pathlib import Path
 
+from onpremvault.commands import show_progress
 from onpremvault.config import ConfigError, load_storage_config
-from onpremvault.storage import Archive, ArchiveError
+from onpremvault.storage import Archive, ArchiveError, create_archive, describe_error
 
 
 def parse_time(value: str) -> datetime:
@@ -22,6 +24,28 @@ def parse_time(value: str) -> datetime:
     if len(value) <= len("YYYY-MM-DD"):
         when = datetime.combine(when, time.max)
     return when if when.tzinfo else when.astimezone()
+
+
+def run_init(env: Mapping[str, str], *, existing: bool = False) -> int:
+    """Create an archive, or give an existing one an ID, and print the setting for it."""
+    show_progress()
+    try:
+        config = load_storage_config(env)
+        if not config.guard.tenant_id:
+            raise ConfigError("OPV_TENANT_ID is not set")
+        archive_id = create_archive(
+            config.data_dir,
+            config.guard,
+            client_id=env.get("OPV_CLIENT_ID", "").strip() or None,
+            existing=existing,
+        )
+    except (ConfigError, ArchiveError, OSError, sqlite3.Error) as error:
+        print(f"ERROR: {describe_error(error)}", file=sys.stderr)
+        return 2
+    print(f"{config.data_dir}: {'archive ID added' if existing else 'archive created'}.")
+    print("Put this line into .env, replacing any other OPV_ARCHIVE_ID, and load the file again:")
+    print(f"OPV_ARCHIVE_ID={archive_id}")
+    return 0
 
 
 def run_view(env: Mapping[str, str], when: datetime, folder: Path) -> int:
@@ -50,7 +74,7 @@ def run_gc(env: Mapping[str, str], *, delete: bool = False, yes: bool = False) -
     """List unreferenced content; with ``delete`` also remove it, after a question."""
 
     def gc(archive: Archive) -> list[str]:
-        report = archive.gc()
+        report = archive.gc(to_delete=delete)
         for file in report.files:
             print(_printable(file))
         for file in report.kept:
@@ -87,17 +111,19 @@ def _printable(path: str) -> str:
 
 
 def _run(env: Mapping[str, str], command: Callable[[Archive], list[str]]) -> int:
+    show_progress()
     try:
         config = load_storage_config(env)
         with Archive.open(
             config.data_dir,
             config.index_dir,
+            guard=config.guard,
             hardlinks=config.hardlinks,
             retention=config.retention,
         ) as archive:
             problems = command(archive)
-    except (ConfigError, ArchiveError, OSError) as error:
-        print(f"ERROR: {error}", file=sys.stderr)
+    except (ConfigError, ArchiveError, OSError, sqlite3.Error) as error:
+        print(f"ERROR: {describe_error(error)}", file=sys.stderr)
         return 2
     for problem in problems:
         print(f"PROBLEM: {problem}", file=sys.stderr)

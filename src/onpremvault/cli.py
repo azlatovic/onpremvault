@@ -6,7 +6,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from onpremvault import __version__
-from onpremvault.archive_commands import parse_time, run_gc, run_reindex, run_view
+from onpremvault.archive_commands import parse_time, run_gc, run_init, run_reindex, run_view
 from onpremvault.backup_command import run_backup
 from onpremvault.check import run_check
 
@@ -21,10 +21,20 @@ def build_parser() -> argparse.ArgumentParser:
     commands = parser.add_subparsers(dest="command", metavar="<command>")
     commands.add_parser(
         "check",
-        help="check the certificate, sign-in and Graph permissions",
+        help="check Graph permissions and the archive's disk",
         description="Check the certificate, sign-in and the Graph permissions that the "
-        "enabled features need. Exit code: 0 all good, 1 a permission is missing or the "
-        "certificate expires within 30 days, 2 configuration or sign-in error.",
+        "enabled features need, and whether a backup can write to the archive. Exit code: "
+        "0 all good, 1 a permission is missing, the certificate expires within 30 days or "
+        "space is low, 2 configuration or sign-in error, or a backup cannot write.",
+    )
+    init = commands.add_parser(
+        "init",
+        help="create an archive in OPV_DATA_DIR",
+        description="Create an archive in the empty folder OPV_DATA_DIR and print its ID. The "
+        "other commands write only to the archive whose ID is in OPV_ARCHIVE_ID.",
+    )
+    init.add_argument(
+        "--existing", action="store_true", help="give an ID to an archive that has none"
     )
     commands.add_parser(
         "backup",
@@ -67,6 +77,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.command == "check":
         return run_check(os.environ)
+    if args.command == "init":
+        return run_init(os.environ, existing=args.existing)
     if args.command == "backup":
         return run_backup(os.environ)
     if args.command == "view":

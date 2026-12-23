@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 
 from onpremvault.config import MailboxConfig
 from onpremvault.graph.auth import AuthError
-from onpremvault.graph.client import GraphClient, GraphError
+from onpremvault.graph.client import ClientStopped, GraphClient, GraphError
 from onpremvault.mail.calendars import back_up_calendars
 from onpremvault.mail.contacts import back_up_contacts
 from onpremvault.mail.job import DOWNLOADS, MailboxJob, NoMailbox, Stopped, Writer
@@ -28,7 +28,7 @@ KINDS: dict[str, tuple[str, Callable[[MailboxJob], None]]] = {
 }
 
 # These end the whole backup; anything else is an error of one mailbox.
-_FATAL = (AuthError, ArchiveError, OSError, sqlite3.Error, Stopped)
+_FATAL = (AuthError, ArchiveError, OSError, sqlite3.Error, Stopped, ClientStopped)
 
 
 @dataclass
@@ -55,7 +55,7 @@ def back_up(
 ) -> BackupResult:
     """Back up the given features of the selected mailboxes in one run."""
     selection = select_mailboxes(client, config)
-    writer = Writer(archive)
+    writer = Writer(archive, client.stop)
     try:
         backup = _Backup(client, writer, set(features), all_users=config.wanted is None)
         for problem in selection.problems:
@@ -92,9 +92,11 @@ class _Backup:
                 for future in as_completed(futures):
                     if result := future.result():
                         results[futures[future].user_id] = result
-            except BaseException:
-                self._writer.stop()
+            except BaseException as error:
+                self._writer.stop(error)
                 pool.shutdown(wait=False, cancel_futures=True)
+                if self._writer.failure not in (None, error):
+                    raise self._writer.failure from None  # type: ignore[misc]
                 raise
         return results
 
@@ -133,7 +135,8 @@ class _Backup:
                     break
                 except GraphError as error:
                     job.error(f"{kind}:{mailbox.user_id}", error)
-                except _FATAL:
+                except _FATAL as error:
+                    self._writer.stop(error)  # before waiting for the other downloads
                     raise
                 except Exception as error:
                     # Only the type and place: the message could quote the mailbox's content.

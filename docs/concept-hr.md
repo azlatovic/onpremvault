@@ -95,7 +95,7 @@ Povijest arhive vodi sam alat, ne datotečni sustav. Sadržaj se sprema jednom u
 /data
 ├── .system/                        ← sve za obnovu sustava, BEZ tajni
 │   ├── RECOVERY.md                 ← upute za čovjeka
-│   ├── install.json                ← verzija, putanje, opcije, klijent, Tenant ID, Client ID
+│   ├── install.json                ← ID arhive, verzija, putanje, opcije, klijent, Tenant ID, Client ID
 │   ├── compose/                    ← docker-compose.yml + .env bez tajni
 │   ├── config/                     ← postavke (raspored, mailboxi, isključenja)
 │   ├── index/index-<pokretanje>.sqlite.gz   ← zadnjih 7 kopija indeksa
@@ -154,6 +154,8 @@ Datoteke i manifesti na podatkovnom disku su izvor istine, a baza je samo indeks
 Podatkovni disk je samodostatan: s njim i internetskom vezom cijeli sustav se jednom naredbom vraća na novo računalo. Na disku nema nikakvih tajni, pa obnova uvijek počinje s novim certifikatom, a stari se poništava.
 
 **Nakon svakog pokretanja** worker napravi konzistentnu kopiju indeksa (SQLite online backup), komprimira je u `.system/index/`, osvježi `config/` i `install.json` i zadrži zadnjih 7 kopija.
+
+**Zaštita od pisanja na krivo mjesto:** arhivu stvara samo `opv init`, koji joj dodjeljuje nasumični ID. Očekivani ID čuva se izvan diska s podacima. Prije pisanja worker provjerava je li disk montiran, je li to prava arhiva pravog klijenta, može li se na disk pisati i ima li dovoljno mjesta; inače staje s greškom. Ako disk otkaže tijekom pokretanja, ono ostaje nedovršeno i ništa se ne briše.
 
 **Što se ne sprema na disk:** privatni ključevi backup i restore aplikacije te admin računi sučelja (lozinke, TOTP). Ukraden ili izgubljen podatkovni disk zato ne daje pristup M365.
 

@@ -11,7 +11,9 @@ from pathlib import Path
 import pytest
 from archive_tools import (
     START,
+    TENANT,
     Clock,
+    archive_id,
     check_records,
     dump_index,
     read_changes,
@@ -19,6 +21,7 @@ from archive_tools import (
     read_manifest,
     read_tree,
 )
+from archive_tools import open_archive as open_test_archive
 from crashing_disk import CrashingDisk, PowerFailure
 
 from onpremvault.cli import main
@@ -92,7 +95,7 @@ def open_archive(
     if clock is None:
         clock = Clock()
         clock.advance(days=30)
-    return Archive.open(
+    return open_test_archive(
         folder / "data",
         folder / "index",
         clock=clock,
@@ -394,8 +397,12 @@ def test_failed_deletion_leaves_the_log_unfinished(
 ) -> None:
     data = build(tmp_path)
 
+    real = Disk.unlink
+
     def fail(self: Disk, path: Path) -> None:
-        raise PermissionError(13, "Permission denied", str(path))
+        if data / "store" in path.parents:
+            raise PermissionError(13, "Permission denied", str(path))
+        real(self, path)
 
     with open_archive(tmp_path) as archive:
         report = archive.gc()
@@ -454,7 +461,10 @@ def command(
     monkeypatch.setenv("OPV_INDEX_DIR", str(tmp_path / "index"))
     monkeypatch.setenv("OPV_HARDLINKS", "auto")
 
+    monkeypatch.setenv("OPV_TENANT_ID", TENANT)
+
     def run(answer: str | None, options: list[str]) -> int:
+        monkeypatch.setenv("OPV_ARCHIVE_ID", str(archive_id(tmp_path / "data")))
         stdin = io.StringIO("" if answer is None else answer)
         monkeypatch.setattr(stdin, "isatty", lambda: answer is not None)
         monkeypatch.setattr(sys, "stdin", stdin)

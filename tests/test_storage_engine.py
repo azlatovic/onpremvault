@@ -15,6 +15,7 @@ from archive_tools import (
     check_records,
     dump_index,
     index_rows,
+    open_archive,
     read_changes,
     read_content,
     read_manifest,
@@ -53,7 +54,7 @@ def clock() -> Clock:
 
 @pytest.fixture
 def archive(data: Path, index: Path, clock: Clock) -> Iterator[Archive]:
-    with Archive.open(data, index, clock=clock) as opened:
+    with open_archive(data, index, clock=clock) as opened:
         yield opened
         opened.close()
 
@@ -477,7 +478,7 @@ def test_clock_set_back(one_run: OneRun, archive: Archive, clock: Clock) -> None
 def test_second_writer_is_refused(archive: Archive, data: Path, tmp_path: Path) -> None:
     run = archive.begin_run()
 
-    with Archive.open(data, tmp_path / "other", clock=Clock()) as other:
+    with open_archive(data, tmp_path / "other", clock=Clock()) as other:
         with pytest.raises(ArchiveLocked):
             other.begin_run()
         run.finish_run()
@@ -485,7 +486,6 @@ def test_second_writer_is_refused(archive: Archive, data: Path, tmp_path: Path) 
 
 
 def test_lock_is_free_after_the_writer_is_killed(archive: Archive, data: Path) -> None:
-    (data / ".system").mkdir()
     code = (
         "import sys, time; from pathlib import Path\n"
         "from onpremvault.storage.lock import WriterLock\n"

@@ -10,6 +10,7 @@ import secrets
 import stat
 import time
 from collections.abc import Callable, Iterator
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -56,6 +57,7 @@ class Batch:
         index: Index,
         record: Callable[[list[Change]], None],
         monotonic: Callable[[], float] = time.monotonic,
+        check_space: Callable[[], None] = lambda: None,
     ) -> None:
         self._disk = disk
         self._store = store
@@ -63,6 +65,7 @@ class Batch:
         self._index = index
         self._record = record
         self._monotonic = monotonic
+        self._check_space = check_space
         self._staged: list[_Staged] = []
         self._stores: set[str] = set()
         self._keys: set[str] = set()
@@ -80,7 +83,7 @@ class Batch:
             while self._is_file(candidate):
                 candidate += "~folder"
             folder = candidate + "/"
-        self._folders.update(self._disk.make_folder(self._store / folder))
+        self._folders.update(self._disk.make_folder(self._store / folder, self._store))
         return folder + path.rpartition("/")[2]
 
     def receive(self, path: str, stream: BinaryIO, modified: datetime) -> Temporary:
@@ -95,7 +98,8 @@ class Batch:
                     size += len(chunk)
             os.utime(temporary, (modified.timestamp(), modified.timestamp()))
         except Exception:
-            temporary.unlink(missing_ok=True)
+            with suppress(OSError):  # the first error matters
+                temporary.unlink(missing_ok=True)
             raise
         return Temporary(temporary, digest.hexdigest(), size)
 
@@ -147,6 +151,7 @@ class Batch:
         """Make everything in the batch durable, then record it."""
         if not self._staged:
             return
+        self._check_space()
         new = [
             (staged.temporary, self._store / staged.change.entry.store)
             for staged in self._staged

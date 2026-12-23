@@ -9,7 +9,15 @@ from datetime import date, timedelta
 from pathlib import Path
 
 import pytest
-from archive_tools import START, Clock, dump_index, read_changes, read_manifest, read_tree
+from archive_tools import (
+    START,
+    Clock,
+    dump_index,
+    open_archive,
+    read_changes,
+    read_manifest,
+    read_tree,
+)
 
 from onpremvault.storage import Archive, DamagedFile, Item, Retention
 from onpremvault.storage.index import Index
@@ -43,7 +51,7 @@ SETTINGS = {
 @pytest.fixture
 def archive(data: Path, tmp_path: Path, clock: Clock) -> Iterator[Archive]:
     retention = Retention(daily=3, weekly=0, monthly=0)
-    with Archive.open(
+    with open_archive(
         data, tmp_path / "index", clock=clock, retention=retention, settings=SETTINGS
     ) as opened:
         yield opened
@@ -129,7 +137,7 @@ def test_pruning(archive: Archive, clock: Clock, data: Path, tmp_path: Path) -> 
 
 def test_view_of_a_pruned_run_uses_an_earlier_one(data: Path, tmp_path: Path, clock: Clock) -> None:
     retention = Retention(daily=1, weekly=0, monthly=None)
-    with Archive.open(data, tmp_path / "index", clock=clock, retention=retention) as archive:
+    with open_archive(data, tmp_path / "index", clock=clock, retention=retention) as archive:
         clock.now = START.replace(month=11, day=30)
         november = store(archive, clock, {"a": b"november"}, "1")
         pruned_time = clock.now
@@ -201,7 +209,7 @@ def test_index_backups(archive: Archive, clock: Clock, data: Path, tmp_path: Pat
 
     # An older backup catches up with the runs it lacks.
     (restored / "index.sqlite").write_bytes(gzip.decompress(backups[0].read_bytes()))
-    with Archive.open(data, restored, clock=clock) as other:
+    with open_archive(data, restored, clock=clock) as other:
         other.begin_run()
     assert dump_index(restored) == dump_index(tmp_path / "index")
 
@@ -214,7 +222,11 @@ def test_failed_housekeeping_does_not_undo_the_run(
 
     monkeypatch.setattr(Index, "backup", fail)
 
-    run = store(archive, clock, {"a": b"x"})
+    run = archive.begin_run()
+    run.put_item(item("a", "1"), io.BytesIO(b"x"))
+    summary = run.finish_run()
 
-    assert read_manifest(data, run).keys() == {"a"}
+    assert "is complete, but" in str(summary.problem) and "disk full" in str(summary.problem)
+    assert read_manifest(data, summary.run_id).keys() == {"a"}
+    clock.advance(days=1)
     archive.begin_run()  # the lock was released

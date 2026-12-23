@@ -8,6 +8,9 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from onpremvault.storage import Archive, Guard, create_archive
+
+TENANT = "tenant"
 START = datetime(2026, 12, 22, 0, 30, tzinfo=UTC)
 
 
@@ -22,6 +25,26 @@ class Clock:
 
     def advance(self, **delta: float) -> None:
         self.now += timedelta(**delta)
+
+
+def open_archive(data: Path, index: Path, **options: Any) -> Archive:  # noqa: ANN401
+    """Open the archive in ``data`` with its own ID; create one if the folder is empty."""
+    if not any(data.iterdir()):
+        create_archive(data, guard())
+    return Archive.open(data, index, guard=guard(archive_id(data)), **options)
+
+
+def guard(archive_id: str | None = None) -> Guard:
+    """Expect an archive of the test tenant, on any disk."""
+    return Guard(archive_id, TENANT, allow_unmounted=True, free_warn=0, free_min=0)
+
+
+def archive_id(data: Path) -> str | None:
+    """Return the recorded ID, or None."""
+    try:
+        return json.loads((data / ".system/install.json").read_text()).get("archive_id")
+    except (OSError, ValueError):
+        return None
 
 
 def read_manifest(data: Path, run_id: str) -> dict[str, dict[str, Any]]:

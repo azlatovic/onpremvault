@@ -10,13 +10,14 @@ from archive_tools import (
     Clock,
     check_records,
     dump_index,
+    open_archive,
     read_content,
     read_manifest,
     stored_contents,
 )
 from crashing_disk import CrashingDisk, PowerFailure
 
-from onpremvault.storage import Archive, Item
+from onpremvault.storage import Archive, Item, RunSummary
 
 FIRST = {"docs/a": b"a1", "docs/b": b"b1", "docs/c": b"c1"}
 SECOND = {"docs/a": b"a2", "docs/b": b"b1", "docs/sub/d": b"d1", "e": b"e1"}
@@ -34,7 +35,7 @@ def run_first(archive: Archive) -> None:
     run.finish_run()
 
 
-def run_second(archive: Archive) -> None:
+def run_second(archive: Archive) -> RunSummary:
     """Bring the archive to ``SECOND``, from any point an interrupted run left it at."""
     link = archive.get_delta_link("library")
     assert link in ("link-1", "link-2")
@@ -44,7 +45,7 @@ def run_second(archive: Archive) -> None:
             run.put_item(item(key, content.decode()), io.BytesIO(content))
     run.scope_complete("library")
     run.set_delta_link("library", "link-2")
-    run.finish_run()
+    return run.finish_run()
 
 
 def finished_runs(data: Path) -> list[str]:
@@ -68,7 +69,7 @@ def count_operations(template: Path, tmp_path: Path) -> int:
     disk = CrashingDisk()
     clock = Clock()
     clock.advance(days=1)
-    with Archive.open(folder / "data", folder / "index", clock=clock, disk=disk) as archive:
+    with open_archive(folder / "data", folder / "index", clock=clock, disk=disk) as archive:
         run_second(archive)
     return len(disk.operations)
 
@@ -77,7 +78,7 @@ def count_operations(template: Path, tmp_path: Path) -> int:
 def test_power_failure_at_every_operation(tmp_path: Path, keep_names: bool) -> None:
     template = tmp_path / "template"
     (template / "data").mkdir(parents=True)
-    with Archive.open(template / "data", template / "index", clock=Clock()) as archive:
+    with open_archive(template / "data", template / "index", clock=Clock()) as archive:
         run_first(archive)
 
     total = count_operations(template, tmp_path)
@@ -89,7 +90,7 @@ def test_power_failure_at_every_operation(tmp_path: Path, keep_names: bool) -> N
         clock = Clock()
         clock.advance(days=1)
         disk = CrashingDisk(crash_at)
-        archive = Archive.open(data, index, clock=clock, disk=disk)
+        archive = open_archive(data, index, clock=clock, disk=disk)
         with pytest.raises(PowerFailure):
             run_second(archive)
         archive.close()
@@ -98,7 +99,7 @@ def test_power_failure_at_every_operation(tmp_path: Path, keep_names: bool) -> N
         recorded = check_records(data)
 
         clock.advance(days=1)
-        with Archive.open(data, index, clock=clock) as archive:
+        with open_archive(data, index, clock=clock) as archive:
             run_second(archive)
             check_archive(data)
             assert recorded.items() <= check_records(data).items()  # nothing recorded moved
@@ -119,14 +120,18 @@ def test_content_is_durable_before_it_is_recorded(tmp_path: Path) -> None:
     data = tmp_path / "data"
     data.mkdir()
     disk = CrashingDisk()
-    with Archive.open(data, tmp_path / "index", clock=Clock(), disk=disk) as archive:
+    with open_archive(data, tmp_path / "index", clock=Clock(), disk=disk) as archive:
         run = archive.begin_run()
         for n in range(250):
             run.put_item(item(f"docs/{n % 3}/{n}", "1"), io.BytesIO(b"x"))
         run.finish_run()
 
     store = data / "store"
-    appends = [n for n, (name, _) in enumerate(disk.operations) if name == "append"]
+    appends = [
+        n
+        for n, (name, path) in enumerate(disk.operations)
+        if name == "append" and path.name == "changes.jsonl"
+    ]
     assert len(appends) == 2
     start = 0
     for end, count in zip(appends, (200, 50), strict=True):
@@ -148,7 +153,7 @@ def test_crash_between_run_file_and_index(tmp_path: Path, monkeypatch: pytest.Mo
     data, index = tmp_path / "data", tmp_path / "index"
     data.mkdir()
     clock = Clock()
-    with Archive.open(data, index, clock=clock) as archive:
+    with open_archive(data, index, clock=clock) as archive:
         run_first(archive)
     clock.advance(days=1)
 
@@ -156,14 +161,14 @@ def test_crash_between_run_file_and_index(tmp_path: Path, monkeypatch: pytest.Mo
         raise PowerFailure
 
     with monkeypatch.context() as patch:
-        archive = Archive.open(data, index, clock=clock)
+        archive = open_archive(data, index, clock=clock)
         patch.setattr(Index, "apply_changes", fail)
         with pytest.raises(PowerFailure):
             run_second(archive)
         archive.close()
 
     assert len(finished_runs(data)) == 2
-    with Archive.open(data, index, clock=clock) as archive:
+    with open_archive(data, index, clock=clock) as archive:
         # The finished run is applied, but its new delta link is not known.
         assert archive.get_delta_link("library") == "link-1"
         live = dump_index(index)

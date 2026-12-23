@@ -1,13 +1,11 @@
 """``opv backup`` as a command."""
 
-import base64
 import json
-import logging
 from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
-from backup_tools import Setup
+from backup_tools import Setup, command_setup, grant, two_mailboxes
 from fake_graph import graph_error
 from fake_mailbox import FakeTenant
 
@@ -15,65 +13,19 @@ from onpremvault import backup_command
 from onpremvault.backup import _Backup
 from onpremvault.cli import main
 from onpremvault.graph.auth import AuthError
-from onpremvault.graph.client import GraphClient
-
-ALL = ("Mail.Read", "Calendars.Read", "Contacts.Read", "User.Read.All", "Sites.Read.All")
-
-
-class Tokens:
-    def __init__(self, *roles: str) -> None:
-        claims = base64.urlsafe_b64encode(json.dumps({"roles": roles}).encode()).decode()
-        self.token = f"x.{claims}.x"
-
-    def get_token(self) -> str:
-        return self.token
-
-    def discard_token(self) -> None:
-        pass
 
 
 @pytest.fixture
 def tenant() -> Iterator[FakeTenant]:
-    tenant = FakeTenant()
-    for n, name in enumerate(("ana", "biro")):
-        box = tenant.add_mailbox(f"u{n}", f"{name}@example.com")
-        box.add_folder(f"in{n}", "Tajna mapa")
-        box.add(f"m{n}", f"in{n}", "Tajni predmet", mime=b"x" * 1500)
-    with tenant.server:
+    with two_mailboxes() as tenant:
         yield tenant
 
 
 @pytest.fixture
 def setup(tmp_path: Path, tenant: FakeTenant, monkeypatch: pytest.MonkeyPatch) -> Iterator[Setup]:
-    for name in ("cert.pem", "key.pem"):
-        (tmp_path / name).write_text("placeholder")
-    settings = {
-        "OPV_TENANT_ID": "tenant",
-        "OPV_CLIENT_ID": "client",
-        "OPV_CERT_FILE": str(tmp_path / "cert.pem"),
-        "OPV_KEY_FILE": str(tmp_path / "key.pem"),
-        "OPV_FEATURES": "",
-        "OPV_MAILBOXES": "all",
-        "OPV_MAILBOX_EXCLUDE": "",
-        "OPV_DATA_DIR": str(tmp_path / "data"),
-        "OPV_INDEX_DIR": str(tmp_path / "index"),
-        "OPV_HARDLINKS": "",
-    }
-    for name, value in settings.items():
-        monkeypatch.setenv(name, value)
-    grant(monkeypatch, *ALL)
-    monkeypatch.setattr(
-        backup_command,
-        "connect",
-        lambda tokens: GraphClient(tokens, base_url=tenant.server.url, sleep=lambda _: None),
-    )
-    level = logging.getLogger("onpremvault").level
-    yield Setup(tmp_path, tenant)
-    logging.getLogger("onpremvault").setLevel(level)
-
-
-def grant(monkeypatch: pytest.MonkeyPatch, *roles: str) -> None:
-    monkeypatch.setattr(backup_command, "sign_in", lambda config: Tokens(*roles))
+    with command_setup(tmp_path, tenant, monkeypatch) as setup:
+        setup.create()
+        yield setup
 
 
 def table(output: str) -> dict[str, list[str]]:
@@ -159,7 +111,7 @@ def test_problems_before_the_run(
 
     monkeypatch.setattr(backup_command, "sign_in", fail)
     assert main(["backup"]) == 2
-    assert not (setup.data / "runs").exists()
+    assert list((setup.data / "runs").iterdir()) == []
 
 
 def test_ctrl_c(

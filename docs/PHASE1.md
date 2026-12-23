@@ -71,6 +71,20 @@ the index untouched.
 **Accept:** test tenant mailbox `az@croatian.cloud` and shared mailboxes back up fully;
 a second run downloads nothing; a deleted mail is recorded as deleted.
 
+## Data guard (between M4 and M5)
+
+Never write to the wrong place, and fail loudly when the disk is missing, read-only or failing.
+
+- Archive ID in `install.json`, expected ID in `OPV_ARCHIVE_ID`; tenant ID must match too
+- `opv init` creates an archive, `opv init --existing` gives an ID to one without
+- Before writing: mount check (`OPV_ALLOW_UNMOUNTED=1` skips it), write probe, free space
+  (`OPV_FREE_WARN`, `OPV_FREE_MIN`), filesystem type and hardlink support in the log
+- A disk error during a run stops it promptly: unfinished, nothing deleted, exit code 2
+- `opv check` shows all of this next to the Graph permissions
+
+**Accept:** tests prove: a missing or wrong ID, another tenant, an unmounted or read-only folder,
+low space and an I/O error at any point all end with exit code 2 and an intact archive.
+
 ## M5 — SharePoint
 
 - `getAllSites` with default exclusion of system sites (`contentTypeHub`, `search`,
@@ -84,7 +98,8 @@ a second run downloads nothing; a deleted mail is recorded as deleted.
 
 ## M6 — Running it
 
-- Config: one file in `/config` + environment variables; validation with clear errors
+- Config: one file in `/config` + environment variables; validation with clear errors.
+  `OPV_ARCHIVE_ID` moves there; `--recover` reads it from the disk
 - Worker container: Dockerfile (Debian 13 slim + Python 3.13), non-root user,
   internal scheduler (`SCHEDULE=01:30`), lock against overlapping runs
 - `deploy/docker-compose.yml` with `/data`, `/config`, `/secrets`, index volume

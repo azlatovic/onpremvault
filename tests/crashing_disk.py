@@ -1,5 +1,6 @@
 """A disk that stops at a chosen operation and then loses what was not yet durable."""
 
+import errno
 import os
 from pathlib import Path
 from typing import BinaryIO
@@ -88,3 +89,67 @@ class CrashingDisk(Disk):
                     new.unlink()
                 else:
                     new.rename(old)
+
+
+class FailingDisk(Disk):
+    """Counts operations; number ``fail_at`` raises an error, and so do all later ones.
+
+    With ``once`` the later ones work again, as after a short interruption.
+    """
+
+    def __init__(
+        self, fail_at: int | None = None, code: int = errno.EIO, *, once: bool = False
+    ) -> None:
+        self.fail_at, self.code, self.once = fail_at, code, once
+        self.count = 0
+
+    def _step(self, path: Path) -> None:
+        self.count += 1
+        if self.fail_at is None or self.count < self.fail_at:
+            return
+        if self.count == self.fail_at or not self.once:
+            raise OSError(self.code, os.strerror(self.code), str(path))
+
+    def make_folder(self, path: Path, root: Path) -> list[Path]:
+        self._step(path)
+        return super().make_folder(path, root)
+
+    def create(self, path: Path, mode: int = WRITABLE) -> BinaryIO:
+        self._step(path)
+        return super().create(path, mode)
+
+    def sync_file(self, path: Path) -> None:
+        self._step(path)
+        super().sync_file(path)
+
+    def sync_folder(self, path: Path) -> None:
+        self._step(path)
+        super().sync_folder(path)
+
+    def rename(self, source: Path, target: Path) -> None:
+        self._step(target)
+        super().rename(source, target)
+
+    def replace(self, source: Path, target: Path) -> None:
+        self._step(target)
+        super().replace(source, target)
+
+    def append(self, file: BinaryIO, content: bytes) -> None:
+        self._step(Path(file.name))
+        super().append(file, content)
+
+    def read(self, path: Path) -> bytes:
+        self._step(path)
+        return super().read(path)
+
+    def free_space(self, path: Path) -> int | None:
+        self._step(path)
+        return super().free_space(path)
+
+    def link(self, source: Path, target: Path) -> None:
+        self._step(target)
+        super().link(source, target)
+
+    def unlink(self, path: Path) -> None:
+        self._step(path)
+        super().unlink(path)

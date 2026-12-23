@@ -5,11 +5,10 @@ import json
 from pathlib import Path
 
 import pytest
-from archive_tools import START, Clock, read_tree
+from archive_tools import START, Clock, open_archive, read_tree
 
 from onpremvault.cli import main
-from onpremvault.storage import Archive, ArchiveError, Item
-from onpremvault.storage.disk import Disk
+from onpremvault.storage import ArchiveError, Item
 
 
 @pytest.fixture
@@ -20,7 +19,7 @@ def data(tmp_path: Path) -> Path:
 
 
 def back_up(data: Path, *, finish: bool = True) -> None:
-    with Archive.open(data, data.parent / "index", clock=Clock()) as archive:
+    with open_archive(data, data.parent / "index", clock=Clock()) as archive:
         run = archive.begin_run()
         run.put_item(Item("a", "s", "file", "a", START, "1"), io.BytesIO(b"x"))
         if finish:
@@ -75,7 +74,7 @@ def test_backup_refuses_version_1(data: Path) -> None:
     set_version(data / ".system/install.json", 1)
 
     with pytest.raises(ArchiveError, match="storage format 1"):
-        Archive.open(data, data.parent / "index")
+        open_archive(data, data.parent / "index")
 
 
 def test_newer_version_is_refused(data: Path) -> None:
@@ -83,7 +82,7 @@ def test_newer_version_is_refused(data: Path) -> None:
     set_version(data / ".system/install.json", 3)
 
     with pytest.raises(ArchiveError, match="storage format 3.*newer version of opv"):
-        Archive.open(data, data.parent / "index")
+        open_archive(data, data.parent / "index")
 
 
 def test_unlabelled_runs_are_refused(data: Path) -> None:
@@ -91,30 +90,11 @@ def test_unlabelled_runs_are_refused(data: Path) -> None:
     (data / "runs/2026-12-22_0030").mkdir(parents=True)
 
     with pytest.raises(ArchiveError, match="storage format 1"):
-        Archive.open(data, data.parent / "index")
+        open_archive(data, data.parent / "index")
 
 
 def test_version_is_recorded_before_the_first_run(data: Path) -> None:
-    class Recorder(Disk):
-        def make_folder(self, path: Path) -> list[Path]:
-            if path.parent.name == "runs":
-                install = json.loads((data / ".system/install.json").read_text())
-                assert install["format"] == 2
-                seen.append(path)
-            return super().make_folder(path)
-
-    seen: list[Path] = []
-    with Archive.open(data, data.parent / "index", clock=Clock(), disk=Recorder()) as archive:
-        archive.begin_run()
-    assert len(seen) == 1
-
-    back_up(data)  # the interrupted run does not block the next one
-
-
-def test_lost_install_file_is_written_again(data: Path) -> None:
-    back_up(data)
-    (data / ".system/install.json").unlink()
-
-    back_up(data)
-
+    with open_archive(data, data.parent / "index", clock=Clock()):
+        pass
     assert json.loads((data / ".system/install.json").read_text())["format"] == 2
+    assert list((data / "runs").iterdir()) == []

@@ -3,12 +3,12 @@
 Exit codes: 0 success, 1 finished with errors or without a permission, 2 no finished run.
 """
 
-import logging
 import sqlite3
 import sys
 from collections.abc import Mapping
 
 from onpremvault.backup import KINDS, BackupResult, MailboxResult, back_up
+from onpremvault.commands import show_progress
 from onpremvault.config import (
     ConfigError,
     ConnectionConfig,
@@ -26,7 +26,7 @@ from onpremvault.graph.auth import (
 )
 from onpremvault.graph.client import GraphClient, GraphError
 from onpremvault.graph.permissions import check_permissions
-from onpremvault.storage import Archive, ArchiveError, ScopeSummary
+from onpremvault.storage import Archive, ArchiveError, ScopeSummary, describe_error
 
 EXIT_OK = 0
 EXIT_PROBLEM = 1
@@ -35,11 +35,21 @@ EXIT_FAILED = 2
 
 def run_backup(env: Mapping[str, str]) -> int:
     """Back up everything that is configured and print a summary."""
-    _show_progress()
+    show_progress()
+    started = False
     try:
         connection = load_connection_config(env)
         mailboxes = load_mailbox_config(env)
         storage = load_storage_config(env)
+        archive = Archive.open(
+            storage.data_dir,
+            storage.index_dir,
+            guard=storage.guard,
+            hardlinks=storage.hardlinks,
+            retention=storage.retention,
+            settings=env,
+        )
+        archive.check_and_log()
         tokens = sign_in(connection)
         report = check_permissions(connection.features, token_roles(tokens.get_token()))
         features = [feature.name for feature in report.granted if feature.name in KINDS]
@@ -53,22 +63,19 @@ def run_backup(env: Mapping[str, str]) -> int:
             print(f"WARNING: {feature.name} is skipped: {feature.permission} is not granted")
         if not features:
             raise ConfigError("nothing to back up: check OPV_FEATURES and run 'opv check'")
-        with Archive.open(
-            storage.data_dir,
-            storage.index_dir,
-            hardlinks=storage.hardlinks,
-            retention=storage.retention,
-            settings=env,
-        ) as archive:
+        started = True
+        with archive:
             result = back_up(connect(tokens), archive, mailboxes, features)
     except (ConfigError, AuthError, GraphError, ArchiveError, OSError, sqlite3.Error) as error:
-        print(f"ERROR: {error}", file=sys.stderr)
+        print(f"ERROR: {describe_error(error)}", file=sys.stderr)
+        if started:
+            print("The backup stopped. The next backup continues from here.", file=sys.stderr)
         return EXIT_FAILED
     except KeyboardInterrupt:
         print("Interrupted. The next run continues from here.", file=sys.stderr)
         return EXIT_FAILED
     print_result(result)
-    return EXIT_PROBLEM if result.run.errors or skipped else EXIT_OK
+    return EXIT_PROBLEM if result.run.errors or result.run.problem or skipped else EXIT_OK
 
 
 def sign_in(config: ConnectionConfig) -> TokenSource:
@@ -100,6 +107,8 @@ def print_result(result: BackupResult) -> None:
         print(f"ERROR: {problem}")
     for note in result.notes:
         print(f"NOTE: {note}")
+    if result.run.problem:
+        print(f"ERROR: {result.run.problem}")
     if result.run.errors:
         print(f"Finished with {result.run.errors} errors; see the log above.")
 
@@ -114,13 +123,3 @@ def _numbers(mailbox: MailboxResult) -> list[int]:
         summary.deleted,
         mailbox.errors,
     ]
-
-
-def _show_progress() -> None:
-    """Log our own progress to standard error, and only warnings of the libraries."""
-    logging.basicConfig(
-        stream=sys.stderr,
-        level=logging.WARNING,
-        format="%(asctime)s %(levelname)s %(message)s",
-    )
-    logging.getLogger("onpremvault").setLevel(logging.INFO)

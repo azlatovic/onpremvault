@@ -59,8 +59,25 @@ set -a; . ./.env; set +a
 opv check
 ```
 
-`opv check` shows the certificate's expiry date and whether the app registration has the
-Graph permissions that the enabled features (`OPV_FEATURES`) need.
+`opv check` shows the certificate's expiry date, whether the app registration has the Graph
+permissions that the enabled features (`OPV_FEATURES`) need, and whether a backup can write to
+the archive. It needs an archive, so create one first:
+
+```bash
+opv init             # in the empty folder OPV_DATA_DIR; prints OPV_ARCHIVE_ID for .env
+opv init --existing  # for an archive that has no ID yet, or has lost .system/install.json;
+                     # restores the ID if a finished run records it
+```
+
+`opv` never writes to any other place. `backup`, `gc` and `reindex` stop with exit code 2 if:
+
+- `OPV_DATA_DIR` is on the root filesystem, usually because the disk is not mounted
+- the archive there is not `OPV_ARCHIVE_ID`, or it belongs to another tenant (without `--delete`,
+  `gc` only warns about the tenant)
+- a small test file cannot be written, synced and read back
+
+`backup` also stops if less than `OPV_FREE_MIN` is free. If the disk fails during a backup, that
+run stays unfinished, nothing is deleted, and the next one continues from there.
 
 `opv backup` backs up mail, calendars and contacts of the mailboxes in `OPV_MAILBOXES` (`all`,
 or a comma list of addresses) except those in `OPV_MAILBOX_EXCLUDE`. It downloads only what is

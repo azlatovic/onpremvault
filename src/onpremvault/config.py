@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Literal
 
 from onpremvault.features import DEFAULT_FEATURES, FEATURES, Feature
-from onpremvault.storage import Retention
+from onpremvault.storage import Guard, Retention
 
 
 class ConfigError(Exception):
@@ -64,6 +64,7 @@ class StorageConfig:
     index_dir: Path
     hardlinks: Literal["auto", "off"]
     retention: Retention
+    guard: Guard
 
 
 def load_storage_config(env: Mapping[str, str]) -> StorageConfig:
@@ -89,6 +90,16 @@ def load_storage_config(env: Mapping[str, str]) -> StorageConfig:
             return default
         return int(value)
 
+    def size(name: str, default: int) -> int:
+        value = env.get(name, "").strip().upper()
+        if not value:
+            return default
+        match = _SIZE.fullmatch(value)
+        if not match:
+            problems.append(f"{name} must be a size such as 500M, 10G or 1T: {value}")
+            return default
+        return int(match[1]) << _SHIFT[match[2]]
+
     data_dir = folder("OPV_DATA_DIR")
     index_dir = folder("OPV_INDEX_DIR")
     hardlinks = env.get("OPV_HARDLINKS", "").strip().lower() or "auto"
@@ -100,10 +111,22 @@ def load_storage_config(env: Mapping[str, str]) -> StorageConfig:
         weekly=keep("OPV_KEEP_WEEKLY", default.weekly),
         monthly=keep("OPV_KEEP_MONTHLY", default.monthly),
     )
+    unmounted = env.get("OPV_ALLOW_UNMOUNTED", "").strip()
+    if unmounted not in ("", "0", "1"):
+        problems.append(f"OPV_ALLOW_UNMOUNTED must be 1 or empty: {unmounted}")
+    guard = Guard(
+        archive_id=env.get("OPV_ARCHIVE_ID", "").strip() or None,
+        tenant_id=env.get("OPV_TENANT_ID", "").strip() or None,
+        allow_unmounted=unmounted == "1",
+        free_warn=size("OPV_FREE_WARN", Guard.free_warn),
+        free_min=size("OPV_FREE_MIN", Guard.free_min),
+    )
 
     if problems:
         raise ConfigError("\n".join(problems))
-    return StorageConfig(data_dir, index_dir, "off" if hardlinks == "off" else "auto", retention)
+    return StorageConfig(
+        data_dir, index_dir, "off" if hardlinks == "off" else "auto", retention, guard
+    )
 
 
 @dataclass(frozen=True)
@@ -139,6 +162,8 @@ def load_mailbox_config(env: Mapping[str, str]) -> MailboxConfig:
     return MailboxConfig(None if wanted == ("all",) else wanted, excluded)
 
 
+_SIZE = re.compile(r"([0-9]+)([MGT]?)")
+_SHIFT = {"": 0, "M": 20, "G": 30, "T": 40}
 _MAILBOX = re.compile(r"[^@\s/]+@[^@\s/]+|[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 
 

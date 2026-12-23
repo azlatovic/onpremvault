@@ -9,11 +9,9 @@ from datetime import timedelta
 from pathlib import Path
 
 import pytest
-from archive_tools import check_records, read_changes, read_content
+from archive_tools import check_records, open_archive, read_changes, read_content
 from backup_tools import Setup
 from fake_mailbox import FakeMailbox, FakeTenant
-
-from onpremvault.storage import Archive
 
 
 @pytest.fixture
@@ -97,7 +95,7 @@ def test_view_of_the_time_before_the_replacement(
     box.edit("m1", mime=b"second")
     setup.back_up(changed=1)
 
-    with Archive.open(setup.data, setup.index, clock=setup.clock) as archive:
+    with open_archive(setup.data, setup.index, clock=setup.clock) as archive:
         archive.view(moved, tmp_path / "view")
     [folder] = (tmp_path / "view").rglob("Vazno")
     assert [path.read_bytes() for path in folder.iterdir()] == [b"first"]
