@@ -1,0 +1,29 @@
+{% macro tab(path, name, current) %}
+<a href="{{ path }}"{% if name == current %} aria-current="page"{% endif %}>{{ name }}</a>
+{% endmacro %}
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{% block title %}{% endblock %} – OnPremVault</title>
+<link rel="stylesheet" href="/static/style.css">
+{% block head %}{% endblock %}
+</head>
+<body>
+<header><div>
+<strong>OnPremVault</strong>
+<nav>
+{% set current = self.title() %}
+{{ tab("/", "Overview", current) }}
+{{ tab("/history", "History", current) }}
+{{ tab("/system", "System", current) }}
+</nav>
+</div></header>
+<main>
+<h1>{{ self.title() }}</h1>
+{% block main %}{% endblock %}
+</main>
+<footer>Version {{ version }}. Times are in {{ zone }}. Sizes use 1 GB = 1024³ bytes.</footer>
+</body>
+</html>

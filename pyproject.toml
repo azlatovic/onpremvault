@@ -19,6 +19,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+web = ["jinja2>=3.1,<4", "starlette>=1.11,<2", "uvicorn>=0.58,<1"]
 dev = ["pytest>=9.2,<10", "ruff>=0.17.8,<0.18"]
 
 [project.scripts]

@@ -1,0 +1,37 @@
+{% extends "base.html" %}
+{% from "macros.html" import outcome %}
+{% block title %}Run {{ attempt.started|time }}{% endblock %}
+{% block main %}
+<section>
+<table>
+<tr><th>Result</th><td>{{ outcome(attempt) }} {{ attempt.message }}</td></tr>
+<tr><th>Started by</th><td>{{ attempt.trigger }}</td></tr>
+<tr><th>Ended</th><td>{{ attempt.finished|time }}</td></tr>
+<tr><th>Duration</th><td>{{ attempt.duration|duration }}</td></tr>
+<tr><th>Exit code</th><td>{{ attempt.exit_code if attempt.exit_code is not none else "–" }}</td></tr>
+<tr><th>Run in the archive</th><td>{{ attempt.run or "none" }}{% if attempt.run %} (UTC){% endif %}</td></tr>
+<tr><th>Total</th><td>{{ attempt.items|number }} items, {{ attempt.added|number }} added, {{ attempt.changed|number }} changed, {{ attempt.deleted|number }} deleted, {{ attempt.errors|number }} errors</td></tr>
+</table>
+</section>
+{% for title, parts in groups %}
+<section>
+<h2>{{ title }}</h2>
+<table>
+<tr><th>Name</th><th>State</th><th class="n">Items</th><th class="n">Size</th><th class="n">Added</th><th class="n">Changed</th><th class="n">Deleted</th>{% if title == "Sites" %}<th class="n">Not verified</th><th class="n">No content</th>{% endif %}<th class="n">Errors</th></tr>
+{% for part in parts %}
+<tr><td>{{ part.name }}</td><td>{{ part.state }}</td><td class="n">{{ part.items|number }}</td><td class="n">{{ part.size|size }}</td><td class="n">{{ part.added|number }}</td><td class="n">{{ part.changed|number }}</td><td class="n">{{ part.deleted|number }}</td>{% if title == "Sites" %}<td class="n">{{ part.unverified|number }}</td><td class="n">{{ part.placeholders|number }}</td>{% endif %}<td class="n">{{ part.errors|number }}</td></tr>
+{% endfor %}
+</table>
+</section>
+{% endfor %}
+{% if messages %}
+<section>
+<h2>Warnings and errors</h2>
+<table>
+{% for message in messages %}
+<tr><td><span class="status {{ {"error": "critical", "warning": "warning"}.get(message.level, "off") }}">{{ message.level }}</span></td><td>{{ message.text }}</td></tr>
+{% endfor %}
+</table>
+</section>
+{% endif %}
+{% endblock %}

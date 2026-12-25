@@ -21,7 +21,7 @@ jobs:
         with:
           python-version: "3.13"
       - name: Install
-        run: python -m pip install -e ".[dev]"
+        run: python -m pip install -e ".[dev,web]"
       - name: Version
         run: opv --version
       - name: Ruff check

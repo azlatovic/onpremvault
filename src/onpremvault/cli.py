@@ -49,6 +49,13 @@ def build_parser() -> argparse.ArgumentParser:
         default="manual",
         help="what the history of backups shows as the reason (default: manual)",
     )
+    web = commands.add_parser(
+        "web",
+        help="show the status page on this computer",
+        description="Show the history of backups in a browser, with a button to start one. "
+        "Listens only on this computer, because there is no login yet.",
+    )
+    web.add_argument("--port", type=int, help="port (default: OPV_WEB_PORT or 8080)")
     view = commands.add_parser(
         "view",
         help="build a folder with the archive's state at a date",
@@ -87,6 +94,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         return run_init(os.environ, existing=args.existing)
     if args.command == "backup":
         return run_backup(os.environ, args.trigger)
+    if args.command == "web":
+        from onpremvault.web.command import run_web  # needs the optional extra "web"
+
+        return run_web(os.environ, args.port)
     if args.command == "view":
         return run_view(os.environ, args.date, args.folder)
     if args.command == "reindex":

@@ -1,0 +1,54 @@
+{% extends "base.html" %}
+{% from "macros.html" import outcome %}
+{% block title %}Overview{% endblock %}
+{% block head %}
+<script src="/static/app.js" defer></script>
+{% if active %}<noscript><meta http-equiv="refresh" content="10;url=/"></noscript>{% endif %}
+{% endblock %}
+{% block main %}
+{% if notice %}<section class="notice" role="status">{{ notice }}</section>{% endif %}
+{% if overdue %}
+<section class="critical">
+<span class="status critical">{% if last_success %}No backup without problems since {{ last_success|time }}{% else %}No backup has ended without problems yet{% endif %}</span>
+<span class="muted">(limit: {{ max_age_hours }} hours)</span>
+</section>
+{% endif %}
+<section>
+<div class="top">
+<p>{% if last %}Last attempt: <a href="/runs/{{ last.id }}">{{ last.started|time }}</a> {{ outcome(last) }}{% if last.message %} <span class="muted">{{ last.message }}</span>{% endif %}{% else %}<span class="muted">Nothing is recorded yet. The history begins with the next backup.</span>{% endif %}</p>
+{% if running %}
+<form method="post" action="/stop"><input type="hidden" name="token" value="{{ token }}"><button>Stop backup</button></form>
+{% else %}
+<form method="post" action="/start"><input type="hidden" name="token" value="{{ token }}"><button{% if active %} disabled{% endif %}>Run now</button></form>
+{% endif %}
+</div>
+<div id="progress" data-active="{{ 1 if active else 0 }}">
+{% include "progress.html" %}
+</div>
+</section>
+{% if failed %}
+<section class="critical">
+<h2>Failed since the last finished backup</h2>
+<table>
+<tr><th>Time</th><th>Started by</th><th>Result</th><th class="n">Exit code</th><th>Message</th></tr>
+{% for attempt in failed %}
+<tr><td class="when"><a href="/runs/{{ attempt.id }}">{{ attempt.started|time }}</a></td><td>{{ attempt.trigger }}</td><td>{{ outcome(attempt) }}</td><td class="n">{{ attempt.exit_code if attempt.exit_code is not none else "–" }}</td><td>{{ attempt.message }}</td></tr>
+{% endfor %}
+</table>
+</section>
+{% endif %}
+{% for kind, title in (("mailbox", "Mailboxes"), ("site", "Sites")) %}
+{% set rows = statuses|selectattr("kind", "equalto", kind)|list %}
+{% if rows %}
+<section>
+<h2>{{ title }}</h2>
+<table>
+<tr><th>Name</th><th>Status</th><th>Last run</th><th>Last success</th><th class="n">Items</th><th class="n">Size</th><th class="n">Added</th><th class="n">Changed</th><th class="n">Deleted</th><th class="n">Errors</th></tr>
+{% for row in rows %}
+<tr><td>{{ row.name }}</td><td><span class="status {{ row.level }}">{{ row.text }}</span></td><td class="when"><a href="/runs/{{ row.last.id }}">{{ row.last.started|time }}</a></td><td class="when">{{ row.last_success|time }}</td><td class="n">{{ row.part.items|number }}</td><td class="n">{{ row.part.size|size }}</td><td class="n">{{ row.part.added|number }}</td><td class="n">{{ row.part.changed|number }}</td><td class="n">{{ row.part.deleted|number }}</td><td class="n">{{ row.part.errors|number }}</td></tr>
+{% endfor %}
+</table>
+</section>
+{% endif %}
+{% endfor %}
+{% endblock %}
