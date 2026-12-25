@@ -1,0 +1,11 @@
+[Unit]
+Description=OnPremVault backup
+Documentation=https://github.com/azlatovic/onpremvault
+
+[Service]
+Type=oneshot
+# schedule.env is read last, so its settings win over those in .env.
+ExecStart=/bin/sh -c 'set -a; . "@REPO@/.env"; . "%h/.config/onpremvault/schedule.env"; set +a; exec "@APP@/.venv/bin/opv" backup --trigger scheduled'
+# SIGTERM ends a backup properly; downloads in progress may need a moment.
+TimeoutStopSec=5min
+Nice=10
