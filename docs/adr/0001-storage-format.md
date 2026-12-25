@@ -40,7 +40,8 @@ Two problems shape the format:
     ├── install.json             archive ID, format and tool version, tenant ID, client ID
     ├── config/settings.json     non-secret settings
     ├── gc-<id>.log              files deleted by opv gc --delete
-    └── index/index-<run id>.sqlite.gz    last 7
+    ├── index/index-<run id>.sqlite.gz        last 7
+    └── history/history-<run id>.sqlite.gz    last 7, optional
 ```
 
 ### Ownership
@@ -318,6 +319,12 @@ removed, and the next run continues from it. The one doubtful point is the last 
 - The writer holds an exclusive `flock` on `.system/lock` for the whole run. The kernel
   releases it if the process dies, so there are no stale locks. If the filesystem does not
   support locking, the run stops with an error. `view` needs no lock.
+
+`history/` has copies of a local file with statistics: every attempt to run a backup, also failed
+ones, with numbers per mailbox and site. It contains no names of items. `opv backup` copies it
+after the run, under the lock. It is not part of the format: nothing reads it here, a missing or
+damaged copy is no problem of the archive, and failing to write it is only a warning. A recovery
+may restore it (added 2026-12-25; the format version stays 2).
 
 ### Changing the format
 

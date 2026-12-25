@@ -151,6 +151,14 @@ class Index:
     def run_ids(self) -> set[str]:
         return {row[0] for row in self._db.execute("SELECT run FROM runs")}
 
+    def finished_runs(self) -> list[RunInfo]:
+        rows = self._db.execute(f"SELECT {', '.join(_RUN_FIELDS)} FROM runs ORDER BY run")
+        return [RunInfo(*row) for row in rows]
+
+    def content_size(self) -> int:
+        """Add up all contents ever recorded, also old versions and those of unfinished runs."""
+        return self._value("SELECT coalesce(sum(size), 0) FROM contents")
+
     def item_count(self) -> int:
         return self._value("SELECT count(*) FROM items WHERE valid_to_run IS NULL")
 

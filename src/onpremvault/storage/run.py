@@ -109,6 +109,7 @@ class Run:
         self._digest = hashlib.sha256()
         self._delta_links: dict[str, str] = {}
         self._incoming: set[Incoming] = set()
+        self._progress: dict[str, tuple[int, int]] = {}
         index.reset_scratch()
         disk.make_folder(self._folder, self._folder.parent)
         disk.sync_folder(self._folder.parent)
@@ -253,6 +254,13 @@ class Run:
                 return
             key = page[-1].key
 
+    def progress(self) -> dict[str, tuple[int, int]]:
+        """Return the new and changed items so far and their new bytes, by scope.
+
+        Does not wait for the storage, so that watching a run never slows it down.
+        """
+        return self._progress.copy()
+
     def set_delta_link(self, name: str, link: str) -> None:
         """Remember where the next run continues; saved only when this run finishes.
 
@@ -371,6 +379,9 @@ class Run:
                 assert change.entry is not None
                 self._index.add_content(change.entry)
                 self._index.add_pending(change)
+                items, size = self._progress.get(change.entry.scope, (0, 0))
+                size += change.entry.size if change.new_content else 0
+                self._progress[change.entry.scope] = (items + 1, size)
 
     def _append(self, changes: list[Change]) -> None:
         lines = b"".join(change.to_line() for change in changes)

@@ -1,0 +1,357 @@
+"""Writing the history. A problem here is logged and never disturbs a backup."""
+
+import json
+import logging
+import os
+import sqlite3
+import threading
+from collections.abc import Callable, Iterable, Iterator, Mapping, Set
+from contextlib import closing, contextmanager
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import TYPE_CHECKING, NamedTuple, Self
+
+from onpremvault.config import ConfigError, state_folder
+from onpremvault.graph.permissions import PermissionReport
+from onpremvault.history.schema import SCHEMA, SCHEMA_VERSION, history_file
+from onpremvault.history.texts import public_text
+from onpremvault.processes import process_identity
+from onpremvault.storage import ScopeSummary
+
+if TYPE_CHECKING:
+    from onpremvault.storage import DiskState, RunSummary
+    from onpremvault.storage.format import RunInfo
+
+log = logging.getLogger(__name__)
+
+PROGRESS_SECONDS = 2.0
+
+
+class PartKey(NamedTuple):
+    """One mailbox (by user ID) or site (by site ID)."""
+
+    kind: str  # mailbox or site
+    key: str
+
+
+class Recorder:
+    """Records one command. Without a folder it does nothing. May be used by several threads."""
+
+    def __init__(
+        self,
+        folder: Path | None,
+        *,
+        clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+    ) -> None:
+        self.folder = folder
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._db: sqlite3.Connection | None = None
+        self._warned = False
+        self._attempt: int | None = None
+        if folder is None:
+            return
+        try:
+            self._db = _open(folder)
+        except (OSError, sqlite3.Error, ValueError) as error:
+            self._warn(error)
+
+    @classmethod
+    def from_env(cls, env: Mapping[str, str]) -> Self:
+        """Open the history that the settings name; never raises."""
+        try:
+            return cls(state_folder(env))
+        except ConfigError as error:
+            log.warning("this attempt is not recorded: %s", error)
+            return cls(None)
+
+    def close(self) -> None:
+        with self._lock:
+            if self._db:
+                self._db.close()
+                self._db = None
+
+    # --- an attempt
+
+    def begin(self, trigger: str) -> None:
+        """Record that a backup starts, before anything else can fail."""
+
+        def write(db: sqlite3.Connection) -> None:
+            pid = os.getpid()
+            self._attempt = db.execute(
+                "INSERT INTO attempts (started, trigger, pid, process) VALUES (?, ?, ?, ?)",
+                (self._now(), trigger, pid, process_identity(pid)),
+            ).lastrowid
+
+        self._write(write)
+
+    def finish(self, exit_code: int, outcome: str, message: str = "") -> None:
+        """Record how the attempt ended."""
+        self._update(
+            finished=self._now(),
+            exit_code=exit_code,
+            outcome=outcome,
+            message=public_text(message),
+        )
+
+    def message(self, level: str, text: str) -> None:
+        """Add a warning, error or note to the attempt."""
+        self._write(
+            lambda db: db.execute(
+                "INSERT INTO messages VALUES (?, ?, ?)", (self._attempt, level, public_text(text))
+            ),
+            attempt=True,
+        )
+
+    def coverage(self, **kinds: str) -> None:
+        """Say whether ``mailboxes`` and ``sites`` are off, skipped, incomplete or complete."""
+        self._update(**kinds)
+
+    def run_started(self, run_id: str, parts: Mapping[PartKey, str]) -> None:
+        """Record the run of this attempt and what it is going to back up, with names."""
+
+        def write(db: sqlite3.Connection) -> None:
+            db.execute("UPDATE attempts SET run = ? WHERE id = ?", (run_id, self._attempt))
+            db.executemany(
+                "INSERT INTO results (attempt, kind, key, name, state)"
+                " VALUES (?, ?, ?, ?, 'waiting')",
+                [(self._attempt, *part, name) for part, name in parts.items()],
+            )
+
+        self._write(write, attempt=True)
+
+    def part_started(self, part: PartKey) -> None:
+        self._write(lambda db: self._set_part(db, part, state="running"), attempt=True)
+
+    def part_done(self, part: PartKey, errors: int) -> None:
+        self._write(lambda db: self._set_part(db, part, state="done", errors=errors), attempt=True)
+
+    def part_absent(self, part: PartKey) -> None:
+        """Forget a user who turned out to have no mailbox."""
+        self._write(
+            lambda db: db.execute(
+                "DELETE FROM results WHERE attempt = ? AND kind = ? AND key = ?",
+                (self._attempt, *part),
+            ),
+            attempt=True,
+        )
+
+    @contextmanager
+    def following(
+        self, progress: Callable[[], Mapping[PartKey, tuple[int, int]]]
+    ) -> Iterator[None]:
+        """Save every two seconds how many items and bytes were stored so far."""
+        if self._db is None or self._attempt is None:
+            yield
+            return
+        end = threading.Event()
+
+        def follow() -> None:
+            saved: dict[PartKey, tuple[int, int]] = {}
+            while not end.wait(PROGRESS_SECONDS):
+                now = progress()
+                new = {part: numbers for part, numbers in now.items() if saved.get(part) != numbers}
+                if new and not self._write(lambda db, new=new: self._set_progress(db, new)):
+                    return
+                saved.update(new)
+
+        thread = threading.Thread(target=follow, name="progress", daemon=True)
+        thread.start()
+        try:
+            yield
+        finally:
+            end.set()
+            thread.join()
+
+    def results(
+        self,
+        run: "RunSummary",
+        parts: Mapping[PartKey, tuple[str, ScopeSummary, int]],
+        incomplete: Set[str] = frozenset(),
+    ) -> None:
+        """Record a finished run: name, numbers and errors of every part.
+
+        ``incomplete`` are the kinds of parts of which something was skipped.
+        """
+
+        def write(db: sqlite3.Connection) -> None:
+            size = sum(summary.size for _, summary, _ in parts.values())
+            db.execute(
+                "UPDATE attempts SET run = ?, items = ?, size = ?, added = ?, changed = ?,"
+                " deleted = ?, errors = ? WHERE id = ?",
+                (
+                    *(run.run_id, run.items, size, run.added, run.changed),
+                    *(run.deleted, run.errors, self._attempt),
+                ),
+            )
+            for part, (name, summary, errors) in parts.items():
+                self._set_part(
+                    db,
+                    part,
+                    name=name,
+                    state="done",
+                    complete=part.kind not in incomplete,
+                    items=summary.items,
+                    size=summary.size,
+                    added=summary.added,
+                    changed=summary.changed,
+                    deleted=summary.deleted,
+                    unverified=summary.unverified,
+                    placeholders=summary.placeholders,
+                    errors=errors,
+                )
+
+        self._write(write, attempt=True)
+
+    def import_runs(self, runs: Iterable["RunInfo"]) -> None:
+        """Add finished runs that are not known, and correct attempts that ended too early."""
+
+        def write(db: sqlite3.Connection) -> None:
+            known = {
+                run: (id, outcome, items)
+                for id, run, outcome, items in db.execute(
+                    "SELECT id, run, outcome, items FROM attempts WHERE run IS NOT NULL"
+                )
+            }
+            for info in runs:
+                outcome, exit_code = ("problem", 1) if info.errors else ("ok", 0)
+                id, recorded, items = known.get(info.run, (None, None, None))
+                numbers = (info.items, info.added, info.changed, info.deleted, info.errors)
+                if id is None:
+                    db.execute(
+                        "INSERT INTO attempts (started, finished, trigger, exit_code, outcome,"
+                        " run, items, added, changed, deleted, errors)"
+                        " VALUES (?, ?, 'unknown', ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (
+                            *(_same_format(info.started), _same_format(info.finished)),
+                            *(exit_code, outcome, info.run, *numbers),
+                        ),
+                    )
+                elif id != self._attempt and items is None and recorded not in ("ok", "problem"):
+                    db.execute(
+                        "UPDATE attempts SET outcome = ?, finished = ?, items = ?, added = ?,"
+                        " changed = ?, deleted = ?, errors = ?, message ="
+                        " 'opv was ended early, but the run was complete' WHERE id = ?",
+                        (outcome, _same_format(info.finished), *numbers, id),
+                    )
+
+        self._write(write)
+
+    # --- the system
+
+    def sample(
+        self,
+        source: str,
+        *,
+        disk: "DiskState | None" = None,
+        archive_size: int | None = None,
+        certificate_expires: datetime | None = None,
+        permissions: PermissionReport | None = None,
+    ) -> None:
+        """Record what is known about the system now."""
+        rows = None
+        if permissions:
+            rows = [(f.name, f.permission, "granted") for f in permissions.granted]
+            rows += [(f.name, f.permission, "missing") for f in permissions.missing]
+            rows += [("", permission, "not needed") for permission in permissions.unneeded]
+        values = (
+            self._now(),
+            source,
+            disk.free if disk else None,
+            archive_size,
+            f"{disk.mount.filesystem} mounted at {disk.mount.path}" if disk else None,
+            _text(certificate_expires) if certificate_expires else None,
+            json.dumps(rows) if rows is not None else None,
+        )
+        self._write(
+            lambda db: db.execute("INSERT INTO samples VALUES (?, ?, ?, ?, ?, ?, ?)", values)
+        )
+
+    def export(self, target: Path) -> bool:
+        """Write a consistent copy of the whole history; return False if there is none."""
+
+        def write(db: sqlite3.Connection) -> None:
+            db.commit()
+            with closing(sqlite3.connect(target)) as copy:
+                db.backup(copy)
+                copy.execute("PRAGMA journal_mode = DELETE")
+
+        return self._write(write)
+
+    # --- internals
+
+    def _write(
+        self, function: Callable[[sqlite3.Connection], object], *, attempt: bool = False
+    ) -> bool:
+        with self._lock:
+            if self._db is None or (attempt and self._attempt is None):
+                return False
+            try:
+                with self._db:
+                    function(self._db)
+            except (OSError, sqlite3.Error) as error:
+                self._warn(error)
+                return False
+        return True
+
+    def _warn(self, error: Exception) -> None:
+        if not self._warned:
+            log.warning("the history of backups cannot be written: %s", error)
+        self._warned = True
+
+    def _update(self, **values: object) -> None:
+        names = ", ".join(f"{name} = ?" for name in values)
+        self._write(
+            lambda db: db.execute(
+                f"UPDATE attempts SET {names} WHERE id = ?", (*values.values(), self._attempt)
+            ),
+            attempt=True,
+        )
+
+    def _set_part(self, db: sqlite3.Connection, part: PartKey, **values: object) -> None:
+        names = ", ".join(f"{name} = ?" for name in values)
+        db.execute(
+            f"UPDATE results SET {names} WHERE attempt = ? AND kind = ? AND key = ?",
+            (*values.values(), self._attempt, *part),
+        )
+
+    def _set_progress(
+        self, db: sqlite3.Connection, progress: Mapping[PartKey, tuple[int, int]]
+    ) -> None:
+        for part, (stored, size) in progress.items():
+            self._set_part(db, part, stored=stored, stored_size=size)
+
+    def _now(self) -> str:
+        return _text(self._clock())
+
+
+def _open(folder: Path) -> sqlite3.Connection:
+    folder.mkdir(0o700, parents=True, exist_ok=True)
+    path = history_file(folder)
+    path.touch(0o600)
+    db = sqlite3.connect(path, timeout=5, check_same_thread=False)
+    try:
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+        if version in (0, SCHEMA_VERSION):  # leave the file of another version as it is
+            db.execute("PRAGMA journal_mode = WAL")
+            db.execute("PRAGMA synchronous = NORMAL")
+        if version == 0:
+            try:
+                db.executescript(f"BEGIN IMMEDIATE; {SCHEMA} COMMIT;")
+            except sqlite3.OperationalError:  # another process was faster
+                db.rollback()
+                version = db.execute("PRAGMA user_version").fetchone()[0]
+        if version not in (0, SCHEMA_VERSION):
+            raise ValueError(f"{path} was written by another version of opv")
+    except BaseException:
+        db.close()
+        raise
+    return db
+
+
+def _text(when: datetime) -> str:
+    return when.astimezone(UTC).isoformat(timespec="milliseconds")
+
+
+def _same_format(text: str) -> str:
+    return _text(datetime.fromisoformat(text))

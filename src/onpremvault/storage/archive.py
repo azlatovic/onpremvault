@@ -36,7 +36,7 @@ from onpremvault.storage.lock import WriterLock
 from onpremvault.storage.names import TEMP_NAME
 from onpremvault.storage.retention import Retention, prune
 from onpremvault.storage.run import Run
-from onpremvault.storage.system import back_up_index, check_format, save_settings
+from onpremvault.storage.system import back_up_index, check_format, save_copy, save_settings
 from onpremvault.storage.view import ViewResult, build_view
 
 log = logging.getLogger(__name__)
@@ -140,7 +140,7 @@ class Archive:
         self._check_archive(tenant=True)
         return check_disk(self._data, self._guard, self._disk, need_space=True)
 
-    def check_and_log(self, *, tenant: bool = True, need_space: bool = True) -> None:
+    def check_and_log(self, *, tenant: bool = True, need_space: bool = True) -> DiskState:
         """Check everything before writing, and log what was not logged before.
 
         ``begin_run`` and all other operations that write do this themselves.
@@ -152,6 +152,7 @@ class Archive:
             self._state_logged = True
         for warning in state.warnings:
             self._warn(warning)
+        return state
 
     def _warn(self, warning: str) -> None:
         if warning not in self._logged:
@@ -211,6 +212,26 @@ class Archive:
             return self._index.delta_link(name)
         with self._writing():
             return self._current_index().delta_link(name)
+
+    # --- the history of backups
+
+    def content_size(self) -> int:
+        """Return the size of all stored content, by the index. Only after a run."""
+        assert self._index is not None
+        return self._index.content_size()
+
+    def finished_runs(self) -> list[RunInfo]:
+        """Return what the index knows about all finished runs. Only after a run."""
+        assert self._index is not None
+        return self._index.finished_runs()
+
+    def save_history(self, source: Path, run_id: str) -> None:
+        """Save a copy of the local history file in ``.system/history/``.
+
+        It is not part of the archive: nothing here reads it, and it may be missing.
+        """
+        with self._writing(tenant=True):
+            save_copy(self._disk, self._data, "history", source, run_id)
 
     # --- other operations
 

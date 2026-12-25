@@ -203,6 +203,21 @@ def load_site_config(env: Mapping[str, str]) -> SiteConfig:
     return SiteConfig(wanted, excluded)
 
 
+def state_folder(env: Mapping[str, str]) -> Path:
+    """Return the local folder for the history of backups. It must not be in the archive."""
+    value = env.get("OPV_STATE_DIR", "").strip()
+    if not value:
+        base = env.get("XDG_STATE_HOME", "").strip() or str(Path.home() / ".local" / "state")
+        value = str(Path(base) / "onpremvault")
+    folder = Path(value)
+    if not folder.is_absolute():
+        raise ConfigError(f"OPV_STATE_DIR must be an absolute path: {value}")
+    data = env.get("OPV_DATA_DIR", "").strip()
+    if data and folder.resolve().is_relative_to(Path(data).resolve()):
+        raise ConfigError(f"OPV_STATE_DIR must not be inside OPV_DATA_DIR: {value}")
+    return folder
+
+
 def site_url(text: str) -> str:
     """Write the address of a site in one way, so that addresses can be compared."""
     parts = urlsplit(text)

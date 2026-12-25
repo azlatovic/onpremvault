@@ -1,6 +1,7 @@
 """What mail, calendars and contacts have in common: one mailbox in one run."""
 
 import logging
+from collections import Counter
 from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
@@ -9,6 +10,7 @@ from io import BytesIO
 from typing import Any, BinaryIO
 
 from onpremvault.graph.client import GraphClient, GraphError
+from onpremvault.history.texts import reason
 from onpremvault.mail.mailboxes import Mailbox
 from onpremvault.storage import Item
 from onpremvault.text import clean, to_json, url_id
@@ -49,6 +51,7 @@ class MailboxJob:
         self.mailbox = mailbox
         self.downloads = downloads
         self.errors = 0
+        self.reasons: Counter[str] = Counter()
 
     # --- reading
 
@@ -98,6 +101,7 @@ class MailboxJob:
     def error(self, key: str, message: object) -> None:
         """Record that something could not be read; what is stored of it stays valid."""
         self.errors += 1
+        self.reasons[reason(message)] += 1
         self.writer.call(self.writer.run.record_error, key, str(message))
 
     def keep(self, key: str) -> None:

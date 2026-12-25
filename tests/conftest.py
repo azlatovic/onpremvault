@@ -41,6 +41,12 @@ def any_disk(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def own_history(monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory) -> None:
+    """Keep the tests away from the real history of backups."""
+    monkeypatch.setenv("OPV_STATE_DIR", str(tmp_path_factory.mktemp("state")))
+
+
+@pytest.fixture(autouse=True)
 def log_level() -> Iterator[None]:
     """Undo what the commands set."""
     logger = logging.getLogger("onpremvault")

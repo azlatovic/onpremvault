@@ -1,12 +1,14 @@
 """One backup run over all selected mailboxes and SharePoint sites."""
 
 import logging
-from collections.abc import Callable, Iterable, Set
+from collections import Counter
+from collections.abc import Callable, Iterable, Mapping, Set
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field, fields
 
 from onpremvault.config import MailboxConfig, SiteConfig
 from onpremvault.graph.client import GraphClient, GraphError
+from onpremvault.history import PartKey, Recorder
 from onpremvault.mail.calendars import back_up_calendars
 from onpremvault.mail.contacts import back_up_contacts
 from onpremvault.mail.job import DOWNLOADS, MailboxJob, NoMailbox
@@ -38,6 +40,7 @@ class MailboxResult:
     address: str
     summary: ScopeSummary = field(default_factory=ScopeSummary)
     errors: int = 0
+    reasons: Counter[str] = field(default_factory=Counter)  # the kinds of errors
 
 
 @dataclass
@@ -47,6 +50,7 @@ class SiteResult:
     name: str
     summary: ScopeSummary = field(default_factory=ScopeSummary)
     errors: int = 0
+    reasons: Counter[str] = field(default_factory=Counter)  # the kinds of errors
 
 
 @dataclass
@@ -66,15 +70,33 @@ def back_up(
     mailbox_config: MailboxConfig | None,
     features: Iterable[str],
     site_config: SiteConfig | None = None,
+    recorder: Recorder | None = None,
+    skipped: Set[str] = frozenset(),
 ) -> BackupResult:
-    """Back up the given features of the selected mailboxes, and the selected sites, in one run."""
+    """Back up the given features of the selected mailboxes, and the selected sites, in one run.
+
+    ``skipped`` has "mailbox" if a wanted feature is missing, so that nobody takes the mailboxes
+    in the history for complete.
+    """
+    recorder = recorder or Recorder(None)
     mailboxes = select_mailboxes(client, mailbox_config) if mailbox_config else Selection()
     sharepoint = client.with_shared_pause()
     sites = select_sites(sharepoint, site_config) if site_config else SiteSelection()
     all_users = mailbox_config is not None and mailbox_config.wanted is None
+    for name, config, selection in (
+        ("mailboxes", mailbox_config, mailboxes),
+        ("sites", site_config, sites),
+    ):
+        if config:
+            recorder.coverage(**{name: "incomplete" if selection.problems else "complete"})
+    names = {
+        PartKey("mailbox", mailbox.user_id): mailbox.address for mailbox in mailboxes.mailboxes
+    }
+    names |= {PartKey("site", site.key): site.name for site in sites.sites}
     writer = Writer(archive, client.stop)
     try:
-        backup = _Backup(client, writer, set(features), all_users=all_users)
+        recorder.run_started(writer.run.run_id, names)
+        backup = _Backup(client, writer, set(features), recorder, all_users=all_users)
         for kind, problems in (("mailbox", mailboxes.problems), ("site", sites.problems)):
             for problem in problems:
                 name = problem.partition(":")[0]
@@ -83,7 +105,8 @@ def back_up(
             backup.note_unselected(mailboxes.mailboxes)
         if site_config:
             backup.note_unselected_sites(sites.sites)
-        results, site_results = backup.run(mailboxes.mailboxes, sites.sites, sharepoint)
+        with recorder.following(lambda: _progress(writer.run.progress(), names)):
+            results, site_results = backup.run(mailboxes.mailboxes, sites.sites, sharepoint)
         summary = writer.call(writer.run.finish_run)
     finally:
         writer.close()
@@ -91,6 +114,15 @@ def back_up(
         result.summary = _sum_scopes(summary, user_id)
     for site_key, site_result in site_results.items():
         site_result.summary = _sum_site(summary, site_key)
+    parts = {
+        PartKey("mailbox", id): (result.address, result.summary, result.errors)
+        for id, result in results.items()
+    }
+    parts |= {
+        PartKey("site", key): (result.name, result.summary, result.errors)
+        for key, result in site_results.items()
+    }
+    recorder.results(summary, parts, skipped)
     return BackupResult(
         summary,
         sorted(results.values(), key=lambda result: result.address) if mailbox_config else None,
@@ -102,9 +134,16 @@ def back_up(
 
 class _Backup:
     def __init__(
-        self, client: GraphClient, writer: Writer, features: Set[str], *, all_users: bool
+        self,
+        client: GraphClient,
+        writer: Writer,
+        features: Set[str],
+        recorder: Recorder,
+        *,
+        all_users: bool,
     ) -> None:
         self._client = client
+        self._recorder = recorder
         self._writer = writer
         self._features = features
         self._all_users = all_users
@@ -123,11 +162,19 @@ class _Backup:
         site_results: dict[str, SiteResult] = {}
 
         def back_up_mailbox(mailbox: Mailbox) -> None:
+            part = PartKey("mailbox", mailbox.user_id)
+            self._recorder.part_started(part)
             if result := self._back_up(mailbox):
                 results[mailbox.user_id] = result
+                self._recorder.part_done(part, result.errors)
+            else:
+                self._recorder.part_absent(part)
 
         def back_up_site(site: Site) -> None:
+            part = PartKey("site", site.key)
+            self._recorder.part_started(part)
             site_results[site.key] = self._back_up_site(site, sharepoint, files)
+            self._recorder.part_done(part, site_results[site.key].errors)
 
         with (
             ThreadPoolExecutor(FILES_AT_ONCE, "file") as files,
@@ -197,7 +244,7 @@ class _Backup:
         except Exception as error:
             job.error(key, describe_unexpected(error))
         log.info("%s: done, %d errors", site.name, job.errors)
-        return SiteResult(site.name, errors=job.errors)
+        return SiteResult(site.name, errors=job.errors, reasons=job.reasons)
 
     def _back_up(self, mailbox: Mailbox) -> MailboxResult | None:
         """Back up one mailbox; return None if the user has none."""
@@ -224,7 +271,7 @@ class _Backup:
                     job.error(f"{kind}:{mailbox.user_id}", describe_unexpected(error))
             self._check_online_archive(mailbox)
         log.info("%s: done, %d errors", mailbox.address, job.errors)
-        return MailboxResult(mailbox.address, errors=job.errors)
+        return MailboxResult(mailbox.address, errors=job.errors, reasons=job.reasons)
 
     def _is_known(self, mailbox: Mailbox) -> bool:
         run = self._writer.run
@@ -256,6 +303,20 @@ class _Backup:
                 "which is not backed up yet"
             )
             writer.call(writer.run.set_delta_link, name, "shown")
+
+
+def _progress(
+    scopes: Mapping[str, tuple[int, int]], parts: Iterable[PartKey]
+) -> dict[PartKey, tuple[int, int]]:
+    """Add up the progress of the scopes by mailbox and site."""
+    counted = {"sp", *(kind for kind, _ in KINDS.values())}
+    total = dict.fromkeys(parts, (0, 0))
+    for scope, (items, size) in scopes.items():
+        kind, key = scope.split(":")[:2]
+        part = PartKey("site" if kind == "sp" else "mailbox", key)
+        before = total.get(part, (0, 0))
+        total[part] = (before[0] + (items if kind in counted else 0), before[1] + size)
+    return total
 
 
 def _sum_scopes(summary: RunSummary, user_id: str) -> ScopeSummary:
