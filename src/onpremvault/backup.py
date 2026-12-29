@@ -32,6 +32,10 @@ KINDS: dict[str, tuple[str, Callable[[MailboxJob], None]]] = {
     "contacts": ("contact", back_up_contacts),
 }
 
+# The kinds of scopes whose entries are items for people. An .ics or .vcf file is not one: it is
+# made from an event or contact, which counts already.
+ITEM_KINDS = frozenset({"sp", *(kind for kind, _ in KINDS.values())})
+
 
 @dataclass
 class MailboxResult:
@@ -309,26 +313,24 @@ def _progress(
     scopes: Mapping[str, tuple[int, int]], parts: Iterable[PartKey]
 ) -> dict[PartKey, tuple[int, int]]:
     """Add up the progress of the scopes by mailbox and site."""
-    counted = {"sp", *(kind for kind, _ in KINDS.values())}
     total = dict.fromkeys(parts, (0, 0))
     for scope, (items, size) in scopes.items():
         kind, key = scope.split(":")[:2]
         part = PartKey("site" if kind == "sp" else "mailbox", key)
         before = total.get(part, (0, 0))
-        total[part] = (before[0] + (items if kind in counted else 0), before[1] + size)
+        total[part] = (before[0] + (items if kind in ITEM_KINDS else 0), before[1] + size)
     return total
 
 
 def _sum_scopes(summary: RunSummary, user_id: str) -> ScopeSummary:
     """Add up the scopes of a mailbox. Derived files count as size, but not as items."""
     total = ScopeSummary()
-    kinds = {kind for kind, _ in KINDS.values()}
     for scope, part in summary.scopes.items():
         kind, _, rest = scope.partition(":")
         if rest.partition(":")[0] != user_id:
             continue
         total.size += part.size
-        if kind in kinds:
+        if kind in ITEM_KINDS:
             total.items += part.items
             total.added += part.added
             total.changed += part.changed

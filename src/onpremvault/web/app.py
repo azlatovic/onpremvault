@@ -22,7 +22,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from onpremvault import __version__
 from onpremvault.history import Attempt, History
 from onpremvault.web import launcher as launch
-from onpremvault.web.charts import bar_chart, line_chart, number_text, size_text, slots
+from onpremvault.web.charts import bar_chart, level_chart, number_text, size_text, slots
 from onpremvault.web.launcher import Launcher
 
 PAGE = 50
@@ -173,17 +173,15 @@ class _Pages:
             if attempt.outcome in ("ok", "problem")
         ]
 
-        def over_time(name: str, *, add: bool) -> list[Any]:
-            values = [(run.started, getattr(run, name)) for run in runs]
-            return slots(values, days, now, add=add)
-
+        since = now - timedelta(days=days)
         charts = [
-            ("Items", line_chart("Items", over_time("items", add=False))),
-            ("Bytes", line_chart("Bytes", over_time("size", add=False), in_bytes=True)),
+            (title, level_chart(title, self._history.series(name, since), days, now, in_bytes=b))
+            for title, name, b in (("Items", "items", False), ("Bytes", "size", True))
         ]
         for name in ("added", "changed", "deleted", "errors"):
             title = name.capitalize()
-            charts.append((title, bar_chart(title, over_time(name, add=True))))
+            values = [(run.started, getattr(run, name)) for run in runs]
+            charts.append((title, bar_chart(title, slots(values, days, now, add=True))))
         return self._page(
             "history.html",
             charts=charts,
@@ -212,7 +210,7 @@ class _Pages:
         days = days if days in RANGES else 30
         since = now - timedelta(days=days)
         charts = [
-            (title, line_chart(title, slots(values, days, now, add=False), in_bytes=True))
+            (title, level_chart(title, values, days, now, in_bytes=True))
             for title, values in (
                 ("Free space", self._history.series("free", since)),
                 ("Archive size", self._history.series("archive_size", since)),

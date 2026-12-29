@@ -11,7 +11,7 @@ from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime
 
-from onpremvault.backup import KINDS, BackupResult, SiteResult, back_up
+from onpremvault.backup import ITEM_KINDS, KINDS, BackupResult, SiteResult, back_up
 from onpremvault.commands import show_progress
 from onpremvault.config import (
     ConfigError,
@@ -174,7 +174,7 @@ def _record_archive(recorder: Recorder, archive: Archive) -> None:
     """Record what the index knows. The run is complete, so this must not fail."""
     try:
         recorder.sample("backup", archive_size=archive.content_size())
-        recorder.import_runs(archive.finished_runs())
+        recorder.import_runs(archive.finished_runs(), lambda: archive.run_totals(ITEM_KINDS))
     except sqlite3.Error as error:
         log.warning("the size of the archive is not recorded: %s", error)
 

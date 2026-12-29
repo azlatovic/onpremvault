@@ -138,6 +138,9 @@ that fail before a run exists. The archive never depends on this file. If it is 
 backup brings back the totals of all runs; numbers per mailbox and site are in the copies in
 `.system/history/`.
 
+All pages count like the summary of `opv backup`: an event or contact is one item, and its `.ics` or
+`.vcf` file counts only in the size.
+
 ### Scheduled backups
 
 For systemd, without root. The installed copy is separate from this folder, so changes here do not

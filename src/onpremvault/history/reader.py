@@ -192,16 +192,25 @@ class History:
                     sample.values[name] = _READ.get(name, lambda value: value)(row[1])
         return sample
 
-    def series(self, name: str, since: datetime) -> list[tuple[datetime, int]]:
-        """Return ``free`` or ``archive_size`` over time."""
-        assert name in ("free", "archive_size")
+    def series(self, name: str, since: datetime) -> list[tuple[datetime, int | None]]:
+        """Return a level over time, beginning with its last value before ``since``.
+
+        ``items`` and ``size`` are those after each finished run, None if not known; ``free`` and
+        ``archive_size`` were measured at any time.
+        """
+        if name in ("items", "size"):
+            time, source = "started", "attempts WHERE outcome IN ('ok', 'problem')"
+        else:
+            assert name in ("free", "archive_size")
+            time, source = "time", f"samples WHERE {name} IS NOT NULL"
         with self._db() as db:
             rows = db.execute(
-                f"SELECT time, {name} FROM samples WHERE time >= ? AND {name} IS NOT NULL"
-                " ORDER BY time",
+                f"SELECT {time}, {name} FROM {source} AND {time} >= coalesce("
+                f"(SELECT max({time}) FROM {source} AND {name} IS NOT NULL AND {time} < ?1), ?1)"
+                f" ORDER BY {time}",
                 (_text(since),),
             ).fetchall()
-        return [(datetime.fromisoformat(time), value) for time, value in rows]
+        return [(datetime.fromisoformat(when), value) for when, value in rows]
 
     @contextmanager
     def _db(self) -> Iterator[sqlite3.Connection]:

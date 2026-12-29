@@ -2,7 +2,7 @@
 
 import json
 import sqlite3
-from collections.abc import Iterable, Iterator
+from collections.abc import Collection, Iterable, Iterator
 from contextlib import closing
 from dataclasses import fields
 from pathlib import Path
@@ -154,6 +154,40 @@ class Index:
     def finished_runs(self) -> list[RunInfo]:
         rows = self._db.execute(f"SELECT {', '.join(_RUN_FIELDS)} FROM runs ORDER BY run")
         return [RunInfo(*row) for row in rows]
+
+    def run_totals(self, kinds: Collection[str]) -> dict[str, dict[str, int]]:
+        """Count the items after each finished run and its changes.
+
+        Only scopes that begin with one of the kinds count as items; the size is that of all.
+        """
+        marks = ", ".join("?" for _ in kinds)
+        counted = f"substr(i.scope, 1, instr(i.scope, ':') - 1) IN ({marks})"
+        # An item that changed has a row that ends and one that begins in the same run.
+        begun = self._db.execute(
+            f"SELECT i.valid_from_run, sum({counted}), sum(i.size), sum({counted} AND EXISTS ("
+            " SELECT 1 FROM items o WHERE o.key = i.key AND o.valid_to_run = i.valid_from_run))"
+            " FROM items i GROUP BY 1",
+            (*kinds, *kinds),
+        )
+        ended = self._db.execute(
+            f"SELECT i.valid_to_run, sum({counted}), sum(i.size)"
+            " FROM items i WHERE i.valid_to_run IS NOT NULL GROUP BY 1",
+            tuple(kinds),
+        )
+        begins = {run: numbers for run, *numbers in begun}
+        ends = {run: numbers for run, *numbers in ended}
+        items = size = 0
+        totals = {}
+        for run in sorted(self.run_ids()):
+            new, new_size, changed = begins.get(run, (0, 0, 0))
+            old, old_size = ends.get(run, (0, 0))
+            items += new - old
+            size += new_size - old_size
+            totals[run] = {
+                **{"items": items, "size": size, "added": new - changed},
+                **{"changed": changed, "deleted": old - changed},
+            }
+        return totals
 
     def content_size(self) -> int:
         """Add up all contents ever recorded, also old versions and those of unfinished runs."""

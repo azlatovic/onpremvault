@@ -328,6 +328,20 @@ def test_attempt_that_ended_after_its_run(setup: Setup, state: Path) -> None:
     assert "the run was complete" in first.message
 
 
+def test_numbers_of_an_older_version_are_corrected(setup: Setup, state: Path) -> None:
+    """It counted .ics and .vcf files as items, and imported runs without their size."""
+    for _ in range(3):
+        assert main(["backup"]) == 0
+    right = [(a.items, a.size, a.added, a.outcome) for a in History(state).attempts()]
+    with sqlite3.connect(state / "history.sqlite") as db:
+        db.execute("DELETE FROM results WHERE attempt = 1")
+        db.execute("UPDATE attempts SET trigger = 'unknown', size = NULL WHERE id = 1")
+        db.execute("UPDATE attempts SET items = 99, added = 99")
+    assert main(["backup"]) == 0
+    attempts = History(state).attempts()[1:]
+    assert [(a.items, a.size, a.added, a.outcome) for a in attempts] == right
+
+
 # --- the system
 
 

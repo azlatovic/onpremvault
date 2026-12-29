@@ -2,7 +2,7 @@
 
 import logging
 import sqlite3
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -35,7 +35,7 @@ from onpremvault.storage.index import Index
 from onpremvault.storage.lock import WriterLock
 from onpremvault.storage.names import TEMP_NAME
 from onpremvault.storage.retention import Retention, prune
-from onpremvault.storage.run import Run
+from onpremvault.storage.run import Run, ScopeSummary
 from onpremvault.storage.system import back_up_index, check_format, save_copy, save_settings
 from onpremvault.storage.view import ViewResult, build_view
 
@@ -224,6 +224,16 @@ class Archive:
         """Return what the index knows about all finished runs. Only after a run."""
         assert self._index is not None
         return self._index.finished_runs()
+
+    def run_totals(self, kinds: Collection[str]) -> dict[str, ScopeSummary]:
+        """Return the items, size and changes of all finished runs. Only after a run.
+
+        ``kinds`` are the first parts of the scopes whose entries count as items; others, such
+        as files derived from an item, only count in the size.
+        """
+        assert self._index is not None
+        totals = self._index.run_totals(kinds)
+        return {run: ScopeSummary(**numbers) for run, numbers in totals.items()}
 
     def save_history(self, source: Path, run_id: str) -> None:
         """Save a copy of the local history file in ``.system/history/``.

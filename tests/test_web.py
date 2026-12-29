@@ -20,6 +20,7 @@ from backup_tools import Setup, command_setup, two_mailboxes
 from fake_graph import Reply, graph_error
 from fake_mailbox import FakeTenant
 from fake_sharepoint import FakeSharePoint
+from test_backup_pim import contact, event
 from test_sites import join
 
 from onpremvault.cli import main
@@ -28,7 +29,7 @@ from onpremvault.storage import RunSummary, ScopeSummary
 from onpremvault.storage.lock import WriterLock
 from onpremvault.web import launcher as launch
 from onpremvault.web.app import create_app
-from onpremvault.web.charts import Slot, bar_chart, line_chart, size_text, slots
+from onpremvault.web.charts import Slot, bar_chart, level_chart, size_text, slots
 from onpremvault.web.launcher import Launcher
 
 PAGES = ("/", "/history?days=7", "/history?days=365", "/runs/1", "/system", "/progress")
@@ -133,6 +134,70 @@ def test_pages_after_a_backup(setup: Setup, tenant: FakeTenant) -> None:
     for text in texts.values():
         assert not re.search(r"""(src|href|action)=["'](?!/)""", text)  # only our own server
         assert not re.search(r"https?://|style=|onclick=", text)
+
+
+def chart_values(page: str, title: str) -> list[int]:
+    """Read the values of a chart from its tooltips, as a visitor sees them."""
+    chart = re.search(rf"<h2>{title} .*?</section>", page, re.DOTALL)
+    assert chart
+    found = re.findall(r"<title>[-\d: ]+: ([\d,]+)</title>", chart[0])
+    return [int(value.replace(",", "")) for value in found]
+
+
+def summary_values(output: str) -> dict[str, int]:
+    """Read the total of the table that opv backup prints."""
+    line = next(line for line in output.splitlines() if line.startswith("Total "))
+    names = ("items", "bytes", "added", "changed", "deleted", "errors")
+    return dict(zip(names, (int(n.replace(",", "")) for n in line.split()[1:]), strict=True))
+
+
+def add_events_and_contacts(tenant: FakeTenant) -> None:
+    box = tenant.mailboxes["u0"]
+    box.calendars = {
+        "k1": {"id": "k1", "name": "Kalendar", "owner": {"address": "ana@example.com"}}
+    }
+    box.events = {"k1": {f"e{n}": event(f"e{n}", f"Sastanak {n}") for n in range(5)}}
+    box.contacts = {"": {f"c{n}": contact(f"c{n}", f"Osoba {n}") for n in range(3)}}
+
+
+@pytest.mark.parametrize("lost", [False, True], ids=["recorded", "imported"])
+def test_charts_have_the_numbers_of_the_summary(
+    setup: Setup,
+    state: Path,
+    tenant: FakeTenant,
+    capsys: pytest.CaptureFixture[str],
+    lost: bool,
+) -> None:
+    """An event or contact is one item everywhere, although two files are stored for it."""
+    add_events_and_contacts(tenant)
+    box = tenant.mailboxes["u0"]
+    summaries = []
+    for step in range(3):
+        if step == 1:
+            box.events["k1"]["e0"] = event("e0", "Novi naslov", version=2)
+            del box.events["k1"]["e1"], box.contacts[""]["c0"]
+        assert main(["backup"]) == 0
+        summaries.append(summary_values(capsys.readouterr().out))
+    assert [s["items"] for s in summaries] == [10, 8, 8]
+    assert [(s["added"], s["changed"], s["deleted"]) for s in summaries] == [
+        *((10, 0, 0), (0, 1, 2), (0, 0, 0))
+    ]
+    if lost:  # the runs come from the index then
+        (state / "history.sqlite").unlink()
+        assert main(["backup"]) == 0
+        summaries.append(summary_values(capsys.readouterr().out))
+
+    attempts = list(reversed(History(state).attempts()))
+    for attempt, summary in zip(attempts, summaries, strict=True):
+        shown = {name: getattr(attempt, name) for name in summary if name != "bytes"}
+        assert shown | {"bytes": attempt.size} == summary
+    with serve() as url:
+        page = requests.get(f"{url}/history?days=30", timeout=10).text
+    assert chart_values(page, "Items")[-1] == summaries[-1]["items"]
+    assert sum(chart_values(page, "Added")) == sum(s["added"] for s in summaries)
+    assert sum(chart_values(page, "Changed")) == sum(s["changed"] for s in summaries)
+    assert sum(chart_values(page, "Deleted")) == sum(s["deleted"] for s in summaries)
+    assert f": {size_text(summaries[-1]['bytes'])}</title>" in page
 
 
 def test_failed_attempts_are_shown_until_a_backup_works(
@@ -472,11 +537,16 @@ NOW = datetime(2026, 12, 25, 12, 30, tzinfo=UTC)
 
 def check_chart(chart: str) -> ElementTree.Element:
     """Check that it is well-formed and that nothing is drawn outside of it."""
-    root = ElementTree.fromstring(chart)
+    root = ElementTree.fromstring(f"<div>{chart}</div>").find("svg")
+    assert root is not None
     _, _, width, height = map(float, root.attrib["viewBox"].split())
     for path in root.iter("path"):
         for x, y in re.findall(r"[ML]([-\d.]+) ([-\d.]+)", path.attrib["d"]):
             assert 0 <= float(x) <= width and 0 <= float(y) <= height
+        for x in re.findall(r"H([-\d.]+)", path.attrib["d"]):
+            assert 0 <= float(x) <= width
+        for y in re.findall(r"V([-\d.]+)", path.attrib["d"]):
+            assert 0 <= float(y) <= height
     for text in root.iter("text"):
         assert 0 <= float(text.attrib["x"]) <= width and 0 <= float(text.attrib["y"]) <= height
     return root
@@ -489,8 +559,8 @@ def test_chart_with_one_value(days: int, value: int) -> None:
     assert len(data) == (168 if days == 7 else days)
     for chart in (
         bar_chart("a", data),
-        line_chart("a", data),
-        line_chart("a", data, in_bytes=True),
+        level_chart("a", [(NOW, value)], days, NOW),
+        level_chart("a", [(NOW, value)], days, NOW, in_bytes=True),
     ):
         root = check_chart(chart)
         assert len(list(root.iter("title"))) == 1
@@ -498,14 +568,36 @@ def test_chart_with_one_value(days: int, value: int) -> None:
 
 
 def test_chart_without_values() -> None:
-    assert "No data" in line_chart("a", slots([], 30, NOW, add=False))
+    assert "No data in this period" in level_chart("a", [], 30, NOW)
+    old = level_chart("a", [(NOW - timedelta(days=40), 5)], 30, NOW)
+    assert "No new data in this period. Last known value: 5." in old
 
 
-def test_gap_is_not_drawn_as_a_line() -> None:
-    values = [(NOW - timedelta(days=n), 5) for n in range(30) if not 8 < n < 20]
-    root = check_chart(line_chart("a", slots(values, 30, NOW, add=False)))
-    line = next(p for p in root.iter("path") if p.attrib["class"] == "line")
-    assert line.attrib["d"].count("M") == 2
+def line_of(chart: str) -> str:
+    return next(p for p in check_chart(chart).iter("path") if p.attrib["class"] == "line").attrib[
+        "d"
+    ]
+
+
+@pytest.mark.parametrize("days", [7, 30, 365])
+def test_levels_are_steps(days: int) -> None:
+    """Between two values the last one stays; nothing suggests a slow change."""
+    values = [(NOW - timedelta(days=6), 100), (NOW - timedelta(days=5), 300), (NOW, 200)]
+    chart = level_chart("a", values, days, NOW)
+    assert re.fullmatch(r"M[\d.]+ [\d.]+(H[\d.]+V[\d.]+){2}", line_of(chart))
+    titles = [title.text or "" for title in check_chart(chart).iter("title")]
+    assert titles[-1].endswith(": 200")
+    assert titles[-2].endswith(": no new value, last known 300")
+    assert len(list(check_chart(chart).iter("circle"))) >= 1
+
+
+def test_start_of_the_data_is_shown() -> None:
+    values = [(NOW - timedelta(days=6), None), (NOW - timedelta(days=2), 5), (NOW, 7)]
+    assert "No data before 2026-12-23." in level_chart("a", values, 30, NOW)
+    # Known from before this period: the line begins at the edge and nothing is missing.
+    chart = level_chart("a", [(NOW - timedelta(days=40), 9), *values], 30, NOW)
+    assert "No data before" not in chart
+    assert line_of(chart).startswith("M62.0 ")
 
 
 def test_values_in_one_day() -> None:

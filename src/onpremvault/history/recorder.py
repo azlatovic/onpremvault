@@ -175,14 +175,16 @@ class Recorder:
         """
 
         def write(db: sqlite3.Connection) -> None:
-            size = sum(summary.size for _, summary, _ in parts.values())
+            # Not the numbers of the run itself: it also counts files made from an item.
+            done = [summary for _, summary, _ in parts.values()]
+            numbers = (
+                sum(getattr(summary, name) for summary in done)
+                for name in ("items", "size", "added", "changed", "deleted")
+            )
             db.execute(
                 "UPDATE attempts SET run = ?, items = ?, size = ?, added = ?, changed = ?,"
                 " deleted = ?, errors = ? WHERE id = ?",
-                (
-                    *(run.run_id, run.items, size, run.added, run.changed),
-                    *(run.deleted, run.errors, self._attempt),
-                ),
+                (run.run_id, *numbers, run.errors, self._attempt),
             )
             for part, (name, summary, errors) in parts.items():
                 self._set_part(
@@ -203,37 +205,66 @@ class Recorder:
 
         self._write(write, attempt=True)
 
-    def import_runs(self, runs: Iterable["RunInfo"]) -> None:
-        """Add finished runs that are not known, and correct attempts that ended too early."""
+    def import_runs(
+        self, runs: Iterable["RunInfo"], totals: Callable[[], Mapping[str, ScopeSummary]]
+    ) -> None:
+        """Add finished runs that are not known, and complete those with missing numbers.
+
+        ``totals`` returns the numbers of all runs; it is slow and only called if needed.
+        """
 
         def write(db: sqlite3.Connection) -> None:
             known = {
-                run: (id, outcome, items)
-                for id, run, outcome, items in db.execute(
-                    "SELECT id, run, outcome, items FROM attempts WHERE run IS NOT NULL"
+                run: (id, outcome, None not in numbers)
+                for id, run, outcome, *numbers in db.execute(
+                    "SELECT id, run, outcome, items, size FROM attempts WHERE run IS NOT NULL"
                 )
             }
-            for info in runs:
-                outcome, exit_code = ("problem", 1) if info.errors else ("ok", 0)
-                id, recorded, items = known.get(info.run, (None, None, None))
-                numbers = (info.items, info.added, info.changed, info.deleted, info.errors)
+            missing = [info for info in runs if not known.get(info.run, (0, "", False))[2]]
+            if not missing:
+                return
+            found = totals()
+            for info in missing:
+                id, recorded, _ = known.get(info.run, (None, None, False))
+                if id == self._attempt and id is not None:
+                    continue
                 if id is None:
+                    id = db.execute(
+                        "INSERT INTO attempts (started, trigger) VALUES (?, 'unknown')",
+                        (_same_format(info.started),),
+                    ).lastrowid
+                sums = found[info.run]
+                db.execute(
+                    "UPDATE attempts SET run = ?, items = ?, size = ?, added = ?, changed = ?,"
+                    " deleted = ?, errors = ? WHERE id = ?",
+                    (
+                        *(info.run, sums.items, sums.size, sums.added, sums.changed),
+                        *(sums.deleted, info.errors, id),
+                    ),
+                )
+                if recorded in ("ok", "problem"):
+                    continue
+                outcome, exit_code = ("problem", 1) if info.errors else ("ok", 0)
+                db.execute(
+                    "UPDATE attempts SET outcome = ?, finished = ? WHERE id = ?",
+                    (outcome, _same_format(info.finished), id),
+                )
+                if info.run in known:
                     db.execute(
-                        "INSERT INTO attempts (started, finished, trigger, exit_code, outcome,"
-                        " run, items, added, changed, deleted, errors)"
-                        " VALUES (?, ?, 'unknown', ?, ?, ?, ?, ?, ?, ?, ?)",
-                        (
-                            *(_same_format(info.started), _same_format(info.finished)),
-                            *(exit_code, outcome, info.run, *numbers),
-                        ),
-                    )
-                elif id != self._attempt and items is None and recorded not in ("ok", "problem"):
-                    db.execute(
-                        "UPDATE attempts SET outcome = ?, finished = ?, items = ?, added = ?,"
-                        " changed = ?, deleted = ?, errors = ?, message ="
+                        "UPDATE attempts SET message ="
                         " 'opv was ended early, but the run was complete' WHERE id = ?",
-                        (outcome, _same_format(info.finished), *numbers, id),
+                        (id,),
                     )
+                else:
+                    db.execute("UPDATE attempts SET exit_code = ? WHERE id = ?", (exit_code, id))
+            # The first version imported runs without a size, and its totals counted files made
+            # from an item. So where such a run is found, the other totals are corrected too.
+            db.execute(
+                "UPDATE attempts SET (items, added, changed, deleted) ="
+                " (SELECT sum(items), sum(added), sum(changed), sum(deleted)"
+                " FROM results WHERE attempt = attempts.id)"
+                " WHERE id IN (SELECT attempt FROM results WHERE items IS NOT NULL)"
+            )
 
         self._write(write)
 

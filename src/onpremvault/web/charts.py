@@ -12,6 +12,7 @@ WIDTH, HEIGHT = 560, 180
 LEFT, RIGHT, TOP, BOTTOM = 62, 12, 14, 24
 BASE = HEIGHT - BOTTOM
 MAX_BAR = 24
+DOT_DISTANCE = 20
 
 _UNITS = ("B", "KB", "MB", "GB", "TB", "PB")
 
@@ -91,33 +92,61 @@ def bar_chart(title: str, data: Sequence[Slot]) -> Markup:
             f"q0 {-radius:.1f} {radius:.1f} {-radius:.1f}h{width - 2 * radius:.1f}"
             f'q{radius:.1f} 0 {radius:.1f} {radius:.1f}V{BASE}z"/>'
         )
-    return _figure(title, data, "".join(marks), ticks, top, number_text)
+    labels = [None if slot.value is None else number_text(slot.value) for slot in data]
+    return _figure(title, data, "".join(marks), ticks, top, number_text, labels)
 
 
-def line_chart(title: str, data: Sequence[Slot], *, in_bytes: bool = False) -> Markup:
-    """Draw a state over time. Missing values are gaps in the line, not zeros."""
-    top, ticks = _scale([slot.value for slot in data], in_bytes=in_bytes)
+def level_chart(
+    title: str,
+    values: Sequence[tuple[datetime, int | None]],
+    days: int,
+    now: datetime,
+    *,
+    in_bytes: bool = False,
+) -> Markup:
+    """Draw a state over time as steps: the last known value stays until there is a new one.
+
+    Values from before the period only say where the line begins.
+    """
+    text = size_text if in_bytes else number_text
+    data = slots(values, days, now, add=False)
+    earlier = [v for when, v in values if v is not None and when < data[0].start]
+    before = earlier[-1] if earlier else None
+    known = [n for n, slot in enumerate(data) if slot.value is not None]
+    if not known:
+        if before is None:
+            return Markup('<p class="empty">No data in this period.</p>')
+        return Markup(
+            f'<p class="empty">No new data in this period. Last known value: {text(before)}.</p>'
+        )
+    top, ticks = _scale([before, *(slot.value for slot in data)], in_bytes=in_bytes)
     step = (WIDTH - LEFT - RIGHT) / len(data)
-    known = [
-        (n, LEFT + step * (n + 0.5), BASE - (BASE - TOP) * slot.value / top)
-        for n, slot in enumerate(data)
-        if slot.value is not None
-    ]
-    # Backups can be days apart; only a gap much longer than usual is shown as one.
-    distances = sorted(b[0] - a[0] for a, b in pairwise(known))
-    usual = distances[len(distances) // 2] if distances else 1
-    path, single = "", []
-    for n, (slot, x, y) in enumerate(known):
-        joined = n > 0 and slot - known[n - 1][0] <= 3 * usual
-        path += f"{'L' if joined else 'M'}{x:.1f} {y:.1f}"
-        follows = n + 1 < len(known) and known[n + 1][0] - slot <= 3 * usual
-        if not joined and not follows:
-            single.append((x, y))
-    if known and known[-1][1:] not in single:
-        single.append(known[-1][1:])
-    dots = "".join(f'<circle class="dot" cx="{x:.1f}" cy="{y:.1f}" r="4"/>' for x, y in single)
-    marks = f'<path class="line" d="{path}"/>{dots}' if known else ""
-    return _figure(title, data, marks, ticks, top, size_text if in_bytes else number_text)
+
+    def height(value: int | None) -> float:
+        return BASE - (BASE - TOP) * (value or 0) / top
+
+    path = "" if before is None else f"M{LEFT:.1f} {height(before):.1f}"
+    dots = ""
+    for n, place in enumerate(known):
+        x, y = LEFT + step * (place + 0.5), height(data[place].value)
+        path += f"H{x:.1f}V{y:.1f}" if path else f"M{x:.1f} {y:.1f}"
+        # A dot shows where a value was measured, next to a time without values.
+        around = [b - a for a, b in pairwise(known[max(0, n - 1) : n + 2])]
+        if place == known[-1] or max(around) * step >= DOT_DISTANCE:
+            dots += f'<circle class="dot" cx="{x:.1f}" cy="{y:.1f}" r="4"/>'
+    labels = []
+    last = before
+    for slot in data:
+        if slot.value is not None:
+            last = slot.value
+            labels.append(text(last))
+        else:
+            labels.append(f"no new value, last known {text(last)}" if last is not None else None)
+    marks = f'<path class="line" d="{path}"/>{dots}'
+    chart = _figure(title, data, marks, ticks, top, text, labels)
+    if before is None and known[0] > 0:
+        chart += Markup(f'<p class="muted">No data before {data[known[0]].label}.</p>')
+    return chart
 
 
 def _figure(
@@ -127,6 +156,7 @@ def _figure(
     ticks: Sequence[float],
     top: float,
     text: Callable[[int | float | None], str],
+    labels: Sequence[str | None],
 ) -> Markup:
     known = [slot for slot in data if slot.value is not None]
     if not known:
@@ -148,13 +178,13 @@ def _figure(
     # Areas over the full height, so that small and thin marks are easy to point at.
     areas = "".join(
         f'<rect class="area" x="{LEFT + step * n:.1f}" y="{TOP}" width="{step:.1f}"'
-        f' height="{BASE - TOP}"><title>{slot.label}: {text(slot.value)}</title></rect>'
-        for n, slot in enumerate(data)
-        if slot.value is not None
+        f' height="{BASE - TOP}"><title>{slot.label}: {label}</title></rect>'
+        for n, (slot, label) in enumerate(zip(data, labels, strict=True))
+        if label is not None
     )
-    label = Markup.escape(f"{title}. Latest value: {text(known[-1].value)}")
+    summary = Markup.escape(f"{title}. Latest value: {text(known[-1].value)}")
     return Markup(
-        f'<svg viewBox="0 0 {WIDTH} {HEIGHT}" role="img" aria-label="{label}">'
+        f'<svg viewBox="0 0 {WIDTH} {HEIGHT}" role="img" aria-label="{summary}">'
         f"{grid}{marks}{areas}</svg>"
     )
 

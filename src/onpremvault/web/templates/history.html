@@ -7,6 +7,7 @@
 <a href="/history?days={{ each }}"{% if each == days %} aria-current="true"{% endif %}>{{ each }} days</a>
 {% endfor %}
 </nav>
+<p class="muted">An event or contact is one item; its .ics or .vcf file counts only in the size.</p>
 <div class="charts">
 {% for title, chart in charts %}
 <section><h2>{{ title }} <span class="muted">{% if loop.index <= 2 %}after each {{ period }}{% else %}per {{ period }}{% endif %}</span></h2>{{ chart }}</section>
