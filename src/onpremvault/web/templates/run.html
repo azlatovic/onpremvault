@@ -17,11 +17,14 @@
 <section>
 <h2>{{ title }}</h2>
 <table>
-<tr><th>Name</th><th>State</th><th class="n">Items</th><th class="n">Size</th><th class="n">Added</th><th class="n">Changed</th><th class="n">Deleted</th>{% if title == "Sites" %}<th class="n">Not verified</th><th class="n">No content</th>{% endif %}<th class="n">Errors</th></tr>
+<tr><th>Name</th><th>State</th><th class="n">Items</th><th class="n">Size</th><th class="n">Added</th><th class="n">Changed</th><th class="n">Deleted</th>{% if title == "Sites" %}<th class="n">Not verified</th><th class="n">OneNote parts</th><th class="n">No content</th>{% endif %}<th class="n">Errors</th></tr>
 {% for part in parts %}
-<tr><td>{{ part.name }}</td><td>{{ part.state }}</td><td class="n">{{ part.items|number }}</td><td class="n">{{ part.size|size }}</td><td class="n">{{ part.added|number }}</td><td class="n">{{ part.changed|number }}</td><td class="n">{{ part.deleted|number }}</td>{% if title == "Sites" %}<td class="n">{{ part.unverified|number }}</td><td class="n">{{ part.placeholders|number }}</td>{% endif %}<td class="n">{{ part.errors|number }}</td></tr>
+<tr><td>{{ part.name }}</td><td>{{ part.state }}</td><td class="n">{{ part.items|number }}</td><td class="n">{{ part.size|size }}</td><td class="n">{{ part.added|number }}</td><td class="n">{{ part.changed|number }}</td><td class="n">{{ part.deleted|number }}</td>{% if title == "Sites" %}<td class="n">{{ part.unverified|number }}</td><td class="n">{{ part.unhashed|number }}</td><td class="n">{{ part.placeholders|number }}</td>{% endif %}<td class="n">{{ part.errors|number }}</td></tr>
 {% endfor %}
 </table>
+{% if title == "Sites" %}
+<p class="muted">Not verified: stored, but a hash from SharePoint could not confirm the content. OneNote parts: files of OneNote notebooks, stored like all others; SharePoint only reports no hash to compare them with. No content: items such as OneNote notebooks or shortcuts, of which only a description is stored.</p>
+{% endif %}
 </section>
 {% endfor %}
 {% if messages %}

@@ -9,7 +9,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from onpremvault.history.schema import SCHEMA, SCHEMA_VERSION, history_file
+from onpremvault.history.schema import SCHEMA, SCHEMA_VERSION, history_file, lacks_unhashed
 from onpremvault.processes import process_identity
 
 FINISHED = ("ok", "problem")
@@ -58,6 +58,7 @@ class Part:
     changed: int | None
     deleted: int | None
     unverified: int | None
+    unhashed: int | None
     placeholders: int | None
     errors: int | None
 
@@ -219,6 +220,11 @@ class History:
             with closing(sqlite3.connect(uri, uri=True, timeout=5)) as db:
                 version = db.execute("PRAGMA user_version").fetchone()[0]
                 if version == SCHEMA_VERSION:
+                    if lacks_unhashed(db):  # the next backup adds it
+                        db.execute(
+                            "CREATE TEMP VIEW results AS"
+                            " SELECT *, NULL AS unhashed FROM main.results"
+                        )
                     yield db
                     return
             if version != 0:  # 0: the first backup is creating the file right now

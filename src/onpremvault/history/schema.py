@@ -1,5 +1,6 @@
 """The tables of the history file."""
 
+import sqlite3
 from pathlib import Path
 
 FILE_NAME = "history.sqlite"
@@ -26,7 +27,7 @@ CREATE TABLE results (
     name TEXT NOT NULL, state TEXT NOT NULL, complete INTEGER NOT NULL DEFAULT 0,
     stored INTEGER NOT NULL DEFAULT 0, stored_size INTEGER NOT NULL DEFAULT 0,
     items INTEGER, size INTEGER, added INTEGER, changed INTEGER, deleted INTEGER,
-    unverified INTEGER, placeholders INTEGER, errors INTEGER,
+    unverified INTEGER, unhashed INTEGER, placeholders INTEGER, errors INTEGER,
     PRIMARY KEY (attempt, kind, key));
 CREATE INDEX results_part ON results (kind, key, attempt);
 CREATE TABLE messages (attempt INTEGER NOT NULL, level TEXT NOT NULL, text TEXT NOT NULL);
@@ -37,6 +38,12 @@ CREATE TABLE samples (
 CREATE INDEX samples_time ON samples (time);
 PRAGMA user_version = {SCHEMA_VERSION};
 """
+
+
+def lacks_unhashed(db: sqlite3.Connection) -> bool:
+    """Tell whether the file is older than the column ``unhashed`` of the results."""
+    columns = {row[1] for row in db.execute("PRAGMA main.table_info(results)")}
+    return "unhashed" not in columns
 
 
 def history_file(folder: Path) -> Path:

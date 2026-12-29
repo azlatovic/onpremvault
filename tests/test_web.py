@@ -19,9 +19,9 @@ import uvicorn
 from backup_tools import Setup, command_setup, two_mailboxes
 from fake_graph import Reply, graph_error
 from fake_mailbox import FakeTenant
-from fake_sharepoint import FakeSharePoint
+from fake_sharepoint import FakeItem, FakeSharePoint
 from test_backup_pim import contact, event
-from test_sites import join
+from test_sites import join, lines
 
 from onpremvault.cli import main
 from onpremvault.history import History, PartKey, Recorder
@@ -292,6 +292,36 @@ def test_nothing_private_is_shown_or_recorded(
     for private in ("Geheim", "geheim", "Tajn", "sender@example.com", "Sender"):
         assert private not in shown
         assert private.encode() not in recorded
+
+
+def test_special_columns_of_a_site(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """They have the same names and numbers as in the printed summary."""
+    with FakeSharePoint() as sharepoint, two_mailboxes() as tenant:
+        drive = sharepoint.site("/sites/Prodaja").drive("d1")
+        drive.put(FakeItem("nb", "Zapisi", drive.root, facets={"package": {"type": "oneNote"}}))
+        for name in ("a.one", "b.one", "c.onetoc2"):
+            drive.file(name, name, b"part", "nb", hash=None)
+        for name in ("d.docx", "e.docx"):
+            drive.file(name, name, b"announced", sent=b"received!")
+        join(tenant, sharepoint)
+        with command_setup(tmp_path, tenant, monkeypatch) as setup:
+            monkeypatch.setenv("OPV_FEATURES", "")
+            monkeypatch.setenv("OPV_SITES", "all")
+            setup.create()
+            assert main(["backup"]) == 0
+            with serve() as url:
+                page = requests.get(f"{url}/runs/1", timeout=10).text
+    printed = capsys.readouterr().out
+    header = next(line for line in printed.splitlines() if line.startswith("Site "))
+    assert re.search(r"not verified +OneNote parts +no content +errors$", header)
+    assert lines(printed)["/sites/Prodaja"][5:] == ["2", "3", "1", "0"]
+    sites = page.partition("<h2>Sites</h2>")[2]
+    names = re.findall(r"<th[^>]*>([^<]*)</th>", sites)
+    assert names[-4:] == ["Not verified", "OneNote parts", "No content", "Errors"]
+    row = re.search(r"<td>/sites/Prodaja</td>.*", sites)
+    assert row and re.findall(r"<td[^>]*>([^<]*)</td>", row[0])[-4:] == ["2", "3", "1", "0"]
 
 
 # --- the archive is only read

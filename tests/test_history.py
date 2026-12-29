@@ -342,6 +342,20 @@ def test_numbers_of_an_older_version_are_corrected(setup: Setup, state: Path) ->
     assert [(a.items, a.size, a.added, a.outcome) for a in attempts] == right
 
 
+def test_file_from_before_a_column(setup: Setup, state: Path) -> None:
+    """It can be read as it is, and the next backup adds the column."""
+    assert main(["backup"]) == 0
+    with sqlite3.connect(state / "history.sqlite") as db:
+        db.execute("ALTER TABLE results DROP COLUMN unhashed")
+    history = History(state)
+    assert [(part.items, part.unhashed) for part in history.parts(1)] == [(1, None)] * 2
+    now = datetime.now(UTC)
+    assert {status.level for status in history.statuses(now, LIMIT)} == {"good"}
+    assert main(["backup"]) == 0
+    assert [(part.items, part.unhashed) for part in history.parts(1)] == [(1, None)] * 2
+    assert [(part.items, part.unhashed) for part in history.parts(2)] == [(1, 0)] * 2
+
+
 # --- the system
 
 

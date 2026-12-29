@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, NamedTuple, Self
 
 from onpremvault.config import ConfigError, state_folder
 from onpremvault.graph.permissions import PermissionReport
-from onpremvault.history.schema import SCHEMA, SCHEMA_VERSION, history_file
+from onpremvault.history.schema import SCHEMA, SCHEMA_VERSION, history_file, lacks_unhashed
 from onpremvault.history.texts import public_text
 from onpremvault.processes import process_identity
 from onpremvault.storage import ScopeSummary
@@ -199,6 +199,7 @@ class Recorder:
                     changed=summary.changed,
                     deleted=summary.deleted,
                     unverified=summary.unverified,
+                    unhashed=summary.unhashed,
                     placeholders=summary.placeholders,
                     errors=errors,
                 )
@@ -374,6 +375,10 @@ def _open(folder: Path) -> sqlite3.Connection:
                 version = db.execute("PRAGMA user_version").fetchone()[0]
         if version not in (0, SCHEMA_VERSION):
             raise ValueError(f"{path} was written by another version of opv")
+        with db:
+            db.execute("BEGIN IMMEDIATE")  # another process may be adding it, too
+            if lacks_unhashed(db):
+                db.execute("ALTER TABLE results ADD COLUMN unhashed INTEGER")
     except BaseException:
         db.close()
         raise
