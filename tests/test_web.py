@@ -122,6 +122,15 @@ def test_empty_history(state: Path) -> None:
     assert not (state / "history.sqlite").exists()
 
 
+def test_history_that_is_just_being_created(state: Path) -> None:
+    """The first backup creates the file a moment before its tables."""
+    state.mkdir(exist_ok=True)
+    (state / "history.sqlite").touch()
+    with serve() as url:
+        assert "Nothing is recorded yet" in requests.get(url, timeout=10).text
+        assert requests.get(f"{url}/history", timeout=10).status_code == 200
+
+
 def test_pages_after_a_backup(setup: Setup, tenant: FakeTenant) -> None:
     tenant.failures[r"messages/m1/\$value"] = graph_error(403, "ErrorAccessDenied")
     assert main(["backup"]) == 1

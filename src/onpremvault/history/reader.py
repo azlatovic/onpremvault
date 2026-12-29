@@ -214,15 +214,17 @@ class History:
 
     @contextmanager
     def _db(self) -> Iterator[sqlite3.Connection]:
-        if not self._path.exists():
-            with closing(sqlite3.connect(":memory:")) as db:
-                db.executescript(SCHEMA)
-                yield db
-            return
-        with closing(sqlite3.connect(f"{self._path.as_uri()}?mode=ro", uri=True, timeout=5)) as db:
-            version = db.execute("PRAGMA user_version").fetchone()[0]
-            if version != SCHEMA_VERSION:
+        if self._path.exists():
+            uri = f"{self._path.as_uri()}?mode=ro"
+            with closing(sqlite3.connect(uri, uri=True, timeout=5)) as db:
+                version = db.execute("PRAGMA user_version").fetchone()[0]
+                if version == SCHEMA_VERSION:
+                    yield db
+                    return
+            if version != 0:  # 0: the first backup is creating the file right now
                 raise sqlite3.DatabaseError(f"it has version {version}, not {SCHEMA_VERSION}")
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.executescript(SCHEMA)
             yield db
 
 
