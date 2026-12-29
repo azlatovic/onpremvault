@@ -9,6 +9,10 @@ class ArchiveError(Exception):
     """The archive cannot be used as requested."""
 
 
+class NotEnoughSpace(Exception):
+    """One file does not fit on the disk; smaller ones still may."""
+
+
 class ArchiveLocked(ArchiveError):
     """Another process is writing to the archive."""
 

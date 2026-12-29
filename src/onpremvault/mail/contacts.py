@@ -6,9 +6,9 @@ from typing import Any
 
 from onpremvault.graph.client import GraphError
 from onpremvault.mail.job import Listing, MailboxJob, folder_tree, without_annotations
-from onpremvault.mail.text import file_name, folder_path, parse_time, url_id
 from onpremvault.mail.vcard import to_vcard
 from onpremvault.storage import Item
+from onpremvault.text import file_name, folder_path, parse_time, url_id
 
 PAGE = 100
 DEFAULT_FOLDER = "default"

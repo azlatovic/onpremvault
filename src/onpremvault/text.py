@@ -1,5 +1,6 @@
 """File names and text that is safe to store."""
 
+import json
 import re
 from datetime import UTC, datetime
 from typing import Any
@@ -42,4 +43,11 @@ def folder_path(*names: str) -> str:
 
 def url_id(value: str) -> str:
     """Escape a Graph ID for use in a path."""
-    return quote(value, safe="=")
+    return quote(value, safe="=!")
+
+
+def to_json(value: Any) -> bytes:  # noqa: ANN401
+    """Write JSON that is the same for the same data."""
+    text = json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True)
+    # Halves of characters are written as \udXXX, which is how JSON spells them.
+    return text.encode(errors="backslashreplace") + b"\n"

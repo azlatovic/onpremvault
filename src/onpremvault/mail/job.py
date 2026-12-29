@@ -1,8 +1,6 @@
 """What mail, calendars and contacts have in common: one mailbox in one run."""
 
-import json
 import logging
-import sqlite3
 from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
@@ -10,10 +8,11 @@ from dataclasses import dataclass, field, replace
 from io import BytesIO
 from typing import Any, BinaryIO
 
-from onpremvault.graph.client import ClientStopped, GraphClient, GraphError
+from onpremvault.graph.client import GraphClient, GraphError
 from onpremvault.mail.mailboxes import Mailbox
-from onpremvault.mail.text import clean, url_id
-from onpremvault.storage import Archive, ArchiveError, Item
+from onpremvault.storage import Item
+from onpremvault.text import clean, to_json, url_id
+from onpremvault.writer import Writer
 
 log = logging.getLogger(__name__)
 
@@ -22,49 +21,6 @@ HEADERS = {"Prefer": IMMUTABLE}
 DOWNLOADS = 4  # Exchange allows an app four requests at a time per mailbox
 
 _NO_MAILBOX = {"mailboxnotenabledforrestapi", "mailboxnotsupportedforrestapi"}
-
-
-class Stopped(Exception):
-    """The backup is being abandoned because of a problem elsewhere."""
-
-
-class Writer:
-    """Makes all storage calls of all mailboxes in one thread.
-
-    The first call that fails because of the archive or its disk ends the whole backup.
-    """
-
-    def __init__(self, archive: Archive, on_stop: Callable[[], None] = lambda: None) -> None:
-        self.archive = archive
-        self.failure: BaseException | None = None  # the first one; later ones only follow it
-        self._thread = ThreadPoolExecutor(1, "storage")
-        self._stopped = False
-        self._on_stop = on_stop
-        self.run = self.call(archive.begin_run)
-
-    def call[**P, T](self, function: Callable[P, T], *args: P.args, **kwargs: P.kwargs) -> T:
-        """Run a function in the storage thread and wait for its result."""
-        if self._stopped:
-            raise Stopped
-
-        def run() -> T:
-            try:
-                return function(*args, **kwargs)
-            except (ArchiveError, OSError, sqlite3.Error) as error:
-                self.stop(error)
-                raise
-
-        return self._thread.submit(run).result()
-
-    def stop(self, reason: BaseException) -> None:
-        """Make every further call and request fail, so that all mailboxes end soon."""
-        if self.failure is None and not isinstance(reason, (Stopped, ClientStopped)):
-            self.failure = reason
-        self._stopped = True
-        self._on_stop()
-
-    def close(self) -> None:
-        self._thread.shutdown()
 
 
 @dataclass
@@ -234,13 +190,6 @@ def folder_tree(
                 yield from walk(child.format(url_id(folder["id"])), here)
 
     return walk(root, ())
-
-
-def to_json(value: Any) -> bytes:  # noqa: ANN401
-    """Write JSON that is the same for the same data."""
-    text = json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True)
-    # Halves of characters are written as \udXXX, which is how JSON spells them.
-    return text.encode(errors="backslashreplace") + b"\n"
 
 
 def without_annotations(value: Any) -> Any:  # noqa: ANN401

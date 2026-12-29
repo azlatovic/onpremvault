@@ -1,12 +1,15 @@
 """The one HTTP client for Microsoft Graph: read-only, with retries and paging."""
 
+import copy
 import logging
 import random
+import re
 import threading
+import time
 from collections.abc import Callable, Iterator, Mapping
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, Protocol, Self
 from urllib.parse import urlsplit
 
 import requests
@@ -20,6 +23,10 @@ MAX_ATTEMPTS = 8
 MAX_BACKOFF = 120.0
 TIMEOUT = (10.0, 120.0)  # connect, wait for the next bytes
 CHUNK_SIZE = 1 << 20
+FILE_CHUNK = 1 << 16  # at most this much is lost when a connection breaks
+
+_EXPIRED = frozenset({401, 403, 404, 410, 416})  # answers of an old download address
+_CONTENT_RANGE = re.compile(r"bytes (\d+)-\d+/(\d+|\*)")
 
 log = logging.getLogger(__name__)
 
@@ -50,6 +57,38 @@ class ResyncRequired(GraphError):
     """The delta link is no longer valid; start again with a full delta round."""
 
 
+class DownloadTarget(Protocol):
+    """Where a file goes. ``size`` is what it has so far."""
+
+    size: int
+
+    def write(self, chunk: bytes, /) -> object: ...
+
+    def restart(self) -> None: ...
+
+
+class _Interrupted(Exception):
+    """A transfer ended early; the message is the type of the problem."""
+
+
+class _Pause:
+    """A time before which no thread may send a request."""
+
+    def __init__(self) -> None:
+        self._until = 0.0
+        self._lock = threading.Lock()
+
+    def extend(self, seconds: float) -> None:
+        with self._lock:
+            self._until = max(self._until, time.monotonic() + seconds)
+
+    def wait(self, sleep: Callable[[float], object]) -> None:
+        waited_for = 0.0
+        while (until := self._until) > max(waited_for, time.monotonic()):
+            sleep(until - time.monotonic())
+            waited_for = until  # look again: another thread may have extended it
+
+
 class GraphClient:
     """Reads from Microsoft Graph. Safe to share between threads.
 
@@ -68,6 +107,17 @@ class GraphClient:
         self._stopped = threading.Event()
         self._sleep = sleep or self._stopped.wait
         self._local = threading.local()
+        self._pause: _Pause | None = None
+
+    def with_shared_pause(self) -> Self:
+        """Return a client whose threads all pause when one of them is told to slow down.
+
+        SharePoint asks for this: its limits count for the whole app. Everything else, such as
+        ``stop``, still works for both clients together.
+        """
+        other = copy.copy(self)
+        other._pause = _Pause()
+        return other
 
     def stop(self) -> None:
         """End all requests soon, also those that wait for the next attempt."""
@@ -150,6 +200,85 @@ class GraphClient:
             url, read, headers={"Accept-Encoding": "identity", **(headers or {})}, stream=True
         )
 
+    def download_file(self, item_url: str, target: DownloadTarget, *, resume: bool = True) -> None:
+        """Stream the content of a drive item into ``target``.
+
+        If the connection breaks, the transfer continues where it stopped. The caller must check
+        the content with a hash, because the file may have been edited in between; without a hash,
+        ``resume=False`` starts again instead. Gives up after several attempts in a row that
+        brought nothing.
+        """
+        content_url = f"{item_url}/content"
+        shown_url = safe_url(self._resolve(content_url))
+        address: str | None = None
+        failures = 0
+
+        def read(response: requests.Response) -> None:
+            self._receive(response, target)
+
+        while True:
+            before = target.size
+            identity = {"Accept-Encoding": "identity"}
+            try:
+                if address is None:
+                    self._get(content_url, read, headers=identity, stream=True)
+                else:
+                    self._get(
+                        address,
+                        read,
+                        headers={**identity, "Range": f"bytes={target.size}-"},
+                        stream=True,
+                        address_of=shown_url,
+                    )
+                return
+            except _Interrupted as problem:
+                reason = str(problem)
+                if not resume:
+                    target.restart()
+            except GraphError as error:
+                if address is None or error.status not in _EXPIRED:
+                    raise
+                reason = f"HTTP {error.status}"  # the address is valid only for a short time
+                if error.status == 416:  # the file has become shorter
+                    target.restart()
+            failures = 0 if target.size > before else failures + 1
+            if failures >= MAX_ATTEMPTS:
+                log.warning("%s: %s; giving up", shown_url, reason)
+                raise GraphError(shown_url, 0, reason)
+            log.warning("%s: %s; continuing after %d bytes", shown_url, reason, target.size)
+            if failures:
+                self._sleep(_backoff(failures))
+            # Ranges work only at the address itself, not at ".../content".
+            address = None
+            if target.size:
+                address = self.get_json(item_url).get("@microsoft.graph.downloadUrl")
+
+    def _receive(self, response: requests.Response, target: DownloadTarget) -> None:
+        """Append what ``target`` does not have yet."""
+        start, total = 0, None
+        if response.status_code == 206:
+            match = _CONTENT_RANGE.fullmatch(response.headers.get("Content-Range", ""))
+            start = int(match[1]) if match else -1
+            total = int(match[2]) if match and match[2] != "*" else None
+            if not 0 <= start <= target.size:
+                target.restart()
+                raise _Interrupted("unexpected range")
+        skip = target.size - start  # the server may ignore the range and send everything
+        try:
+            for chunk in response.iter_content(FILE_CHUNK):
+                self._check_stopped()
+                new = chunk[skip:]
+                skip -= len(chunk) - len(new)
+                if new:
+                    target.write(new)
+        except requests.RequestException as problem:
+            raise _Interrupted(type(problem).__name__) from None
+        if skip:  # the file has become shorter
+            target.restart()
+            raise _Interrupted("the file has changed")
+        if total is not None and target.size < total:
+            raise _Interrupted("incomplete answer")
+
     def _get[T](
         self,
         url: str,
@@ -158,13 +287,22 @@ class GraphClient:
         params: Mapping[str, str] | None = None,
         headers: Mapping[str, str] | None = None,
         stream: bool = False,
+        address_of: str | None = None,
     ) -> T:
-        """GET ``url`` and pass the response to ``read``, retrying temporary failures."""
-        full_url = self._resolve(url)
-        shown_url = safe_url(full_url)
+        """GET ``url`` and pass the response to ``read``, retrying temporary failures.
+
+        With ``address_of``, ``url`` is the download address of that item, on another host. It
+        works like a password: it is never shown, and the token is not sent there.
+        """
+        full_url = url if address_of else self._resolve(url)
+        shown_url = address_of or safe_url(full_url)
+        if urlsplit(full_url).scheme != urlsplit(self._base_url).scheme:
+            raise GraphError(shown_url, 0, "Refused insecure download address")
         token_renewed = False
         attempt = 1
         while True:
+            if self._pause:
+                self._pause.wait(self._sleep)
             self._check_stopped()
             retry_after: float | None = None
             ids = ""
@@ -173,7 +311,7 @@ class GraphClient:
                     full_url,
                     params=params,
                     headers=headers,
-                    auth=_BearerAuth(self._tokens.get_token()),
+                    auth=None if address_of else _BearerAuth(self._tokens.get_token()),
                     stream=stream,
                     timeout=TIMEOUT,
                 ) as response:
@@ -181,8 +319,10 @@ class GraphClient:
                         return read(response)
                     error = _graph_error(shown_url, response)
                     retry_after = _retry_after(response)
+                    if self._pause and error.status in (429, 503) and retry_after:
+                        self._pause.extend(retry_after)
                     ids = _request_ids(response)
-                if error.status == 401 and not token_renewed:
+                if error.status == 401 and not token_renewed and not address_of:
                     log.warning("%s%s; renewing the token", error, ids)
                     token_renewed = True
                     self._tokens.discard_token()

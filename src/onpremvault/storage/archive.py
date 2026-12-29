@@ -33,7 +33,7 @@ from onpremvault.storage.guard import (
 )
 from onpremvault.storage.index import Index
 from onpremvault.storage.lock import WriterLock
-from onpremvault.storage.names import TEMP_PREFIX
+from onpremvault.storage.names import TEMP_NAME
 from onpremvault.storage.retention import Retention, prune
 from onpremvault.storage.run import Run
 from onpremvault.storage.system import back_up_index, check_format, save_settings
@@ -383,7 +383,7 @@ class Archive:
             return
         for folder, _, files in (self._data / "store").walk():
             for name in files:
-                if name.startswith(TEMP_PREFIX):
+                if TEMP_NAME.fullmatch(name):
                     self._disk.unlink(folder / name)
 
     def _new_run_id(self, started: datetime) -> str:

@@ -1,24 +1,27 @@
-"""One backup run over all selected mailboxes."""
+"""One backup run over all selected mailboxes and SharePoint sites."""
 
 import logging
-import sqlite3
 from collections.abc import Callable, Iterable, Set
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 
-from onpremvault.config import MailboxConfig
-from onpremvault.graph.auth import AuthError
-from onpremvault.graph.client import ClientStopped, GraphClient, GraphError
+from onpremvault.config import MailboxConfig, SiteConfig
+from onpremvault.graph.client import GraphClient, GraphError
 from onpremvault.mail.calendars import back_up_calendars
 from onpremvault.mail.contacts import back_up_contacts
-from onpremvault.mail.job import DOWNLOADS, MailboxJob, NoMailbox, Stopped, Writer
-from onpremvault.mail.mailboxes import Mailbox, select_mailboxes
+from onpremvault.mail.job import DOWNLOADS, MailboxJob, NoMailbox
+from onpremvault.mail.mailboxes import Mailbox, Selection, select_mailboxes
 from onpremvault.mail.messages import back_up_mail
-from onpremvault.storage import Archive, ArchiveError, RunSummary, ScopeSummary
+from onpremvault.sharepoint.library import SiteJob
+from onpremvault.sharepoint.sites import Site, SiteSelection, select_sites
+from onpremvault.storage import Archive, RunSummary, ScopeSummary
+from onpremvault.writer import FATAL, Writer, describe_unexpected
 
 log = logging.getLogger(__name__)
 
 MAILBOXES_AT_ONCE = 4
+SITES_AT_ONCE = 2  # and one library of a site at a time
+FILES_AT_ONCE = 4  # downloads from all sites together
 
 # Feature name -> the kind of its scopes, and what backs it up.
 KINDS: dict[str, tuple[str, Callable[[MailboxJob], None]]] = {
@@ -26,9 +29,6 @@ KINDS: dict[str, tuple[str, Callable[[MailboxJob], None]]] = {
     "calendar": ("calendar", back_up_calendars),
     "contacts": ("contact", back_up_contacts),
 }
-
-# These end the whole backup; anything else is an error of one mailbox.
-_FATAL = (AuthError, ArchiveError, OSError, sqlite3.Error, Stopped, ClientStopped)
 
 
 @dataclass
@@ -41,35 +41,63 @@ class MailboxResult:
 
 
 @dataclass
+class SiteResult:
+    """The state of one SharePoint site in the archive, and what this run did."""
+
+    name: str
+    summary: ScopeSummary = field(default_factory=ScopeSummary)
+    errors: int = 0
+
+
+@dataclass
 class BackupResult:
-    """The outcome of a finished run."""
+    """The outcome of a finished run. Mailboxes or sites are None if they were not wanted."""
 
     run: RunSummary
-    mailboxes: list[MailboxResult]
+    mailboxes: list[MailboxResult] | None
+    sites: list[SiteResult] | None
     problems: list[str]
     notes: list[str]
 
 
 def back_up(
-    client: GraphClient, archive: Archive, config: MailboxConfig, features: Iterable[str]
+    client: GraphClient,
+    archive: Archive,
+    mailbox_config: MailboxConfig | None,
+    features: Iterable[str],
+    site_config: SiteConfig | None = None,
 ) -> BackupResult:
-    """Back up the given features of the selected mailboxes in one run."""
-    selection = select_mailboxes(client, config)
+    """Back up the given features of the selected mailboxes, and the selected sites, in one run."""
+    mailboxes = select_mailboxes(client, mailbox_config) if mailbox_config else Selection()
+    sharepoint = client.with_shared_pause()
+    sites = select_sites(sharepoint, site_config) if site_config else SiteSelection()
+    all_users = mailbox_config is not None and mailbox_config.wanted is None
     writer = Writer(archive, client.stop)
     try:
-        backup = _Backup(client, writer, set(features), all_users=config.wanted is None)
-        for problem in selection.problems:
-            name = problem.partition(":")[0]
-            writer.call(writer.run.record_error, f"mailbox:{name}", problem)
-        backup.note_unselected(selection.mailboxes)
-        results = backup.run(selection.mailboxes)
+        backup = _Backup(client, writer, set(features), all_users=all_users)
+        for kind, problems in (("mailbox", mailboxes.problems), ("site", sites.problems)):
+            for problem in problems:
+                name = problem.partition(":")[0]
+                writer.call(writer.run.record_error, f"{kind}:{name}", problem)
+        if mailbox_config:
+            backup.note_unselected(mailboxes.mailboxes)
+        if site_config:
+            backup.note_unselected_sites(sites.sites)
+        results, site_results = backup.run(mailboxes.mailboxes, sites.sites, sharepoint)
         summary = writer.call(writer.run.finish_run)
     finally:
         writer.close()
     for user_id, result in results.items():
         result.summary = _sum_scopes(summary, user_id)
-    mailboxes = sorted(results.values(), key=lambda result: result.address)
-    return BackupResult(summary, mailboxes, selection.problems, sorted(backup.notes))
+    for site_key, site_result in site_results.items():
+        site_result.summary = _sum_site(summary, site_key)
+    return BackupResult(
+        summary,
+        sorted(results.values(), key=lambda result: result.address) if mailbox_config else None,
+        sorted(site_results.values(), key=lambda result: result.name) if site_config else None,
+        mailboxes.problems + sites.problems,
+        sorted(backup.notes),
+    )
 
 
 class _Backup:
@@ -83,22 +111,42 @@ class _Backup:
         self._check_archives = True
         self.notes: list[str] = []
 
-    def run(self, mailboxes: list[Mailbox]) -> dict[str, MailboxResult]:
-        """Back up several mailboxes at a time; return the results by user ID."""
-        results = {}
-        with ThreadPoolExecutor(MAILBOXES_AT_ONCE, "mailbox") as pool:
-            futures = {pool.submit(self._back_up, mailbox): mailbox for mailbox in mailboxes}
+    def run(
+        self, mailboxes: list[Mailbox], sites: list[Site], sharepoint: GraphClient
+    ) -> tuple[dict[str, MailboxResult], dict[str, SiteResult]]:
+        """Back up several mailboxes and sites at a time; return the results by ID.
+
+        Mail and SharePoint are different services with their own limits, so they do not wait for
+        each other.
+        """
+        results: dict[str, MailboxResult] = {}
+        site_results: dict[str, SiteResult] = {}
+
+        def back_up_mailbox(mailbox: Mailbox) -> None:
+            if result := self._back_up(mailbox):
+                results[mailbox.user_id] = result
+
+        def back_up_site(site: Site) -> None:
+            site_results[site.key] = self._back_up_site(site, sharepoint, files)
+
+        with (
+            ThreadPoolExecutor(FILES_AT_ONCE, "file") as files,
+            ThreadPoolExecutor(MAILBOXES_AT_ONCE, "mailbox") as mailbox_pool,
+            ThreadPoolExecutor(SITES_AT_ONCE, "site") as site_pool,
+        ):
+            futures = [mailbox_pool.submit(back_up_mailbox, mailbox) for mailbox in mailboxes]
+            futures += [site_pool.submit(back_up_site, site) for site in sites]
             try:
                 for future in as_completed(futures):
-                    if result := future.result():
-                        results[futures[future].user_id] = result
+                    future.result()
             except BaseException as error:
                 self._writer.stop(error)
-                pool.shutdown(wait=False, cancel_futures=True)
+                for pool in (mailbox_pool, site_pool):
+                    pool.shutdown(wait=False, cancel_futures=True)
                 if self._writer.failure not in (None, error):
                     raise self._writer.failure from None  # type: ignore[misc]
                 raise
-        return results
+        return results, site_results
 
     def note_unselected(self, mailboxes: list[Mailbox]) -> None:
         """Mention mailboxes that are in the archive but not part of this run."""
@@ -116,6 +164,40 @@ class _Backup:
 
         for address in self._writer.call(find).values():
             self.notes.append(f"{address}: not backed up in this run; its last state is kept")
+
+    def note_unselected_sites(self, sites: list[Site]) -> None:
+        """Mention sites that are in the archive but not part of this run."""
+        selected = {site.key for site in sites}
+        run = self._writer.run
+
+        def find() -> dict[str, str]:
+            found: dict[str, str] = {}
+            for scope in run.scopes("sp:"):
+                key = scope.split(":")[1]
+                if key not in selected and key not in found:
+                    found[key] = next(run.items(scope)).path.split("/")[1]
+            return found
+
+        for name in self._writer.call(find).values():
+            self.notes.append(f"site {name}: not backed up in this run; its last state is kept")
+
+    def _back_up_site(
+        self, site: Site, client: GraphClient, files: ThreadPoolExecutor
+    ) -> SiteResult:
+        log.info("%s: started", site.name)
+        job = SiteJob(client, self._writer, site, files)
+        key = f"site:{site.key}"
+        try:
+            job.back_up()
+        except GraphError as error:
+            job.error(key, error)
+        except FATAL as error:
+            self._writer.stop(error)
+            raise
+        except Exception as error:
+            job.error(key, describe_unexpected(error))
+        log.info("%s: done, %d errors", site.name, job.errors)
+        return SiteResult(site.name, errors=job.errors)
 
     def _back_up(self, mailbox: Mailbox) -> MailboxResult | None:
         """Back up one mailbox; return None if the user has none."""
@@ -135,19 +217,11 @@ class _Backup:
                     break
                 except GraphError as error:
                     job.error(f"{kind}:{mailbox.user_id}", error)
-                except _FATAL as error:
+                except FATAL as error:
                     self._writer.stop(error)  # before waiting for the other downloads
                     raise
                 except Exception as error:
-                    # Only the type and place: the message could quote the mailbox's content.
-                    trace = error.__traceback__
-                    while trace and trace.tb_next:
-                        trace = trace.tb_next
-                    place = f"{trace.tb_frame.f_code.co_name}:{trace.tb_lineno}" if trace else "?"
-                    job.error(
-                        f"{kind}:{mailbox.user_id}",
-                        f"unexpected {type(error).__name__} in {place}",
-                    )
+                    job.error(f"{kind}:{mailbox.user_id}", describe_unexpected(error))
             self._check_online_archive(mailbox)
         log.info("%s: done, %d errors", mailbox.address, job.errors)
         return MailboxResult(mailbox.address, errors=job.errors)
@@ -199,3 +273,15 @@ def _sum_scopes(summary: RunSummary, user_id: str) -> ScopeSummary:
             total.changed += part.changed
             total.deleted += part.deleted
     return total
+
+
+def _sum_site(summary: RunSummary, site_key: str) -> ScopeSummary:
+    """Add up the libraries of a site."""
+    parts = [
+        part
+        for scope, part in summary.scopes.items()
+        if scope.startswith("sp:") and scope.split(":")[1] == site_key
+    ]
+    return ScopeSummary(
+        **{f.name: sum(getattr(part, f.name) for part in parts) for f in fields(ScopeSummary)}
+    )

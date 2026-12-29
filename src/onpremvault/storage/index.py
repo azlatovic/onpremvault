@@ -10,7 +10,15 @@ from typing import Any, NamedTuple
 
 from onpremvault.storage.disk import FOLDER_MODE
 from onpremvault.storage.errors import ArchiveError, DamagedFile
-from onpremvault.storage.format import ENTRY_FIELDS, Change, Entry, RunInfo
+from onpremvault.storage.format import (
+    CONTENT_META,
+    ENTRY_FIELDS,
+    HASHLESS_TYPES,
+    PLACEHOLDER,
+    Change,
+    Entry,
+    RunInfo,
+)
 
 SCHEMA_VERSION = 2
 FILE_NAME = "index.sqlite"
@@ -20,6 +28,14 @@ _ENTRY_MARKS = ", ".join("?" for _ in ENTRY_FIELDS)
 _ENTRY_SCHEMA = ", ".join(
     f"{name} {'INTEGER' if name == 'size' else 'TEXT'} NOT NULL" for name in ENTRY_FIELDS
 )
+# What is special about an item: a counter of ScopeSummary, or NULL.
+_SPECIAL = f"""CASE
+    WHEN kind = '{PLACEHOLDER}' THEN 'placeholders'
+    WHEN json_extract(meta, '$.hash_verified') = 0 THEN
+        CASE WHEN json_extract(meta, '$.hash_graph') IS NULL
+            AND ({" OR ".join(f"lower(path) LIKE '%{end}'" for end in HASHLESS_TYPES)})
+        THEN 'unhashed' ELSE 'unverified' END
+    END"""
 _RUN_FIELDS = tuple(f.name for f in fields(RunInfo) if f.compare)
 
 # items      state of every item over time
@@ -40,9 +56,11 @@ CREATE TABLE delta (name TEXT PRIMARY KEY, link TEXT NOT NULL);
 PRAGMA user_version = {SCHEMA_VERSION};
 """
 
-# Created whenever it is missing, so that an existing index does not have to be rebuilt.
-_SCOPE_INDEX = """
-CREATE INDEX IF NOT EXISTS items_scope ON items (scope, key) WHERE valid_to_run IS NULL
+# Created whenever they are missing, so that an existing index does not have to be rebuilt.
+# content_meta has the CONTENT_META fields of contents that have any.
+_LATER = """
+CREATE INDEX IF NOT EXISTS items_scope ON items (scope, key) WHERE valid_to_run IS NULL;
+CREATE TABLE IF NOT EXISTS content_meta (store TEXT PRIMARY KEY, meta TEXT NOT NULL);
 """
 
 # State of the run in progress; temporary tables vanish with the connection.
@@ -97,7 +115,7 @@ class Index:
         self._db.execute("PRAGMA synchronous = NORMAL")
         if self._db.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
             self._recreate()
-        self._db.execute(_SCOPE_INDEX)
+        self._db.executescript(_LATER)
         self._db.executescript(_SCRATCH)
 
     def close(self) -> None:
@@ -116,7 +134,7 @@ class Index:
 
     def clear(self) -> None:
         """Remove everything, inside the current transaction."""
-        for table in ("items", "contents", "loaded", "runs", "delta"):
+        for table in ("items", "contents", "content_meta", "loaded", "runs", "delta"):
             self._db.execute(f"DELETE FROM {table}")
 
     def backup(self, target: Path) -> None:
@@ -195,10 +213,21 @@ class Index:
     # --- contents
 
     def add_content(self, entry: Entry) -> None:
-        self._db.execute(
+        cursor = self._db.execute(
             "INSERT OR IGNORE INTO contents VALUES (?, ?, ?, ?, ?)",
             (entry.store, entry.sha256, entry.size, entry.key, entry.source_version),
         )
+        about = {name: entry.meta[name] for name in CONTENT_META if name in entry.meta}
+        if about and cursor.rowcount == 1:
+            self._db.execute(
+                "INSERT OR REPLACE INTO content_meta VALUES (?, ?)",
+                (entry.store, json.dumps(about)),
+            )
+
+    def content_meta(self, store: str) -> dict[str, Any]:
+        """Return what was recorded about the content at one place."""
+        text = self._value("SELECT meta FROM content_meta WHERE store = ?", store)
+        return json.loads(text) if text else {}
 
     def is_loaded(self, run: str) -> bool:
         return self._value("SELECT 1 FROM loaded WHERE run = ?", run) is not None
@@ -246,12 +275,16 @@ class Index:
         )
         return [row[0] for row in rows]
 
-    def scope_sizes(self) -> dict[str, tuple[int, int]]:
-        """Return the number of current items and their size, by scope."""
+    def scope_totals(self) -> dict[str, dict[str, int]]:
+        """Count the current items by scope, with their size and what is special about them."""
         rows = self._db.execute(
-            "SELECT scope, count(*), sum(size) FROM items WHERE valid_to_run IS NULL GROUP BY scope"
+            "SELECT scope, count(*), sum(size), sum(special IS 'unverified'),"
+            " sum(special IS 'unhashed'), sum(special IS 'placeholders')"
+            f" FROM (SELECT scope, size, {_SPECIAL} AS special FROM items"
+            " WHERE valid_to_run IS NULL) GROUP BY scope"
         )
-        return {scope: (count, size) for scope, count, size in rows}
+        names = ("items", "size", "unverified", "unhashed", "placeholders")
+        return {scope: dict(zip(names, totals, strict=True)) for scope, *totals in rows}
 
     # --- the run in progress
 
@@ -329,6 +362,19 @@ class Index:
             " UNION ALL SELECT scope, 'deleted', count(*) FROM items"
             " WHERE valid_to_run IS NULL AND key IN (SELECT key FROM temp.deletions)"
             " GROUP BY scope"
+        ).fetchall()
+
+    def scope_news(self) -> list[tuple[str, str, int]]:
+        """Count what became special in the run in progress, by scope and counter.
+
+        Must be called before the run is applied.
+        """
+        return self._db.execute(
+            "SELECT scope, 'new_' || special, count(*)"
+            f" FROM (SELECT key, scope, {_SPECIAL} AS special FROM temp.pending) p"
+            " WHERE special IS NOT NULL AND NOT EXISTS (SELECT 1 FROM items"
+            f" WHERE key = p.key AND valid_to_run IS NULL AND {_SPECIAL} IS p.special)"
+            " GROUP BY scope, special"
         ).fetchall()
 
     def new_counts(self) -> dict[str, int]:

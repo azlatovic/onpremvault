@@ -6,6 +6,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
+from urllib.parse import unquote, urlsplit
 
 from onpremvault.features import DEFAULT_FEATURES, FEATURES, Feature
 from onpremvault.storage import Guard, Retention
@@ -160,6 +161,52 @@ def load_mailbox_config(env: Mapping[str, str]) -> MailboxConfig:
     if problems:
         raise ConfigError("\n".join(problems))
     return MailboxConfig(None if wanted == ("all",) else wanted, excluded)
+
+
+@dataclass(frozen=True)
+class SiteConfig:
+    """Which SharePoint sites to back up, as URLs in lower case. ``wanted`` is None for all."""
+
+    wanted: tuple[str, ...] | None
+    excluded: tuple[str, ...] = ()
+
+
+def load_site_config(env: Mapping[str, str]) -> SiteConfig:
+    """Read the site selection from ``env``, reporting all problems at once."""
+    problems: list[str] = []
+
+    def urls(name: str, value: str) -> tuple[str, ...]:
+        found = []
+        for text in filter(None, (part.strip() for part in value.split(","))):
+            parts = urlsplit(text)
+            if parts.scheme.lower() != "https" or "." not in parts.netloc or parts.query:
+                problems.append(f"{name}: not the address of a site (https://...): {text}")
+            else:
+                found.append(site_url(text))
+        return tuple(dict.fromkeys(found))
+
+    value = env.get("OPV_SITES", "").strip()
+    wanted = None
+    if not value:
+        problems.append(
+            "OPV_SITES is not set: use 'all' or a comma list of site addresses, or leave "
+            "'sharepoint' out of OPV_FEATURES"
+        )
+    elif value.lower() != "all":
+        wanted = urls("OPV_SITES", value)
+        if not wanted and not problems:
+            problems.append("OPV_SITES contains no site addresses")
+    excluded = urls("OPV_SITE_EXCLUDE", env.get("OPV_SITE_EXCLUDE", ""))
+
+    if problems:
+        raise ConfigError("\n".join(problems))
+    return SiteConfig(wanted, excluded)
+
+
+def site_url(text: str) -> str:
+    """Write the address of a site in one way, so that addresses can be compared."""
+    parts = urlsplit(text)
+    return f"https://{parts.netloc}{unquote(parts.path).rstrip('/')}".lower()
 
 
 _SIZE = re.compile(r"([0-9]+)([MGT]?)")
