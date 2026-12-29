@@ -106,6 +106,18 @@ only their path; deleted files and folders are recorded as deleted.
 - Lists that are not document libraries, exported as JSON. A separate milestone right after M5,
   because lists need their own change tracking, column handling and file layout (ADR first).
 
+## Status page (between M5 and M6)
+
+- `opv web`: overview per mailbox and site, history with charts, run detail, system values, and a
+  button to run or stop a backup. Optional extra `web` (Starlette, uvicorn, Jinja2)
+- Every attempt of `opv backup` is recorded in a local SQLite file outside `/data`; a copy goes to
+  `.system/history/` (newest 7). `--recover` (later) restores it; no backup ever needs it
+- Loopback only until there is a login (phase 2); counts only, no names of items
+- `deploy/systemd-user/`: hourly backup with a systemd user timer, installed from a given commit
+
+**Accept:** every attempt is visible, also failed ones; a stopped backup continues in the next one;
+the page never writes to the archive.
+
 ## M6 — Running it
 
 - Config: one file in `/config` + environment variables; validation with clear errors.
@@ -113,7 +125,7 @@ only their path; deleted files and folders are recorded as deleted.
 - Worker container: Dockerfile (Debian 13 slim + Python 3.13), non-root user,
   internal scheduler (`SCHEDULE=01:30`), lock against overlapping runs
 - `deploy/docker-compose.yml` with `/data`, `/config`, `/secrets`, index volume
-- `opv status` (last run, errors, certificate expiry), `logs/last-run.json`,
+- `opv status` (last run, errors, certificate expiry; from the same history as the status page), `logs/last-run.json`,
   non-zero exit code on errors
 
 **Accept:** `docker compose up -d` in `opv-dev` runs nightly backups to `/data/dev`.
@@ -128,5 +140,5 @@ only their path; deleted files and folders are recorded as deleted.
 
 ## Not in phase 1
 
-Admin UI, restore to M365, PST export, install/recover scripts for Proxmox,
+Admin UI (except the status page), restore to M365, PST export, install/recover scripts for Proxmox,
 online archive mailbox, second-copy replication.

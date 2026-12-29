@@ -12,7 +12,8 @@ from onpremvault.storage.format import FORMAT, RUN_FILE, is_finished, list_runs
 from onpremvault.storage.guard import INSTALL_FILE, Guard
 from onpremvault.storage.index import Index
 
-INDEX_BACKUPS = 7
+COPY = ".sqlite.gz"
+COPIES = 7  # of the index, and of the history of backups
 SETTINGS_FILE = Path(".system", "config", "settings.json")
 
 # Only these settings are ever written to the data disk. Never add a secret, or the path of one.
@@ -81,19 +82,26 @@ def save_settings(disk: Disk, data: Path, settings: Mapping[str, str], guard: Gu
 
 def back_up_index(disk: Disk, data: Path, index: Index, run_id: str) -> None:
     """Save a compressed copy of the index and remove all but the newest copies."""
-    folder = data / ".system" / "index"
-    disk.make_folder(folder, data)
     # SQLite works on the local disk only; the data disk may be a network filesystem.
     local = index.path.with_name("backup.tmp")
     try:
         local.unlink(missing_ok=True)
         index.backup(local)
-        target = folder / f"index-{run_id}.sqlite.gz"
-        disk.write_atomic(target, _compressed(local), mode=WRITABLE, replace=True)
+        save_copy(disk, data, "index", local, run_id)
     finally:
         local.unlink(missing_ok=True)
-    for old in sorted(folder.glob("index-*.sqlite.gz"))[:-INDEX_BACKUPS]:
-        disk.unlink(old)
+
+
+def save_copy(disk: Disk, data: Path, name: str, source: Path, run_id: str) -> None:
+    """Save a compressed SQLite file in ``.system/<name>/`` and keep only the newest copies."""
+    folder = data / ".system" / name
+    disk.make_folder(folder, data)
+    target = folder / f"{name}-{run_id}{COPY}"
+    disk.write_atomic(target, _compressed(source), mode=WRITABLE, replace=True)
+    # Without the ending: "..._0130.sqlite.gz" would sort after "..._0130-02.sqlite.gz".
+    copies = sorted(path.name.removesuffix(COPY) for path in folder.glob(f"{name}-*{COPY}"))
+    for old in copies[:-COPIES]:
+        disk.unlink(folder / (old + COPY))
 
 
 def write_json(disk: Disk, root: Path, name: Path, data: Mapping[str, object]) -> None:

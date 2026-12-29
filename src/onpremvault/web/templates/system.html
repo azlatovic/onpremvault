@@ -1,0 +1,41 @@
+{% extends "base.html" %}
+{% block title %}System{% endblock %}
+{% macro row(name, key, text) %}
+<tr><th>{{ name }}</th><td>{{ text }}</td><td class="when muted">{{ times.get(key)|time }}</td></tr>
+{% endmacro %}
+{% block main %}
+<nav class="ranges" aria-label="Period">
+{% for each in ranges %}
+<a href="/system?days={{ each }}"{% if each == days %} aria-current="true"{% endif %}>{{ each }} days</a>
+{% endfor %}
+</nav>
+<div class="charts">
+{% for title, chart in charts %}
+<section><h2>{{ title }}</h2>{{ chart }}</section>
+{% endfor %}
+</div>
+<section>
+<h2>Last known values</h2>
+<table>
+<tr><th></th><th>Value</th><th>Checked</th></tr>
+{{ row("Free space", "free", values.get("free")|size) }}
+{{ row("Archive size, all versions", "archive_size", values.get("archive_size")|size) }}
+{{ row("Disk", "disk", values.get("disk") or "–") }}
+<tr><th>Certificate</th><td>{% if certificate_days is not none %}<span class="status {{ "good" if certificate_ok else "critical" }}">{% if certificate_days < 0 %}expired on{% else %}expires on{% endif %} {{ values["certificate_expires"].date() }}{% if certificate_days >= 0 %} (in {{ certificate_days }} days){% endif %}</span>{% else %}–{% endif %}</td><td class="when muted">{{ times.get("certificate_expires")|time }}</td></tr>
+<tr><th>History and logs</th><td>{{ state }}</td><td></td></tr>
+</table>
+</section>
+<section>
+<h2>Permissions <span class="muted">checked {{ times.get("permissions")|time }}</span></h2>
+{% if values.get("permissions") %}
+<table>
+<tr><th>Feature</th><th>Permission</th><th>State</th></tr>
+{% for each in values["permissions"] %}
+<tr><td>{{ each.feature or "–" }}</td><td>{{ each.permission }}</td><td><span class="status {{ {"granted": "good", "missing": "critical"}.get(each.state, "warning") }}">{{ each.state }}</span></td></tr>
+{% endfor %}
+</table>
+{% else %}
+<p class="empty">Not checked yet. Run a backup or "opv check".</p>
+{% endif %}
+</section>
+{% endblock %}

@@ -3,11 +3,15 @@
 Exit codes: 0 success, 1 finished with errors or without a permission, 2 no finished run.
 """
 
+import logging
 import sqlite3
 import sys
 from collections.abc import Mapping
+from contextlib import suppress
+from dataclasses import dataclass
+from datetime import datetime
 
-from onpremvault.backup import KINDS, BackupResult, SiteResult, back_up
+from onpremvault.backup import ITEM_KINDS, KINDS, BackupResult, SiteResult, back_up
 from onpremvault.commands import show_progress
 from onpremvault.config import (
     ConfigError,
@@ -27,7 +31,18 @@ from onpremvault.graph.auth import (
 )
 from onpremvault.graph.client import GraphClient, GraphError
 from onpremvault.graph.permissions import check_permissions
-from onpremvault.storage import Archive, ArchiveError, ScopeSummary, describe_error
+from onpremvault.history import Recorder, reason
+from onpremvault.processes import Terminated, terminate_like_interrupt
+from onpremvault.storage import (
+    Archive,
+    ArchiveError,
+    ArchiveLocked,
+    ScopeSummary,
+    describe_error,
+)
+from onpremvault.writer import describe_unexpected
+
+log = logging.getLogger(__name__)
 
 EXIT_OK = 0
 EXIT_PROBLEM = 1
@@ -36,9 +51,38 @@ EXIT_FAILED = 2
 SHAREPOINT = "sharepoint"
 
 
-def run_backup(env: Mapping[str, str]) -> int:
-    """Back up everything that is configured and print a summary."""
+def run_backup(env: Mapping[str, str], trigger: str = "manual") -> int:
+    """Back up everything that is configured, print a summary and record the attempt."""
     show_progress()
+    recorder = Recorder.from_env(env)
+    end = _End(EXIT_FAILED, "failed", "the backup ended unexpectedly")
+    try:
+        with terminate_like_interrupt():
+            recorder.begin(trigger)
+            end = _back_up(env, recorder)
+    except Exception as error:
+        end = _End(EXIT_FAILED, "failed", describe_unexpected(error))
+        raise
+    finally:
+        recorder.finish(end.code, end.outcome, end.message)
+        if end.archive and end.run_id:
+            _save_history(recorder, end.archive, end.run_id)
+        recorder.close()
+    return end.code
+
+
+@dataclass
+class _End:
+    """How the attempt ended: exit code, outcome and message for the history."""
+
+    code: int
+    outcome: str
+    message: str = ""
+    archive: Archive | None = None
+    run_id: str = ""
+
+
+def _back_up(env: Mapping[str, str], recorder: Recorder) -> _End:
     started = False
     try:
         connection = load_connection_config(env)
@@ -54,9 +98,15 @@ def run_backup(env: Mapping[str, str]) -> int:
             retention=storage.retention,
             settings=env,
         )
-        archive.check_and_log()
+        recorder.sample("backup", disk=archive.check_and_log())
+        recorder.sample("backup", certificate_expires=_expiry(connection))
         tokens = sign_in(connection)
         report = check_permissions(connection.features, token_roles(tokens.get_token()))
+        recorder.sample("backup", permissions=report)
+        recorder.coverage(
+            mailboxes="off" if mailboxes is None else "skipped",
+            sites="off" if sites is None else "skipped",
+        )
         features = [feature.name for feature in report.granted if feature.name in KINDS]
         granted = {feature.name for feature in report.granted}
         no_users = mailboxes is not None and "users" not in granted
@@ -68,10 +118,13 @@ def run_backup(env: Mapping[str, str]) -> int:
             if SHAREPOINT not in granted:
                 raise ConfigError(problem)
             print(f"WARNING: mailboxes are skipped: {problem}")
+            recorder.message("warning", f"mailboxes are skipped: {problem}")
         wanted = {*KINDS, SHAREPOINT}
         skipped = [feature for feature in report.missing if feature.name in wanted]
         for feature in skipped:
-            print(f"WARNING: {feature.name} is skipped: {feature.permission} is not granted")
+            text = f"{feature.name} is skipped: {feature.permission} is not granted"
+            print(f"WARNING: {text}")
+            recorder.message("warning", text)
         if not features or no_users:
             mailboxes = None
         if SHAREPOINT not in granted:
@@ -80,18 +133,82 @@ def run_backup(env: Mapping[str, str]) -> int:
             raise ConfigError("nothing to back up: check OPV_FEATURES and run 'opv check'")
         started = True
         with archive:
-            result = back_up(connect(tokens), archive, mailboxes, features, sites)
+            incomplete = {"mailbox" for feature in skipped if feature.name in KINDS}
+            result = back_up(
+                connect(tokens), archive, mailboxes, features, sites, recorder, incomplete
+            )
+            _record_archive(recorder, archive)
     except (ConfigError, AuthError, GraphError, ArchiveError, OSError, sqlite3.Error) as error:
         print(f"ERROR: {describe_error(error)}", file=sys.stderr)
         if started:
             print("The backup stopped. The next backup continues from here.", file=sys.stderr)
-        return EXIT_FAILED
-    except KeyboardInterrupt:
+        outcome = "busy" if isinstance(error, ArchiveLocked) else "failed"
+        text = reason(error) if isinstance(error, GraphError) else describe_error(error)
+        return _End(EXIT_FAILED, outcome, "; ".join(text.splitlines()))
+    except KeyboardInterrupt as error:
         print("Interrupted. The next run continues from here.", file=sys.stderr)
-        return EXIT_FAILED
+        by = "SIGTERM" if isinstance(error, Terminated) else "Ctrl+C"
+        return _End(EXIT_FAILED, "stopped", f"stopped by {by}")
     print_result(result)
-    incomplete = result.run.errors or result.run.problem or skipped or no_users
-    return EXIT_PROBLEM if incomplete else EXIT_OK
+    _record_messages(recorder, result)
+    problems = [f"{result.run.errors} errors"] if result.run.errors else []
+    problems += [f"{feature.name} skipped" for feature in skipped]
+    problems += ["mailboxes skipped"] if no_users else []
+    problems += ["the work after the run failed"] if result.run.problem else []
+    if problems:
+        end = _End(EXIT_PROBLEM, "problem", ", ".join(problems))
+    else:
+        end = _End(EXIT_OK, "ok")
+    end.archive, end.run_id = archive, result.run.run_id
+    return end
+
+
+def _expiry(config: ConnectionConfig) -> datetime | None:
+    try:
+        return load_certificate(config.cert_file).expires
+    except AuthError:
+        return None  # signing in reports it
+
+
+def _record_archive(recorder: Recorder, archive: Archive) -> None:
+    """Record what the index knows. The run is complete, so this must not fail."""
+    try:
+        recorder.sample("backup", archive_size=archive.content_size())
+        recorder.import_runs(archive.finished_runs(), lambda: archive.run_totals(ITEM_KINDS))
+    except sqlite3.Error as error:
+        log.warning("the size of the archive is not recorded: %s", error)
+
+
+def _record_messages(recorder: Recorder, result: BackupResult) -> None:
+    for problem in result.problems:
+        recorder.message("error", problem.partition(": HTTP ")[0])
+    parts = [(box.address, box.reasons) for box in result.mailboxes or []]
+    parts += [(site.name, site.reasons) for site in result.sites or []]
+    for name, reasons in parts:
+        for text, count in sorted(reasons.items()):
+            recorder.message("error", f"{name}: {count} × {text}")
+    if result.run.problem:
+        recorder.message("error", result.run.problem)
+    for note in result.notes:
+        recorder.message("note", note)
+
+
+def _save_history(recorder: Recorder, archive: Archive, run_id: str) -> None:
+    """Copy the history to the archive's disk. Only a warning if that is not possible."""
+    if recorder.folder is None:
+        return
+    copy = recorder.folder / "copy.tmp"
+    try:
+        copy.unlink(missing_ok=True)
+        if recorder.export(copy):
+            archive.save_history(copy, run_id)
+    except (ArchiveError, OSError) as error:
+        text = f"the history was not copied to the archive: {describe_error(error)}"
+        log.warning("%s", text)
+        recorder.message("warning", text)
+    finally:
+        with suppress(OSError):
+            copy.unlink(missing_ok=True)
 
 
 def sign_in(config: ConnectionConfig) -> TokenSource:

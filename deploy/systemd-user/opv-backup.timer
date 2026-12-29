@@ -1,0 +1,11 @@
+[Unit]
+Description=Hourly OnPremVault backup
+
+[Timer]
+OnCalendar=hourly
+RandomizedDelaySec=5min
+# After a time without power, one backup starts soon.
+Persistent=true
+
+[Install]
+WantedBy=timers.target

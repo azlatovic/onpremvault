@@ -1,0 +1,297 @@
+"""Reading the history, for the status page. Never writes."""
+
+import json
+import sqlite3
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+from onpremvault.history.schema import SCHEMA, SCHEMA_VERSION, history_file, lacks_unhashed
+from onpremvault.processes import process_identity
+
+FINISHED = ("ok", "problem")
+
+
+@dataclass(frozen=True)
+class Attempt:
+    """One start of ``opv backup``. Numbers are None if they are not known."""
+
+    id: int
+    started: datetime
+    finished: datetime | None
+    trigger: str
+    pid: int | None
+    process: str | None
+    exit_code: int | None
+    outcome: str  # running, ok, problem, failed, busy, stopped or interrupted
+    message: str
+    run: str | None
+    items: int | None
+    size: int | None
+    added: int | None
+    changed: int | None
+    deleted: int | None
+    errors: int | None
+
+    @property
+    def duration(self) -> timedelta | None:
+        return self.finished - self.started if self.finished else None
+
+
+@dataclass(frozen=True)
+class Part:
+    """One mailbox or site in one attempt."""
+
+    kind: str
+    key: str
+    name: str
+    state: str  # waiting, running or done
+    complete: bool
+    stored: int
+    stored_size: int
+    items: int | None
+    size: int | None
+    added: int | None
+    changed: int | None
+    deleted: int | None
+    unverified: int | None
+    unhashed: int | None
+    placeholders: int | None
+    errors: int | None
+
+
+@dataclass(frozen=True)
+class PartStatus:
+    """How well a mailbox or site is backed up now."""
+
+    kind: str
+    name: str
+    level: str  # good, warning, critical or off
+    text: str
+    last: Attempt
+    part: Part
+    last_success: datetime | None
+
+
+@dataclass(frozen=True)
+class Message:
+    level: str
+    text: str
+
+
+@dataclass(frozen=True)
+class Permission:
+    feature: str
+    permission: str
+    state: str  # granted, missing or not needed
+
+
+@dataclass(frozen=True)
+class Sample:
+    """The newest known value of everything, each with its own time."""
+
+    values: dict[str, Any] = field(default_factory=dict)
+    times: dict[str, datetime] = field(default_factory=dict)
+
+
+class History:
+    """Read access. A file that does not exist yet is an empty history."""
+
+    def __init__(self, folder: Path) -> None:
+        self._path = history_file(folder)
+
+    def attempts(
+        self, *, limit: int = -1, offset: int = 0, since: datetime | None = None
+    ) -> list[Attempt]:
+        """Return attempts, newest first."""
+        with self._db() as db:
+            rows = db.execute(
+                f"SELECT {_ATTEMPT} FROM attempts a WHERE started >= ?"
+                " ORDER BY started DESC, id DESC LIMIT ? OFFSET ?",
+                (_text(since) if since else "", limit, offset),
+            ).fetchall()
+        return [_attempt(row) for row in rows]
+
+    def count(self) -> int:
+        with self._db() as db:
+            return db.execute("SELECT count(*) FROM attempts").fetchone()[0]
+
+    def attempt(self, id: int) -> Attempt | None:
+        with self._db() as db:
+            row = db.execute(f"SELECT {_ATTEMPT} FROM attempts a WHERE id = ?", (id,)).fetchone()
+        return _attempt(row) if row else None
+
+    def running(self) -> Attempt | None:
+        """Return the attempt that is running now, if any."""
+        with self._db() as db:
+            rows = db.execute(
+                f"SELECT {_ATTEMPT} FROM attempts a WHERE outcome IS NULL ORDER BY started DESC"
+            ).fetchall()
+        found = [attempt for attempt in map(_attempt, rows) if attempt.outcome == "running"]
+        # Two can overlap for a moment until the second one finds the lock; the first one counts.
+        return found[-1] if found else None
+
+    def parts(self, attempt: int) -> list[Part]:
+        with self._db() as db:
+            rows = db.execute(
+                f"SELECT {_PART} FROM results r WHERE attempt = ? ORDER BY kind, name", (attempt,)
+            ).fetchall()
+        return [_part(row) for row in rows]
+
+    def messages(self, attempt: int) -> list[Message]:
+        with self._db() as db:
+            rows = db.execute(
+                "SELECT level, text FROM messages WHERE attempt = ? ORDER BY rowid", (attempt,)
+            ).fetchall()
+        return [Message(*row) for row in rows]
+
+    def last_success(self) -> datetime | None:
+        """Return when a backup last ended without any problem."""
+        with self._db() as db:
+            row = db.execute("SELECT max(finished) FROM attempts WHERE outcome = 'ok'").fetchone()
+        return _time(row[0])
+
+    def statuses(self, now: datetime, max_age: timedelta) -> list[PartStatus]:
+        """Return every mailbox and site that was ever backed up, as of its last attempt."""
+        with self._db() as db:
+            rows = db.execute(
+                f"""
+                WITH parts AS (
+                    SELECT r.kind, r.key, min(a.started) AS first, max(a.started) AS last,
+                        max(CASE WHEN r.state = 'done' AND r.complete AND r.errors = 0
+                            AND a.outcome IN ('ok', 'problem') THEN a.finished END) AS success
+                    FROM results r JOIN attempts a ON a.id = r.attempt
+                    GROUP BY r.kind, r.key),
+                covered AS (
+                    SELECT 'mailbox' AS kind, max(started) AS time FROM attempts
+                        WHERE mailboxes IN ('off', 'complete')
+                    UNION ALL
+                    SELECT 'site', max(started) FROM attempts WHERE sites IN ('off', 'complete'))
+                SELECT p.first, p.success, covered.time > p.last AS off, {_PART}, {_ATTEMPT}
+                FROM parts p JOIN covered ON covered.kind = p.kind
+                JOIN results r ON r.kind = p.kind AND r.key = p.key
+                JOIN attempts a ON a.id = r.attempt AND a.started = p.last
+                GROUP BY p.kind, p.key ORDER BY p.kind, r.name
+                """
+            ).fetchall()
+        return [_status(row, now, max_age) for row in rows]
+
+    def system(self) -> Sample:
+        """Return the newest known value of each column of the samples."""
+        sample = Sample()
+        with self._db() as db:
+            for name in ("free", "archive_size", "disk", "certificate_expires", "permissions"):
+                row = db.execute(
+                    f"SELECT time, {name} FROM samples WHERE {name} IS NOT NULL"
+                    " ORDER BY time DESC, rowid DESC LIMIT 1"
+                ).fetchone()
+                if row:
+                    sample.times[name] = datetime.fromisoformat(row[0])
+                    sample.values[name] = _READ.get(name, lambda value: value)(row[1])
+        return sample
+
+    def series(self, name: str, since: datetime) -> list[tuple[datetime, int | None]]:
+        """Return a level over time, beginning with its last value before ``since``.
+
+        ``items`` and ``size`` are those after each finished run, None if not known; ``free`` and
+        ``archive_size`` were measured at any time.
+        """
+        if name in ("items", "size"):
+            time, source = "started", "attempts WHERE outcome IN ('ok', 'problem')"
+        else:
+            assert name in ("free", "archive_size")
+            time, source = "time", f"samples WHERE {name} IS NOT NULL"
+        with self._db() as db:
+            rows = db.execute(
+                f"SELECT {time}, {name} FROM {source} AND {time} >= coalesce("
+                f"(SELECT max({time}) FROM {source} AND {name} IS NOT NULL AND {time} < ?1), ?1)"
+                f" ORDER BY {time}",
+                (_text(since),),
+            ).fetchall()
+        return [(datetime.fromisoformat(when), value) for when, value in rows]
+
+    @contextmanager
+    def _db(self) -> Iterator[sqlite3.Connection]:
+        if self._path.exists():
+            uri = f"{self._path.as_uri()}?mode=ro"
+            with closing(sqlite3.connect(uri, uri=True, timeout=5)) as db:
+                version = db.execute("PRAGMA user_version").fetchone()[0]
+                if version == SCHEMA_VERSION:
+                    if lacks_unhashed(db):  # the next backup adds it
+                        db.execute(
+                            "CREATE TEMP VIEW results AS"
+                            " SELECT *, NULL AS unhashed FROM main.results"
+                        )
+                    yield db
+                    return
+            if version != 0:  # 0: the first backup is creating the file right now
+                raise sqlite3.DatabaseError(f"it has version {version}, not {SCHEMA_VERSION}")
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.executescript(SCHEMA)
+            yield db
+
+
+_ATTEMPT = ", ".join(
+    f"a.{name}"
+    for name in (
+        *("id", "started", "finished", "trigger", "pid", "process", "exit_code", "outcome"),
+        *("message", "run", "items", "size", "added", "changed", "deleted", "errors"),
+    )
+)
+_PART = ", ".join(f"r.{name}" for name in Part.__dataclass_fields__)
+_PARTS = len(Part.__dataclass_fields__)
+
+
+def _attempt(row: tuple[Any, ...]) -> Attempt:
+    id, started, finished, trigger, pid, process, exit_code, outcome, message, *rest = row
+    if outcome is None:
+        alive = process is not None and process_identity(pid) == process
+        outcome = "running" if alive else "interrupted"
+    start = datetime.fromisoformat(started)
+    return Attempt(
+        *(id, start, _time(finished), trigger, pid, process, exit_code, outcome, message or ""),
+        *rest,
+    )
+
+
+def _part(row: tuple[Any, ...]) -> Part:
+    kind, key, name, state, complete, *rest = row
+    return Part(kind, key, name, state, bool(complete), *rest)
+
+
+def _status(row: tuple[Any, ...], now: datetime, max_age: timedelta) -> PartStatus:
+    first, success, off, *rest = row
+    part, attempt = _part(tuple(rest[:_PARTS])), _attempt(tuple(rest[_PARTS:]))
+    last_success = _time(success)
+    if off:
+        level, text = "off", "Not selected"
+    elif now - (last_success or datetime.fromisoformat(first)) > max_age:
+        level, text = "critical", "Overdue" if last_success else "Never succeeded"
+    elif attempt.outcome == "running":
+        level, text = "good" if last_success else "warning", "Running"
+    elif attempt.outcome not in FINISHED:
+        level, text = "warning", "Not finished"
+    elif part.errors:
+        level, text = "warning", "Errors"
+    elif not part.complete:
+        level, text = "warning", "Incomplete"
+    else:
+        level, text = "good", "OK"
+    return PartStatus(part.kind, part.name, level, text, attempt, part, last_success)
+
+
+def _time(text: str | None) -> datetime | None:
+    return datetime.fromisoformat(text) if text else None
+
+
+def _text(when: datetime) -> str:
+    return when.astimezone(UTC).isoformat(timespec="milliseconds")
+
+
+_READ = {
+    "certificate_expires": datetime.fromisoformat,
+    "permissions": lambda text: [Permission(*row) for row in json.loads(text)],
+}

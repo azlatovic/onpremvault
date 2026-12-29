@@ -1,0 +1,5 @@
+{% macro outcome(attempt) %}
+{% set levels = {"ok": "good", "problem": "warning", "running": "off", "busy": "off", "stopped": "warning"} %}
+{% set names = {"ok": "OK", "problem": "Finished with problems", "running": "Running", "busy": "Not started", "stopped": "Stopped", "failed": "Failed", "interrupted": "Interrupted"} %}
+<span class="status {{ levels.get(attempt.outcome, "critical") }}">{{ names[attempt.outcome] }}</span>
+{% endmacro %}

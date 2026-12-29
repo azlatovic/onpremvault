@@ -1,0 +1,30 @@
+{% extends "base.html" %}
+{% from "macros.html" import outcome %}
+{% block title %}History{% endblock %}
+{% block main %}
+<nav class="ranges" aria-label="Period">
+{% for each in ranges %}
+<a href="/history?days={{ each }}"{% if each == days %} aria-current="true"{% endif %}>{{ each }} days</a>
+{% endfor %}
+</nav>
+<p class="muted">An event or contact is one item; its .ics or .vcf file counts only in the size.</p>
+<div class="charts">
+{% for title, chart in charts %}
+<section><h2>{{ title }} <span class="muted">{% if loop.index <= 2 %}after each {{ period }}{% else %}per {{ period }}{% endif %}</span></h2>{{ chart }}</section>
+{% endfor %}
+</div>
+<section>
+<h2>Runs</h2>
+{% if attempts %}
+<table>
+<tr><th>Started</th><th>Started by</th><th>Result</th><th class="n">Duration</th><th class="n">Items</th><th class="n">Size</th><th class="n">Added</th><th class="n">Changed</th><th class="n">Deleted</th><th class="n">Errors</th><th>Message</th></tr>
+{% for attempt in attempts %}
+<tr><td class="when"><a href="/runs/{{ attempt.id }}">{{ attempt.started|time }}</a></td><td>{{ attempt.trigger }}</td><td>{{ outcome(attempt) }}</td><td class="n">{{ attempt.duration|duration }}</td><td class="n">{{ attempt.items|number }}</td><td class="n">{{ attempt.size|size }}</td><td class="n">{{ attempt.added|number }}</td><td class="n">{{ attempt.changed|number }}</td><td class="n">{{ attempt.deleted|number }}</td><td class="n">{{ attempt.errors|number }}</td><td>{{ attempt.message }}</td></tr>
+{% endfor %}
+</table>
+<p>{% if page > 1 %}<a href="/history?days={{ days }}&amp;page={{ page - 1 }}">Newer</a>{% endif %} Page {{ page }} of {{ last_page }} {% if page < last_page %}<a href="/history?days={{ days }}&amp;page={{ page + 1 }}">Older</a>{% endif %}</p>
+{% else %}
+<p class="empty">Nothing is recorded yet.</p>
+{% endif %}
+</section>
+{% endblock %}

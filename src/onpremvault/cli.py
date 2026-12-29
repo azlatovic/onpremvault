@@ -36,13 +36,26 @@ def build_parser() -> argparse.ArgumentParser:
     init.add_argument(
         "--existing", action="store_true", help="give an ID to an archive that has none"
     )
-    commands.add_parser(
+    backup = commands.add_parser(
         "backup",
-        help="back up mail, calendars and contacts",
-        description="Back up mail, calendars and contacts of the mailboxes in OPV_MAILBOXES. "
+        help="back up mail, calendars, contacts and SharePoint documents",
+        description="Back up the mailboxes in OPV_MAILBOXES and the sites in OPV_SITES. "
         "Exit code: 0 all good, 1 finished with errors or a permission is missing, 2 the "
         "backup could not run or was not finished.",
     )
+    backup.add_argument(
+        "--trigger",
+        choices=("manual", "scheduled"),
+        default="manual",
+        help="what the history of backups shows as the reason (default: manual)",
+    )
+    web = commands.add_parser(
+        "web",
+        help="show the status page on this computer",
+        description="Show the history of backups in a browser, with a button to start one. "
+        "Listens only on this computer, because there is no login yet.",
+    )
+    web.add_argument("--port", type=int, help="port (default: OPV_WEB_PORT or 8080)")
     view = commands.add_parser(
         "view",
         help="build a folder with the archive's state at a date",
@@ -80,7 +93,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "init":
         return run_init(os.environ, existing=args.existing)
     if args.command == "backup":
-        return run_backup(os.environ)
+        return run_backup(os.environ, args.trigger)
+    if args.command == "web":
+        from onpremvault.web.command import run_web  # needs the optional extra "web"
+
+        return run_web(os.environ, args.port)
     if args.command == "view":
         return run_view(os.environ, args.date, args.folder)
     if args.command == "reindex":

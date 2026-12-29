@@ -7,6 +7,7 @@ the files inside. So the folder tree is remembered from run to run, next to the 
 import json
 import logging
 import threading
+from collections import Counter
 from collections.abc import Iterable, Iterator
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, replace
@@ -15,6 +16,7 @@ from itertools import batched
 from typing import Any
 
 from onpremvault.graph.client import GraphClient, GraphError, ResyncRequired
+from onpremvault.history.texts import reason
 from onpremvault.sharepoint.items import DriveItem, read_item
 from onpremvault.sharepoint.quickxor import QuickXorHash
 from onpremvault.sharepoint.sites import Site
@@ -40,6 +42,7 @@ class SiteJob:
         self.site = site
         self.downloads = downloads
         self.errors = 0
+        self.reasons: Counter[str] = Counter()
         self._lock = threading.Lock()
 
     def back_up(self) -> None:
@@ -86,6 +89,7 @@ class SiteJob:
         """Record that something could not be read; what is stored of it stays valid."""
         with self._lock:
             self.errors += 1
+            self.reasons[reason(message)] += 1
         self.writer.call(self.writer.run.record_error, key, str(message))
 
 

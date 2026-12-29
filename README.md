@@ -33,7 +33,7 @@ git clone https://github.com/azlatovic/onpremvault.git
 cd onpremvault
 python3 -m venv .venv
 source .venv/bin/activate
-pip install -e ".[dev]"
+pip install -e ".[dev,web]"
 opv --version
 ```
 
@@ -120,6 +120,42 @@ Files in `store/` are written once and never renamed or replaced. A later versio
 new file with the run and hash in its name, so the plain name is the oldest version; use
 `opv view` to see the current state. The format is described in
 [ADR 0001](docs/adr/0001-storage-format.md).
+
+### Status page
+
+`opv web` shows the history of backups on http://127.0.0.1:8080/: the state of every mailbox and
+site, charts, free space, certificate and permissions. It can also start and stop a backup. It
+needs a few more packages: `pip install -e ".[web]"`.
+
+- It never writes to the archive; only the `opv backup` that it starts does.
+- It shows names of mailboxes and sites and numbers, never subjects, senders or file names.
+- It listens only on this computer, because there is no login yet. Any user of this computer can
+  open it and press the buttons. From another computer, use port forwarding, for example in VS Code.
+- A mailbox or site turns red after `OPV_STATUS_MAX_AGE_HOURS` (26) without a successful backup.
+
+`opv backup` records every attempt in `OPV_STATE_DIR` (`~/.local/state/onpremvault`), also those
+that fail before a run exists. The archive never depends on this file. If it is lost, the next
+backup brings back the totals of all runs; numbers per mailbox and site are in the copies in
+`.system/history/`.
+
+All pages count like the summary of `opv backup`: an event or contact is one item, and its `.ics` or
+`.vcf` file counts only in the size.
+
+### Scheduled backups
+
+For systemd, without root. The installed copy is separate from this folder, so changes here do not
+affect scheduled backups:
+
+```bash
+deploy/systemd-user/install.sh          # install or update from main; or give a branch, tag, commit
+systemctl --user enable --now opv-backup.timer     # hourly
+systemctl --user enable --now opv-web.service      # the status page
+sudo loginctl enable-linger "$USER"                # also run while nobody is logged in
+systemctl --user stop opv-backup.timer             # pause; "start" resumes
+```
+
+Both read `.env` of this folder and then `~/.config/onpremvault/schedule.env`, whose settings win.
+Scheduled backups include SharePoint like any other backup, so `.env` needs `OPV_SITES`.
 
 `.env` is git-ignored and must never be committed. Keep the certificate's private key
 outside the repository and outside `/data`.

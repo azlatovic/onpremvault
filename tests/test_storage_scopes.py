@@ -90,3 +90,44 @@ def test_older_index_gets_the_new_sql_index(archive: Archive, tmp_path: Path) ->
         db.execute("DROP INDEX items_scope")
     db.close()
     assert archive.begin_run().scopes("mail:A_:") == ["mail:A_:x", "mail:A_:y"]
+
+
+def test_totals_of_all_runs(tmp_path: Path, archive: Archive, clock: Clock) -> None:
+    """The index knows the numbers of every run, also without its manifest or after a reindex."""
+
+    def derived(version: str) -> Item:
+        return replace(item("a.ics", "mail-ics:A_:x", version), kind="mail-ics")
+
+    run = archive.begin_run()
+    run.put_item(item("a", version="2"), io.BytesIO(b"12345"))
+    run.put_item(derived("1"), io.BytesIO(b"1234567"))
+    run.mark_deleted("b")
+    summaries = [run.finish_run()]
+    clock.advance(days=1)
+    run = archive.begin_run()
+    run.reuse(item("c", "mail:A_:y", folder="new"))  # moved
+    run.put_item(item("b"), io.BytesIO(b"123"))  # back again
+    run.put_item(derived("2"), io.BytesIO(b"1"))
+    summaries.append(run.finish_run())
+    clock.advance(days=1)
+    summaries.append(archive.begin_run().finish_run())
+
+    totals = archive.run_totals({"mail"})
+    assert list(totals.values()) == [
+        ScopeSummary(items=6, size=12, added=6),
+        ScopeSummary(items=5, size=5 + 7 + 6, added=0, changed=1, deleted=1),
+        ScopeSummary(items=6, size=5 + 1 + 9, added=1, changed=1),
+        ScopeSummary(items=6, size=5 + 1 + 9),
+    ]
+    everything = archive.run_totals({"mail", "mail-ics"})
+    for summary in summaries:
+        found = everything[summary.run_id]
+        assert (found.items, found.added, found.changed, found.deleted) == (
+            *(summary.items, summary.added, summary.changed),
+            summary.deleted,
+        )
+        assert found.size == sum(scope.size for scope in summary.scopes.values())
+    for manifest in sorted((tmp_path / "data/runs").glob("*/manifest.jsonl.gz"))[:-1]:
+        manifest.unlink()  # as pruning does
+    archive.reindex()
+    assert archive.run_totals({"mail"}) == totals

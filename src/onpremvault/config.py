@@ -4,6 +4,8 @@ import os
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import timedelta
+from ipaddress import ip_address
 from pathlib import Path
 from typing import Literal
 from urllib.parse import unquote, urlsplit
@@ -201,6 +203,61 @@ def load_site_config(env: Mapping[str, str]) -> SiteConfig:
     if problems:
         raise ConfigError("\n".join(problems))
     return SiteConfig(wanted, excluded)
+
+
+def state_folder(env: Mapping[str, str]) -> Path:
+    """Return the local folder for the history of backups. It must not be in the archive."""
+    value = env.get("OPV_STATE_DIR", "").strip()
+    if not value:
+        base = env.get("XDG_STATE_HOME", "").strip() or str(Path.home() / ".local" / "state")
+        value = str(Path(base) / "onpremvault")
+    folder = Path(value)
+    if not folder.is_absolute():
+        raise ConfigError(f"OPV_STATE_DIR must be an absolute path: {value}")
+    data = env.get("OPV_DATA_DIR", "").strip()
+    if data and folder.resolve().is_relative_to(Path(data).resolve()):
+        raise ConfigError(f"OPV_STATE_DIR must not be inside OPV_DATA_DIR: {value}")
+    return folder
+
+
+@dataclass(frozen=True)
+class WebConfig:
+    """Where the status page listens, and when a mailbox or site counts as overdue."""
+
+    host: str
+    port: int
+    max_age: timedelta
+
+
+def load_web_config(env: Mapping[str, str]) -> WebConfig:
+    """Read the settings of the status page from ``env``, reporting all problems at once."""
+    problems: list[str] = []
+
+    def number(name: str, default: int, highest: int) -> int:
+        value = env.get(name, "").strip()
+        if not value:
+            return default
+        if not (value.isascii() and value.isdigit() and 1 <= int(value) <= highest):
+            problems.append(f"{name} must be a number from 1 to {highest}: {value}")
+            return default
+        return int(value)
+
+    host = env.get("OPV_WEB_HOST", "").strip() or "127.0.0.1"
+    try:
+        local = ip_address(host).is_loopback
+    except ValueError:
+        local = False
+    if not local:
+        problems.append(
+            f"OPV_WEB_HOST must be a loopback address such as 127.0.0.1: {host}. The status page "
+            "has no login yet, so it must not be reachable from other computers."
+        )
+    port = number("OPV_WEB_PORT", 8080, 65535)
+    hours = number("OPV_STATUS_MAX_AGE_HOURS", 26, 24 * 365)
+
+    if problems:
+        raise ConfigError("\n".join(problems))
+    return WebConfig(host, port, timedelta(hours=hours))
 
 
 def site_url(text: str) -> str:

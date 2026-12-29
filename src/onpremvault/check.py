@@ -13,6 +13,7 @@ from onpremvault.graph.auth import (
     token_roles,
 )
 from onpremvault.graph.permissions import check_permissions, is_read_only
+from onpremvault.history import Recorder
 from onpremvault.storage import Archive, ArchiveError, describe_error
 from onpremvault.storage.guard import size_text
 
@@ -25,13 +26,17 @@ EXIT_CANNOT_CHECK = 2  # configuration or sign-in error, or the archive cannot b
 
 def run_check(env: Mapping[str, str]) -> int:
     """Print the state of both sides and return the worse exit code."""
-    print("Microsoft 365")
-    connection = _check_connection(env)
-    print("\nStorage")
-    return max(connection, _check_storage(env))
+    recorder = Recorder.from_env(env)
+    try:
+        print("Microsoft 365")
+        connection = _check_connection(env, recorder)
+        print("\nStorage")
+        return max(connection, _check_storage(env, recorder))
+    finally:
+        recorder.close()
 
 
-def _check_storage(env: Mapping[str, str]) -> int:
+def _check_storage(env: Mapping[str, str], recorder: Recorder) -> int:
     try:
         config = load_storage_config(env)
         with Archive.open(config.data_dir, config.index_dir, guard=config.guard) as archive:
@@ -39,6 +44,7 @@ def _check_storage(env: Mapping[str, str]) -> int:
     except (ConfigError, ArchiveError, OSError) as error:
         print(f"ERROR: {describe_error(error)}", file=sys.stderr)
         return EXIT_CANNOT_CHECK
+    recorder.sample("check", disk=state)
     print(f"  Archive     {config.guard.archive_id} in {config.data_dir}")
     print(f"  Disk        {state.mount.filesystem} mounted at {state.mount.path}")
     print(f"  Free space  {size_text(state.free)}")
@@ -49,10 +55,11 @@ def _check_storage(env: Mapping[str, str]) -> int:
     return EXIT_PROBLEM if state.low_space else EXIT_OK
 
 
-def _check_connection(env: Mapping[str, str]) -> int:
+def _check_connection(env: Mapping[str, str], recorder: Recorder) -> int:
     try:
         config = load_connection_config(env)
         certificate = load_certificate(config.cert_file)
+        recorder.sample("check", certificate_expires=certificate.expires)
         certificate_ok = _print_certificate(certificate)
         tokens = CertificateTokenSource(
             config.tenant_id, config.client_id, certificate, config.key_file
@@ -64,6 +71,7 @@ def _check_connection(env: Mapping[str, str]) -> int:
 
     print("Sign-in: OK\n")
     report = check_permissions(config.features, roles)
+    recorder.sample("check", permissions=report)
     for feature in config.features:
         state = "granted" if feature in report.granted else "MISSING"
         print(f"  {feature.name:<11} {feature.permission:<15} {state:<8} {feature.description}")

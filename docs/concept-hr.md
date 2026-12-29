@@ -99,6 +99,7 @@ Povijest arhive vodi sam alat, ne datotečni sustav. Sadržaj se sprema jednom u
 │   ├── compose/                    ← docker-compose.yml + .env bez tajni
 │   ├── config/                     ← postavke (raspored, mailboxi, isključenja)
 │   ├── index/index-<pokretanje>.sqlite.gz   ← zadnjih 7 kopija indeksa
+│   ├── history/history-<pokretanje>.sqlite.gz   ← zadnjih 7 kopija povijesti (statistika, neobavezno)
 │   └── gc-<vrijeme>.log            ← što je obrisao opv gc --delete
 ├── store/                          ← sadržaj: svaka verzija zapisana JEDNOM, nikad mijenjana
 │   ├── mail/<adresa>/<mapa>/<datum>_<predmet>_<hash>.eml
@@ -153,7 +154,7 @@ Datoteke i manifesti na podatkovnom disku su izvor istine, a baza je samo indeks
 
 Podatkovni disk je samodostatan: s njim i internetskom vezom cijeli sustav se jednom naredbom vraća na novo računalo. Na disku nema nikakvih tajni, pa obnova uvijek počinje s novim certifikatom, a stari se poništava.
 
-**Nakon svakog pokretanja** worker napravi konzistentnu kopiju indeksa (SQLite online backup), komprimira je u `.system/index/`, osvježi `config/` i `install.json` i zadrži zadnjih 7 kopija.
+**Nakon svakog pokretanja** worker napravi konzistentnu kopiju indeksa (SQLite online backup), komprimira je u `.system/index/`, osvježi `config/` i `install.json` i zadrži zadnjih 7 kopija. Isto vrijedi za lokalnu povijest pokušaja backupa (`.system/history/`), koja služi samo statusnoj stranici: backup je nikad ne treba, a obnova sustava je može vratiti.
 
 **Zaštita od pisanja na krivo mjesto:** arhivu stvara samo `opv init`, koji joj dodjeljuje nasumični ID. Očekivani ID čuva se izvan diska s podacima. Prije pisanja worker provjerava je li disk montiran, je li to prava arhiva pravog klijenta, može li se na disk pisati i ima li dovoljno mjesta; inače staje s greškom. Ako disk otkaže tijekom pokretanja, ono ostaje nedovršeno i ništa se ne briše.
 
@@ -341,6 +342,7 @@ Razvoj ide u četiri faze. Svaka završava uvjetom koji mora biti ispunjen prije
    - quickXorHash za SharePoint, SHA-256 hash svake spremljene stavke u indeksu.
    - Kalendar i kontakti uz JSON i kao `.ics`/`.vcf`.
    - *Uvjet:* tjedan dana uspješnog rada na testnom tenantu i jednom stvarnom klijentu.
+   - Statusna stranica `opv web` (samo lokalno, bez prijave): stanje po mailboxu i siteu, povijest s grafikonima, pokretanje i zaustavljanje backupa. Starlette umjesto FastAPI-ja; za fazu 2 odlučuje se ponovno.
 2. **Faza 2: Admin sučelje**
    - Prijava s TOTP-om, postavke, generiranje certifikata.
    - Provjera pristupnih podataka, dozvola, računa i siteova pri svakom spremanju postavki, s popisom nedostupnih računa.

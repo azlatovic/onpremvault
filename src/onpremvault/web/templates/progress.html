@@ -1,0 +1,15 @@
+{% if running %}
+<p class="muted">Running since {{ running.started|time }}, started by: {{ running.trigger }}. New and changed items so far:</p>
+{% if parts %}
+<table>
+<tr><th>Name</th><th>State</th><th class="n">Items</th><th class="n">Bytes</th><th class="n">Errors</th></tr>
+{% for part in parts %}
+<tr><td>{{ part.name }}</td><td>{{ part.state }}</td><td class="n">{{ part.stored|number }}</td><td class="n">{{ part.stored_size|size }}</td><td class="n">{{ part.errors|number }}</td></tr>
+{% endfor %}
+</table>
+{% else %}
+<p class="muted">Signing in and looking up mailboxes and sites.</p>
+{% endif %}
+{% elif active %}
+<p class="muted">Another opv command is using the archive, so no backup can start now.</p>
+{% endif %}
