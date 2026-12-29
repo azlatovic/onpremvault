@@ -13,7 +13,7 @@ from typing import Any
 import requests
 import uvicorn
 
-from onpremvault.local import secrets_folder
+from onpremvault.local import config_folder, secrets_folder
 from onpremvault.web import login
 from onpremvault.web.app import create_app
 from onpremvault.web.launcher import Launcher
@@ -37,6 +37,7 @@ def serve(
         os.environ,
         Path(os.environ["OPV_STATE_DIR"]),
         timedelta(hours=26),
+        config_dir=config_folder(os.environ),
         secrets_dir=secrets,
         launcher=launcher,
         **options,

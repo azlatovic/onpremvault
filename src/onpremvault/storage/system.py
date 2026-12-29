@@ -32,6 +32,11 @@ SAVED_SETTINGS = (
 )
 
 
+# The same for the mail server: no password, and no path of the file with the password.
+MAIL_FILE = Path(".system", "config", "smtp.json")
+SAVED_MAIL = ("host", "port", "tls", "user", "sender", "recipients")
+
+
 def check_format(data: Path) -> None:
     """Refuse an archive of another format version; an empty folder is fine."""
     found = _recorded_format(data)
@@ -66,8 +71,18 @@ def _recorded_format(data: Path) -> int | None:
     return 1 if run_ids and not finished else None
 
 
-def save_settings(disk: Disk, data: Path, settings: Mapping[str, str], guard: Guard) -> None:
-    """Bring ``install.json`` and ``config/settings.json`` up to date."""
+def save_settings(
+    disk: Disk,
+    data: Path,
+    settings: Mapping[str, str],
+    guard: Guard,
+    mail: Mapping[str, object] | None = None,
+) -> None:
+    """Bring ``install.json`` and the files in ``config/`` up to date.
+
+    ``mail`` are the settings of the mail server, empty if there are none. None means that they
+    are not known; then the saved ones stay.
+    """
     saved = {name: settings[name] for name in SAVED_SETTINGS if settings.get(name)}
     install = {
         "format": FORMAT,
@@ -78,6 +93,8 @@ def save_settings(disk: Disk, data: Path, settings: Mapping[str, str], guard: Gu
     }
     write_json(disk, data, INSTALL_FILE, install)
     write_json(disk, data, SETTINGS_FILE, saved)
+    if mail or (mail is not None and (data / MAIL_FILE).exists()):
+        write_json(disk, data, MAIL_FILE, {name: mail[name] for name in SAVED_MAIL if name in mail})
 
 
 def back_up_index(disk: Disk, data: Path, index: Index, run_id: str) -> None:

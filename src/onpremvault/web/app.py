@@ -3,7 +3,9 @@
 import logging
 import re
 import secrets
+import socket
 import sqlite3
+import threading
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -22,6 +24,8 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from onpremvault import __version__
 from onpremvault.history import Attempt, History
+from onpremvault.notify.settings import MailStore, SmtpSettings, parse_settings
+from onpremvault.notify.smtp import MailError, send
 from onpremvault.web import launcher as launch
 from onpremvault.web.charts import bar_chart, level_chart, number_text, size_text, slots
 from onpremvault.web.launcher import Launcher
@@ -32,6 +36,7 @@ log = logging.getLogger(__name__)
 PAGE = 50
 RANGES = (7, 30, 365)
 MAX_FORM = 10_000
+MAX_PASSWORD = 500
 CERTIFICATE_WARNING = timedelta(days=30)
 
 HEADERS = {
@@ -52,6 +57,8 @@ NOTICES = {
     launch.STOPPING: "The backup was asked to stop. This can take a minute. Its run stays "
     "unfinished, and the next backup continues from there.",
     launch.NOT_RUNNING: "No backup is running.",
+    "saved": "Saved. Send a test mail to see whether it works.",
+    "off": "Mails are turned off, and the password is deleted.",
     launch.NOT_ALLOWED: "The backup belongs to another user and cannot be stopped from here.",
 }
 
@@ -114,6 +121,7 @@ def create_app(
     state: Path,
     max_age: timedelta,
     *,
+    config_dir: Path,
     secrets_dir: Path,
     clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     launcher: Launcher | None = None,
@@ -122,7 +130,9 @@ def create_app(
     history = History(state)
     launcher = launcher or Launcher(env, state, history)
     login = Login(Password(secrets_dir), clock)
-    pages = _Pages(history, launcher, state, max_age, clock, login)
+    pages = _Pages(
+        history, launcher, state, max_age, clock, login, MailStore(config_dir, secrets_dir)
+    )
     app = Starlette(
         routes=[
             Route("/", pages.overview),
@@ -130,6 +140,10 @@ def create_app(
             Route("/runs/{id:int}", pages.run),
             Route("/system", pages.system),
             Route("/progress", pages.progress),
+            Route("/settings", pages.settings),
+            Route("/settings", pages.save_settings, methods=["POST"]),
+            Route("/settings/test", pages.send_test, methods=["POST"]),
+            Route("/settings/off", pages.turn_mails_off, methods=["POST"]),
             Route("/login", pages.login),
             Route("/login", pages.log_in, methods=["POST"]),
             Route("/logout", pages.log_out, methods=["POST"]),
@@ -151,6 +165,7 @@ class _Pages:
         max_age: timedelta,
         clock: Callable[[], datetime],
         login: Login,
+        mail: MailStore,
     ) -> None:
         self._history = history
         self._launcher = launcher
@@ -158,6 +173,8 @@ class _Pages:
         self._max_age = max_age
         self._clock = clock
         self._login = login
+        self._mail = mail
+        self._sending = threading.Lock()
         self._templates = Environment(
             loader=PackageLoader("onpremvault.web"),
             autoescape=True,
@@ -335,6 +352,113 @@ class _Pages:
                 return None
         return form
 
+    # --- settings
+
+    def settings(self, request: Request) -> Response:
+        try:
+            saved = self._mail.load()
+        except (OSError, ValueError) as error:
+            return self._settings_page(request, {}, problems=[str(error)])
+        form = _form_of(saved) if saved else {}
+        return self._settings_page(
+            request, form, notice=NOTICES.get(request.query_params.get("notice", ""), "")
+        )
+
+    def _settings_page(
+        self,
+        request: Request,
+        form: Mapping[str, str],
+        status: int = 200,
+        *,
+        problems: list[str] | None = None,
+        notice: str = "",
+    ) -> Response:
+        """Show the form. Of the password it only says whether there is one."""
+        try:
+            saved = self._mail.load()
+            has_password = saved is not None and self._mail.password(saved) is not None
+        except (OSError, ValueError):
+            saved, has_password = None, False
+        names = ("host", "port", "tls", "user", "sender", "recipients")
+        return self._page(
+            request,
+            "settings.html",
+            status,
+            form={name: form.get(name, "587" if name == "port" else "") for name in names},
+            saved=saved is not None,
+            has_password=has_password,
+            problems=problems or [],
+            notice=notice,
+            max_age_hours=self._max_age // timedelta(hours=1),
+        )
+
+    async def save_settings(self, request: Request) -> Response:
+        form = await self._form(request)
+        if form is None:
+            return self._refused(request)
+        problems = await run_in_threadpool(self._save, form)
+        if problems:
+            return self._settings_page(request, form, 400, problems=problems)
+        return RedirectResponse("/settings?notice=saved", 303)
+
+    def _save(self, form: Mapping[str, str]) -> list[str]:
+        settings, problems = parse_settings(form)
+        password = form.get("password", "")
+        if len(password) > MAX_PASSWORD or not password.isprintable():
+            problems.append("Password: too long, or with a character that cannot be typed.")
+        if settings is None or problems:
+            return problems
+        try:
+            if settings.user and not password and self._mail.password(settings) is None:
+                return [
+                    "Password: enter it. A stored password is only used for the same server, "
+                    "port, encryption and user."
+                ]
+            self._mail.save(settings, password if settings.user else "")
+        except (OSError, ValueError) as error:
+            return [f"The files cannot be written: {error}"]
+        log.info("status page: mail settings saved")
+        return []
+
+    async def send_test(self, request: Request) -> Response:
+        if await self._form(request) is None:
+            return self._refused(request)
+        saved, problem, warning = await run_in_threadpool(self._send_test)
+        form = _form_of(saved) if saved else {}
+        if problem:
+            text = f"The test mail was not sent: {problem}."
+        else:
+            text = "The mail server accepted the test mail. Check that it arrives."
+            text += f" But {warning}." if warning else ""
+        return self._settings_page(request, form, notice=text)
+
+    def _send_test(self) -> tuple[SmtpSettings | None, str, str]:
+        """Return the settings, the problem and a warning."""
+        saved, warning = None, ""
+        try:
+            saved = self._mail.load()
+            if saved is None:
+                return None, "there are no settings", ""
+            if not self._sending.acquire(blocking=False):
+                return saved, "another one is being sent", ""
+            try:
+                name = socket.gethostname()
+                text = "This is a test. Mails about problems with backups will arrive here.\n"
+                password = self._mail.password(saved)
+                warning = send(saved, password, f"[OnPremVault] {name}: test mail", text)
+            finally:
+                self._sending.release()
+        except (OSError, ValueError, MailError) as error:
+            log.warning("status page: the test mail was not sent: %s", error)
+            return saved, str(error), ""
+        return saved, "", warning
+
+    async def turn_mails_off(self, request: Request) -> Response:
+        if await self._form(request) is None:
+            return self._refused(request)
+        await run_in_threadpool(self._mail.remove)
+        return RedirectResponse("/settings?notice=off", 303)
+
     # --- login
 
     def login(self, request: Request) -> Response:
@@ -405,6 +529,17 @@ class _Pages:
             **values,
         )
         return HTMLResponse(text, status)
+
+
+def _form_of(settings: SmtpSettings) -> dict[str, str]:
+    return {
+        "host": settings.host,
+        "port": str(settings.port),
+        "tls": settings.tls,
+        "user": settings.user,
+        "sender": settings.sender,
+        "recipients": "\n".join(settings.recipients),
+    }
 
 
 def _number(request: Request, name: str, default: int) -> int:

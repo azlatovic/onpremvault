@@ -65,6 +65,7 @@ class Archive:
         hardlinks: Hardlinks,
         retention: Retention,
         settings: Mapping[str, str],
+        mail: Mapping[str, object] | None,
         clock: Callable[[], datetime],
         disk: Disk,
     ) -> None:
@@ -75,6 +76,7 @@ class Archive:
         self._links = hardlinks == "auto"
         self._retention = retention
         self._settings = settings
+        self._mail = mail
         self._clock = clock
         self._disk = disk
         self._lock = WriterLock(data / ".system" / "lock")
@@ -93,6 +95,7 @@ class Archive:
         hardlinks: Hardlinks = "auto",
         retention: Retention | None = None,
         settings: Mapping[str, str] | None = None,
+        mail: Mapping[str, object] | None = None,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         disk: Disk | None = None,
     ) -> Self:
@@ -101,7 +104,8 @@ class Archive:
         Raises ``ArchiveError`` if the archive has another format version. ``guard`` says which
         archive it must be; that is checked before anything is written.
 
-        ``settings`` are the ``OPV_*`` settings; the harmless ones are saved in ``.system/``.
+        ``settings`` are the ``OPV_*`` settings; the harmless ones are saved in ``.system/``,
+        and ``mail``, the settings of the mail server, too.
         """
         if not data.is_dir():
             raise ArchiveError(f"the data folder {data} does not exist. Is the disk mounted?")
@@ -113,6 +117,7 @@ class Archive:
             hardlinks=hardlinks,
             retention=retention or Retention(),
             settings=settings or {},
+            mail=mail,
             clock=clock,
             disk=disk or Disk(),
         )
@@ -184,7 +189,7 @@ class Archive:
         self._lock.acquire()
         try:
             index = self._current_index()
-            save_settings(self._disk, self._data, self._settings, self._guard)
+            save_settings(self._disk, self._data, self._settings, self._guard, self._mail)
             self._clean_up()
             started = self._clock().astimezone(UTC)
             self._run = Run(

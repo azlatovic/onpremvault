@@ -66,6 +66,8 @@ def read_private(path: Path) -> dict[str, Any] | None:
         data = json.loads(path.read_bytes())
     except FileNotFoundError:
         return None
+    except ValueError as error:
+        raise ValueError(f"{path} is damaged") from error
     if not isinstance(data, dict):
         raise ValueError(f"{path} is damaged")
     return data

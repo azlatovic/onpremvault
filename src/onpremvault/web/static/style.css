@@ -75,6 +75,7 @@ button {
   color: var(--text);
   cursor: pointer;
 }
+.buttons { display: flex; flex-wrap: wrap; gap: 12px; }
 .logout { margin-left: auto; }
 .logout button { border-color: var(--line); color: var(--muted); padding: 4px 12px; }
 .fields { display: grid; gap: 14px; max-width: 460px; }
