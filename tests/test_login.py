@@ -21,6 +21,7 @@ from onpremvault.web import login
 from onpremvault.web.login import Login, Password
 
 PAGES = ("/", "/history", "/runs/1", "/system", "/progress", "/missing", "/static/app.js")
+HOME, OTHER = "192.0.2.5", "192.0.2.6"
 BUTTONS = ("/start", "/stop", "/logout")
 
 
@@ -122,7 +123,7 @@ def test_sessions_end_after_12_hours(password: Password) -> None:
     clock = Clock()
     password.save(PASSWORD)
     visitors = Login(password, clock)
-    secret, _ = visitors.try_password(PASSWORD)
+    secret, _ = visitors.try_password(PASSWORD, HOME)
     assert secret and visitors.session(secret)
     clock.advance(hours=11, minutes=59)
     assert visitors.session(secret)
@@ -137,26 +138,74 @@ def test_waiting_grows_and_ends(password: Password) -> None:
     visitors = Login(password, clock)
     waits = []
     for _ in range(12):
-        _, problem = visitors.try_password("wrong")
+        _, problem = visitors.try_password("wrong", HOME)
         minutes = 0
         while "Try again in" in problem:
             clock.advance(minutes=1)
             minutes += 1
-            if visitors._waiting() is None:
+            if visitors._waiting(HOME) is None:
                 break
         waits.append(minutes)
     assert waits == [0, 0, 0, 0, 1, 2, 4, 8, 15, 15, 15, 15]
-    assert visitors.try_password(PASSWORD)[0]
-    assert visitors.try_password("wrong")[1] == login.WRONG  # counted from the beginning
+    assert visitors.try_password(PASSWORD, HOME)[0]
+    assert visitors.try_password("wrong", HOME)[1] == login.WRONG  # counted from the beginning
+
+
+def test_waiting_is_per_address(password: Password) -> None:
+    password.save(PASSWORD)
+    visitors = Login(password, Clock())
+    for _ in range(5):
+        visitors.try_password("wrong", HOME)
+    assert "Try again" in visitors.try_password(PASSWORD, HOME)[1]
+    assert "Try again" in visitors.try_password(PASSWORD, f"::ffff:{HOME}")[1]
+    assert visitors.try_password(PASSWORD, OTHER)[0]
+    assert "Try again" in visitors.try_password(PASSWORD, HOME)[1]  # OTHER does not free HOME
+
+
+def test_ipv6_network_is_one_visitor(password: Password) -> None:
+    password.save(PASSWORD)
+    visitors = Login(password, Clock())
+    for number in range(5):
+        visitors.try_password("wrong", f"2001:db8::{number}")
+    assert "Try again" in visitors.try_password(PASSWORD, "2001:db8::99")[1]
+    assert visitors.try_password(PASSWORD, "2001:db8:0:1::1")[0]
+
+
+def test_limit_for_all_addresses(password: Password) -> None:
+    password.save(PASSWORD)
+    clock = Clock()
+    visitors = Login(password, clock)
+    secret, _ = visitors.try_password(PASSWORD, HOME)
+    for number in range(20):
+        assert visitors.try_password("wrong", f"198.51.100.{number}")[1] == (
+            login.WRONG if number < 19 else "Too many wrong passwords. Try again in 15 min."
+        )
+        clock.advance(seconds=1)
+    assert "Try again" in visitors.try_password(PASSWORD, HOME)[1]
+    assert secret and visitors.session(secret)  # whoever is inside stays inside
+    clock.advance(minutes=15)
+    assert visitors.try_password(PASSWORD, HOME)[0]
+
+
+def test_failures_are_forgotten_after_a_day(password: Password) -> None:
+    password.save(PASSWORD)
+    clock = Clock()
+    visitors = Login(password, clock)
+    for _ in range(4):
+        visitors.try_password("wrong", HOME)
+    clock.advance(days=1)
+    visitors.try_password("wrong", OTHER)
+    assert list(visitors._failures) == [OTHER]
+    assert visitors.try_password("wrong", HOME)[1] == login.WRONG
 
 
 def test_no_hash_while_waiting(password: Password, monkeypatch: pytest.MonkeyPatch) -> None:
     password.save(PASSWORD)
     visitors = Login(password, Clock())
     for _ in range(5):
-        visitors.try_password("wrong")
+        visitors.try_password("wrong", HOME)
     monkeypatch.setattr(password, "is_right", lambda text: pytest.fail("checked"))
-    assert "Try again" in visitors.try_password(PASSWORD)[1]
+    assert "Try again" in visitors.try_password(PASSWORD, HOME)[1]
 
 
 def test_one_check_at_a_time(password: Password, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -174,7 +223,7 @@ def test_one_check_at_a_time(password: Password, monkeypatch: pytest.MonkeyPatch
         return False
 
     monkeypatch.setattr(password, "is_right", slowly)
-    threads = [threading.Thread(target=visitors.try_password, args=("x",)) for _ in range(20)]
+    threads = [threading.Thread(target=visitors.try_password, args=("x", HOME)) for _ in range(20)]
     for thread in threads:
         thread.start()
     for thread in threads:

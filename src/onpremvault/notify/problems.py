@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from onpremvault.config import ConfigError, load_storage_config, load_web_config, state_folder
+from onpremvault.config import ConfigError, load_max_age, load_storage_config, state_folder
 from onpremvault.graph.auth import AuthError, load_certificate
 from onpremvault.history.reader import FINISHED, Attempt, History
 from onpremvault.storage import ArchiveError
@@ -46,7 +46,7 @@ def find_problems(
     ``known`` are the problems that somebody was told about already.
     """
     found = Findings()
-    max_age = load_web_config(env).max_age
+    max_age = load_max_age(env)
     try:
         _check_history(found, History(state_folder(env)), now, max_age, watching_since)
     except sqlite3.Error as error:

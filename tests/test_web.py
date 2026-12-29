@@ -512,10 +512,11 @@ def test_headers(page: tuple[str, NoLauncher]) -> None:
 @pytest.mark.parametrize(
     ("name", "value", "message"),
     [
-        ("OPV_WEB_HOST", "0.0.0.0", "loopback"),
-        ("OPV_WEB_HOST", "192.0.2.1", "loopback"),
-        ("OPV_WEB_HOST", "::", "loopback"),
-        ("OPV_WEB_HOST", "example.com", "loopback"),
+        ("OPV_WEB_HOST", "0.0.0.0", "only with HTTPS"),
+        ("OPV_WEB_HOST", "0.0.0.0", "OPV_WEB_ALLOW"),
+        ("OPV_WEB_HOST", "192.0.2.1", "only with HTTPS"),
+        ("OPV_WEB_HOST", "::", "only with HTTPS"),
+        ("OPV_WEB_HOST", "example.com", "must be an address"),
         ("OPV_WEB_PORT", "0", "OPV_WEB_PORT"),
         ("OPV_WEB_PORT", "x", "OPV_WEB_PORT"),
         ("OPV_STATUS_MAX_AGE_HOURS", "0", "OPV_STATUS_MAX_AGE_HOURS"),

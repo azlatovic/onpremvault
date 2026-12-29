@@ -53,9 +53,12 @@ def build_parser() -> argparse.ArgumentParser:
         "web",
         help="show the status page on this computer",
         description="Show the history of backups in a browser, with a button to start one. "
-        "Listens only on this computer. The password is set with 'opv web-password'.",
+        "Listens only on this computer, unless OPV_WEB_HOST, OPV_WEB_ALLOW and a certificate for "
+        "HTTPS are set. The password is set with 'opv web-password'.",
     )
-    web.add_argument("--port", type=int, help="port (default: OPV_WEB_PORT or 8080)")
+    web.add_argument(
+        "--port", type=int, help="port (default: OPV_WEB_PORT, or 8443 with HTTPS and 8080 without)"
+    )
     commands.add_parser(
         "notify",
         help="send a mail about new and solved problems",

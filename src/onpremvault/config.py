@@ -5,7 +5,7 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import timedelta
-from ipaddress import ip_address
+from ipaddress import IPv4Network, IPv6Network, ip_address, ip_network
 from pathlib import Path
 from typing import Literal
 from urllib.parse import unquote, urlsplit
@@ -144,16 +144,12 @@ def load_mailbox_config(env: Mapping[str, str]) -> MailboxConfig:
     """Read the mailbox selection from ``env``, reporting all problems at once."""
     problems: list[str] = []
 
-    def entries(name: str) -> tuple[str, ...]:
-        parts = [part.strip().lower() for part in env.get(name, "").split(",")]
-        return tuple(dict.fromkeys(part for part in parts if part))
-
     def check(name: str, values: tuple[str, ...]) -> None:
         wrong = [value for value in values if not _MAILBOX.fullmatch(value)]
         if wrong:
             problems.append(f"{name}: not an address or user ID: {', '.join(wrong)}")
 
-    wanted, excluded = entries("OPV_MAILBOXES"), entries("OPV_MAILBOX_EXCLUDE")
+    wanted, excluded = _entries(env, "OPV_MAILBOXES"), _entries(env, "OPV_MAILBOX_EXCLUDE")
     if not wanted:
         problems.append("OPV_MAILBOXES is not set: use 'all' or a comma list of addresses")
     elif wanted != ("all",):
@@ -222,42 +218,108 @@ def state_folder(env: Mapping[str, str]) -> Path:
 
 @dataclass(frozen=True)
 class WebConfig:
-    """Where the status page listens, and when a mailbox or site counts as overdue."""
+    """Where the status page listens, who may open it, and with which certificate."""
 
     host: str
     port: int
     max_age: timedelta
+    cert_file: Path | None = None
+    key_file: Path | None = None
+    allow: tuple[IPv4Network | IPv6Network, ...] = ()
+    hosts: tuple[str, ...] = ()
+
+    @property
+    def https(self) -> bool:
+        return self.cert_file is not None
+
+
+def load_max_age(env: Mapping[str, str]) -> timedelta:
+    """Read after how long without a successful backup a mailbox or site is overdue."""
+    problems: list[str] = []
+    hours = _number(env, "OPV_STATUS_MAX_AGE_HOURS", 26, 24 * 365, problems)
+    if problems:
+        raise ConfigError("\n".join(problems))
+    return timedelta(hours=hours)
 
 
 def load_web_config(env: Mapping[str, str]) -> WebConfig:
     """Read the settings of the status page from ``env``, reporting all problems at once."""
     problems: list[str] = []
 
-    def number(name: str, default: int, highest: int) -> int:
-        value = env.get(name, "").strip()
-        if not value:
-            return default
-        if not (value.isascii() and value.isdigit() and 1 <= int(value) <= highest):
-            problems.append(f"{name} must be a number from 1 to {highest}: {value}")
-            return default
-        return int(value)
-
     host = env.get("OPV_WEB_HOST", "").strip() or "127.0.0.1"
     try:
         local = ip_address(host).is_loopback
     except ValueError:
-        local = False
-    if not local:
         problems.append(
-            f"OPV_WEB_HOST must be a loopback address such as 127.0.0.1: {host}. The status page "
-            "is not encrypted, so other computers must use a tunnel, for example of SSH."
+            f"OPV_WEB_HOST must be an address such as 127.0.0.1, or 0.0.0.0 for all: {host}"
         )
-    port = number("OPV_WEB_PORT", 8080, 65535)
-    hours = number("OPV_STATUS_MAX_AGE_HOURS", 26, 24 * 365)
+        local = True
+
+    data = env.get("OPV_DATA_DIR", "").strip()
+    files = []
+    for name in ("OPV_WEB_CERT_FILE", "OPV_WEB_KEY_FILE"):
+        value = env.get(name, "").strip()
+        files.append(Path(value) if value else None)
+        if value and not Path(value).is_absolute():
+            problems.append(f"{name} must be an absolute path: {value}")
+        elif value and data and Path(value).resolve().is_relative_to(Path(data).resolve()):
+            problems.append(f"{name} must not be inside OPV_DATA_DIR: {value}")
+    cert_file, key_file = files
+    if (cert_file is None) != (key_file is None):
+        problems.append("OPV_WEB_CERT_FILE and OPV_WEB_KEY_FILE must be set together")
+
+    allow = []
+    for text in _entries(env, "OPV_WEB_ALLOW"):
+        try:
+            allow.append(ip_network(text))
+        except ValueError as error:
+            problems.append(f"OPV_WEB_ALLOW: not a network such as 192.0.2.0/24: {error}")
+    hosts = _entries(env, "OPV_WEB_HOSTS")
+    for text in hosts:
+        if not _WEB_HOST.fullmatch(text):
+            problems.append(f"OPV_WEB_HOSTS: not a name or address without port: {text}")
+
+    if not local:
+        if cert_file is None and key_file is None:
+            problems.append(
+                f"OPV_WEB_HOST {host} is not a loopback address. Other computers can open the "
+                "status page only with HTTPS: set OPV_WEB_CERT_FILE and OPV_WEB_KEY_FILE"
+            )
+        if not _entries(env, "OPV_WEB_ALLOW"):
+            problems.append(
+                f"OPV_WEB_HOST {host} is not a loopback address, so OPV_WEB_ALLOW must list the "
+                "networks that may open the status page"
+            )
+    port = _number(env, "OPV_WEB_PORT", 8443 if cert_file else 8080, 65535, problems)
+    try:
+        max_age = load_max_age(env)
+    except ConfigError as error:
+        problems.append(str(error))
 
     if problems:
         raise ConfigError("\n".join(problems))
-    return WebConfig(host, port, timedelta(hours=hours))
+    return WebConfig(host, port, max_age, cert_file, key_file, tuple(allow), hosts)
+
+
+def _number(
+    env: Mapping[str, str], name: str, default: int, highest: int, problems: list[str]
+) -> int:
+    value = env.get(name, "").strip()
+    if not value:
+        return default
+    if not (value.isascii() and value.isdigit() and 1 <= int(value) <= highest):
+        problems.append(f"{name} must be a number from 1 to {highest}: {value}")
+        return default
+    return int(value)
+
+
+def _entries(env: Mapping[str, str], name: str) -> tuple[str, ...]:
+    """Split a comma list; entries are lower case and unique."""
+    parts = [part.strip().lower() for part in env.get(name, "").split(",")]
+    return tuple(dict.fromkeys(part for part in parts if part))
+
+
+_WEB_HOST = re.compile(r"[a-z0-9]([a-z0-9._-]{0,251}[a-z0-9])?|[0-9a-f:]*:[0-9a-f:.]*")
 
 
 def site_url(text: str) -> str:

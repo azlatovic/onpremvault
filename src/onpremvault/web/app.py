@@ -1,7 +1,6 @@
 """The pages and the rules that protect them."""
 
 import logging
-import re
 import secrets
 import socket
 import sqlite3
@@ -28,6 +27,7 @@ from onpremvault.notify.settings import MailStore, SmtpSettings, parse_settings
 from onpremvault.notify.smtp import MailError, send
 from onpremvault.notify.state import load_state
 from onpremvault.web import launcher as launch
+from onpremvault.web.access import LOCAL, Access, host_name
 from onpremvault.web.charts import bar_chart, level_chart, number_text, size_text, slots
 from onpremvault.web.launcher import Launcher
 from onpremvault.web.login import Login, Password, Session
@@ -65,25 +65,49 @@ NOTICES = {
 }
 
 
-class Protection:
-    """Refuse foreign host names (DNS rebinding), and add the security headers."""
+# Browsers then use only HTTPS for this name. Not for localhost: it would also apply to every other
+# program there, such as a status page behind a forwarded port.
+HSTS = {"Strict-Transport-Security": "max-age=31536000"}
+MAX_REPORTED = 100
 
-    def __init__(self, app: ASGIApp) -> None:
+
+class Protection:
+    """Refuse foreign addresses and host names, and add the security headers."""
+
+    def __init__(self, app: ASGIApp, access: Access) -> None:
         self._app = app
+        self._access = access
+        self._reported: set[str] = set()
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
             return
 
+        host = Headers(scope=scope).get("host", "")
+        client, server = (scope.get("client") or ("",))[0], (scope.get("server") or ("",))[0]
+        headers = HEADERS
+        if scope["scheme"] == "https" and host_name(host) not in LOCAL:
+            headers = HEADERS | HSTS
+
         async def send_with_headers(message: Message) -> None:
             if message["type"] == "http.response.start":
-                MutableHeaders(scope=message).update(HEADERS)
+                MutableHeaders(scope=message).update(headers)
             await send(message)
 
         app = self._app
-        if not _LOCAL.fullmatch(Headers(scope=scope).get("host", "")):
-            app = PlainTextResponse("This page is only available as localhost.\n", 400)
+        if not self._access.is_allowed(client):
+            self._report(client)
+            app = PlainTextResponse("This page is not available from your address.\n", 403)
+        elif not self._access.is_known_host(host, server or ""):
+            text = "This name is not known here. If it is right, add it to OPV_WEB_HOSTS.\n"
+            app = PlainTextResponse(text, 400)
         await app(scope, receive, send_with_headers)
+
+    def _report(self, client: str) -> None:
+        """Log every refused address once, so that nobody can fill the log."""
+        if client not in self._reported and len(self._reported) < MAX_REPORTED:
+            self._reported.add(client)
+            log.warning("status page: refused %s, which is not in OPV_WEB_ALLOW", client)
 
 
 class Gate:
@@ -114,8 +138,17 @@ def _cookie_name(request: Request) -> str:
     return f"opv-session-{request.headers['host'].rpartition(':')[2].strip(']') or 'x'}"
 
 
-# Only names of this computer, with any port because of port forwarding.
-_LOCAL = re.compile(r"(localhost|127\.0\.0\.1|\[::1\])(:[0-9]{1,5})?")
+def _cookie_options(request: Request) -> dict[str, Any]:
+    # A browser would not keep a "secure" cookie of a page without HTTPS.
+    return {"httponly": True, "samesite": "strict", "secure": request.url.scheme == "https"}
+
+
+def _origin(request: Request) -> str:
+    return f"{request.url.scheme}://{request.headers['host']}"
+
+
+def _client(request: Request) -> str:
+    return request.client.host if request.client else ""
 
 
 def create_app(
@@ -125,10 +158,14 @@ def create_app(
     *,
     config_dir: Path,
     secrets_dir: Path,
+    access: Access | None = None,
     clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     launcher: Launcher | None = None,
 ) -> ASGIApp:
-    """Build the application. ``env`` is what a started backup gets."""
+    """Build the application. ``env`` is what a started backup gets.
+
+    Without ``access``, only this computer can open the page.
+    """
     history = History(state)
     launcher = launcher or Launcher(env, state, history)
     login = Login(Password(secrets_dir), clock)
@@ -155,7 +192,7 @@ def create_app(
         ],
         exception_handlers={sqlite3.Error: pages.unreadable},
     )
-    return Protection(Gate(app, login))
+    return Protection(Gate(app, login), access or Access())
 
 
 class _Pages:
@@ -351,7 +388,7 @@ class _Pages:
 
     async def _form(self, request: Request, *, with_token: bool = True) -> dict[str, str] | None:
         """Return what a form of ours sent, or None if it was not one of ours."""
-        if request.headers.get("origin") != f"http://{request.headers['host']}":
+        if request.headers.get("origin") != _origin(request):
             return None
         body = b""
         async for chunk in request.stream():
@@ -494,14 +531,14 @@ class _Pages:
         if form is None:
             return self._refused(request)
         secret, problem = await run_in_threadpool(
-            self._login.try_password, form.get("password", "")
+            self._login.try_password, form.get("password", ""), _client(request)
         )
         if secret is None:
-            log.warning("status page: login refused: %s", problem)
+            log.warning("status page: login from %s refused: %s", _client(request), problem)
             return self._login_page(request, 403, problem)
-        log.info("status page: logged in")
+        log.info("status page: login from %s", _client(request))
         response = RedirectResponse("/", 303)
-        response.set_cookie(_cookie_name(request), secret, httponly=True, samesite="strict")
+        response.set_cookie(_cookie_name(request), secret, **_cookie_options(request))
         return response
 
     async def log_out(self, request: Request) -> Response:
@@ -510,7 +547,7 @@ class _Pages:
         name = _cookie_name(request)
         self._login.end(request.cookies.get(name, ""))
         response = RedirectResponse("/login", 303)
-        response.delete_cookie(name, httponly=True, samesite="strict")
+        response.delete_cookie(name, **_cookie_options(request))
         return response
 
     # --- helpers

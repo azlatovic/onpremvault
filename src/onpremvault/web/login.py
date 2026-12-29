@@ -4,6 +4,7 @@ import base64
 import hashlib
 import secrets
 import threading
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -11,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from onpremvault.local import read_private, write_private
+from onpremvault.web.access import client_group
 
 FILE_NAME = "web-password.json"
 SHORTEST = 12
@@ -23,6 +25,9 @@ SESSION = timedelta(hours=12)
 MAX_SESSIONS = 100
 FREE_TRIES = 5
 FIRST_WAIT, LONGEST_WAIT = timedelta(minutes=1), timedelta(minutes=15)
+FORGET = timedelta(days=1)
+# For all addresses together: so many wrong passwords in this time, then everybody has to wait.
+ALL_TRIES, ALL_PERIOD = 20, timedelta(minutes=15)
 
 WRONG = "The password is wrong."
 BUSY = "Another login is being checked. Try again."
@@ -84,6 +89,15 @@ class Session:
     password: str  # the version of the password that was used
 
 
+@dataclass
+class _Failures:
+    """The wrong passwords of one visitor since the last right one."""
+
+    count: int
+    last: datetime
+    wait_until: datetime | None = None
+
+
 class Login:
     """Checks passwords and remembers sessions, in memory only: a restart ends all of them."""
 
@@ -93,26 +107,28 @@ class Login:
         self._sessions: dict[str, Session] = {}
         self._lock = threading.Lock()
         self._checking = threading.Lock()
-        self._failures = 0
-        self._wait_until: datetime | None = None
+        self._failures: dict[str, _Failures] = {}
+        self._all_failures: deque[datetime] = deque(maxlen=ALL_TRIES)
 
-    def try_password(self, password: str) -> tuple[str | None, str]:
+    def try_password(self, password: str, client: str) -> tuple[str | None, str]:
         """Return the secret for the cookie of a new session, or None and the reason.
 
-        Everybody waits together: through a tunnel all visitors have the same address.
+        ``client`` is the address of the visitor. Each one has its own limit, and there is one for
+        all together. Whoever is logged in already is not affected.
         """
-        if waiting := self._waiting():
+        visitor = client_group(client)
+        if waiting := self._waiting(visitor):
             return None, waiting
         if not self._checking.acquire(timeout=5):  # one at a time, because of the memory
             return None, BUSY
         try:
-            if waiting := self._waiting():
+            if waiting := self._waiting(visitor):
                 return None, waiting
             version = self.password.version()
             if version is None or not self.password.is_right(password):
-                self._count_failure()
-                return None, self._waiting() or WRONG
-            self._failures, self._wait_until = 0, None
+                self._count_failure(visitor)
+                return None, self._waiting(visitor) or WRONG
+            self._failures.pop(visitor, None)
         finally:
             self._checking.release()
         secret = secrets.token_urlsafe(32)
@@ -137,15 +153,27 @@ class Login:
         with self._lock:
             self._sessions.pop(_key(secret), None)
 
-    def _count_failure(self) -> None:
-        self._failures += 1
-        if self._failures >= FREE_TRIES:
-            wait = FIRST_WAIT * 2 ** min(self._failures - FREE_TRIES, 10)
-            self._wait_until = self._clock() + min(wait, LONGEST_WAIT)
+    def _count_failure(self, visitor: str) -> None:
+        now = self._clock()
+        # The limit for all keeps this short, too.
+        self._failures = {k: f for k, f in self._failures.items() if now - f.last < FORGET}
+        failures = self._failures.setdefault(visitor, _Failures(0, now))
+        failures.count += 1
+        failures.last = now
+        if failures.count >= FREE_TRIES:
+            wait = FIRST_WAIT * 2 ** min(failures.count - FREE_TRIES, 10)
+            failures.wait_until = now + min(wait, LONGEST_WAIT)
+        self._all_failures.append(now)
 
-    def _waiting(self) -> str | None:
-        until = self._wait_until
-        if until is None or (left := until - self._clock()) <= timedelta(0):
+    def _waiting(self, visitor: str) -> str | None:
+        ends = []
+        failures = self._failures.get(visitor)
+        if failures and failures.wait_until:
+            ends.append(failures.wait_until)
+        if len(self._all_failures) == ALL_TRIES:
+            ends.append(self._all_failures[0] + ALL_PERIOD)
+        left = max(ends, default=self._clock()) - self._clock()
+        if left <= timedelta(0):
             return None
         minutes = -(-left // timedelta(minutes=1))
         return f"Too many wrong passwords. Try again in {minutes} min."
