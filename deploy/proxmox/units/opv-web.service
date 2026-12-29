@@ -1,0 +1,23 @@
+[Unit]
+Description=OnPremVault status page
+
+[Service]
+User=opv
+Group=opv
+UMask=0027
+EnvironmentFile=/etc/onpremvault/opv.env
+WorkingDirectory=/var/lib/onpremvault
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+# The page itself only reads the archive, but "Run now" starts a backup from here.
+ReadWritePaths=/data /var/lib/onpremvault
+ExecStart=/opt/onpremvault/current/venv/bin/opv web
+Restart=on-failure
+RestartSec=10
+# A backup that was started from the page continues when the page is restarted.
+KillMode=process
+
+[Install]
+WantedBy=multi-user.target

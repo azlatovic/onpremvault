@@ -1,0 +1,239 @@
+#!/bin/bash
+# The part of the installation inside the container. install.sh runs it as root; do not run it on
+# a Proxmox host. Running it again upgrades to the commit that is checked out in
+# /opt/onpremvault/repo. Settings, secrets and the archive in /data are never replaced or deleted.
+set -euo pipefail
+umask 022
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+readonly OWNER=850      # fixed, because the files in /data belong to this number
+readonly TUNNEL=851
+readonly APP=/opt/onpremvault
+readonly HOME_DIR=/var/lib/onpremvault
+readonly SECRETS=$HOME_DIR/secrets
+readonly SETTINGS=/etc/onpremvault/opv.env
+readonly IMPORT=/root/opv-import
+readonly TUNNEL_KEYS=/etc/ssh/opv_tunnel_keys
+
+fail() {
+    echo "ERROR: $*" >&2
+    exit 2
+}
+step() { echo "--- $*"; }
+
+timezone='' tenant='' client='' mailboxes='' sites='' archive=''
+while [ $# -gt 1 ]; do
+    case $1 in
+        --timezone) timezone=$2 ;;
+        --tenant-id) tenant=$2 ;;
+        --client-id) client=$2 ;;
+        --mailboxes) mailboxes=$2 ;;
+        --sites) sites=$2 ;;
+        --archive) archive=$2 ;;
+        *) fail "unknown option $1" ;;
+    esac
+    shift 2
+done
+[ $# -eq 0 ] || fail "unknown option $1"
+[ "$(id -u)" = 0 ] || fail "run this as root"
+! command -v pveversion >/dev/null || fail "this is a Proxmox host; run install.sh instead"
+[ -d "$APP/repo/.git" ] || fail "$APP/repo is missing; run install.sh on the Proxmox host"
+[ -e "$SETTINGS" ] || [ -n "$tenant" ] || fail "there are no settings yet; run install.sh"
+
+# Matches backups of the timer ('opv backup') and of the page ('python -m onpremvault backup').
+backup_is_running() {
+    pgrep -u opv -f "^$APP/.* (backup|reindex|gc)( |\$)" >/dev/null 2>&1
+}
+if backup_is_running; then
+    fail "opv is working on the archive; try again when it has ended"
+fi
+
+# --- system
+
+step "Packages"
+packages=(python3 python3-venv openssl openssh-server ca-certificates tzdata procps)
+if ! dpkg-query -W -f '${Status}\n' "${packages[@]}" 2>/dev/null |
+    awk '/ installed$/ { n++ } END { exit n != '${#packages[@]}' }'; then
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get -qq update
+    apt-get -qq -y -o Dpkg::Use-Pty=0 install --no-install-recommends "${packages[@]}"
+fi
+
+step "Time zone $timezone"
+[ -n "$timezone" ] && [ -f "/usr/share/zoneinfo/$timezone" ] || fail "unknown time zone '$timezone'"
+ln -sfn "/usr/share/zoneinfo/$timezone" /etc/localtime
+echo "$timezone" >/etc/timezone
+
+step "User and folders"
+getent group opv >/dev/null || groupadd --system --gid $OWNER opv
+getent passwd opv >/dev/null ||
+    useradd --system --uid $OWNER --gid opv --home-dir $HOME_DIR --no-create-home \
+        --shell /usr/sbin/nologin opv
+[ "$(id -u opv):$(id -g opv)" = $OWNER:$OWNER ] || fail "the user opv has the wrong number"
+install -d -o opv -g opv -m 0750 $HOME_DIR $HOME_DIR/index $HOME_DIR/state
+install -d -o opv -g opv -m 0700 $HOME_DIR/config $SECRETS
+install -d -m 0755 /etc/onpremvault
+
+# --- certificate and key; the key never leaves this folder and is never shown
+
+if [ -e $IMPORT/key.pem ]; then
+    step "Certificate: the one from --cert"
+    [ "$(openssl x509 -in $IMPORT/cert.pem -noout -pubkey)" = \
+        "$(openssl pkey -in $IMPORT/key.pem -pubout -passin pass:)" ] ||
+        fail "certificate and key do not belong together, or the key has a password"
+    install -o opv -g opv -m 0600 $IMPORT/key.pem $SECRETS/key.pem
+    install -o opv -g opv -m 0600 $IMPORT/cert.pem $SECRETS/cert.pem
+elif [ ! -e $SECRETS/key.pem ] || [ ! -e $SECRETS/cert.pem ]; then
+    step "Certificate: a new one for two years"
+    (
+        umask 077
+        openssl req -x509 -newkey rsa:3072 -noenc -sha256 -days 730 -subj "/CN=OnPremVault" \
+            -keyout $SECRETS/key.pem.new -out $SECRETS/cert.pem.new 2>/dev/null
+    )
+    chown opv:opv $SECRETS/key.pem.new $SECRETS/cert.pem.new
+    mv $SECRETS/key.pem.new $SECRETS/key.pem
+    mv $SECRETS/cert.pem.new $SECRETS/cert.pem
+fi
+
+# --- SSH: one user who can open the status page and nothing else
+
+if [ -e $IMPORT/tunnel.pub ]; then
+    step "Access to the status page by SSH"
+    ssh-keygen -l -f $IMPORT/tunnel.pub >/dev/null || fail "--ssh-key is not a public SSH key"
+    install -m 0644 $IMPORT/tunnel.pub $TUNNEL_KEYS
+    getent passwd tunnel >/dev/null ||
+        useradd --system --uid $TUNNEL --user-group --home-dir /nonexistent --no-create-home \
+            --shell /usr/sbin/nologin --password '*' tunnel
+    cat >/etc/ssh/sshd_config.d/onpremvault.conf <<SSHD
+# Written by setup.sh
+Match User tunnel
+    AuthenticationMethods publickey
+    AuthorizedKeysFile $TUNNEL_KEYS
+    AllowTcpForwarding local
+    PermitOpen 127.0.0.1:8080 localhost:8080
+    AllowStreamLocalForwarding no
+    AllowAgentForwarding no
+    X11Forwarding no
+    PermitTunnel no
+    PermitTTY no
+    ForceCommand /usr/sbin/nologin
+SSHD
+    mkdir -p /run/sshd
+    sshd -t
+    systemctl enable --quiet ssh.service
+    systemctl restart ssh.service
+fi
+rm -rf $IMPORT
+
+# --- settings; only the first time
+
+if [ ! -e $SETTINGS ]; then
+    step "Settings"
+    features=mail,calendar,contacts,users,sharepoint
+    if [ "$sites" = none ]; then
+        features=mail,calendar,contacts,users sites=''
+    fi
+    cat >$SETTINGS.new <<SETTINGS
+# Settings of OnPremVault; all of them are explained in .env.example in $APP/repo.
+# After a change: systemctl restart opv-web
+OPV_TENANT_ID="$tenant"
+OPV_CLIENT_ID="$client"
+OPV_CERT_FILE="$SECRETS/cert.pem"
+OPV_KEY_FILE="$SECRETS/key.pem"
+OPV_FEATURES="$features"
+OPV_MAILBOXES="$mailboxes"
+OPV_MAILBOX_EXCLUDE=""
+OPV_SITES="$sites"
+OPV_SITE_EXCLUDE=""
+OPV_DATA_DIR="/data"
+OPV_INDEX_DIR="$HOME_DIR/index"
+OPV_STATE_DIR="$HOME_DIR/state"
+OPV_CONFIG_DIR="$HOME_DIR/config"
+OPV_SECRETS_DIR="$SECRETS"
+OPV_STATUS_MAX_AGE_HOURS="26"
+OPV_FREE_WARN="50G"
+OPV_FREE_MIN="10G"
+SETTINGS
+    chown root:opv $SETTINGS.new
+    chmod 0640 $SETTINGS.new
+    mv $SETTINGS.new $SETTINGS
+fi
+
+# --- program: every version has its own folder, 'current' points to one of them
+
+commit=$(git -C $APP/repo rev-parse --short=12 HEAD)
+new=$APP/versions/$commit
+old=$(readlink $APP/current || true)
+if [ ! -e "$new/.complete" ]; then
+    step "Program, version $commit"
+    rm -rf "$new"
+    mkdir -p "$new/source"
+    git -C $APP/repo archive HEAD | tar -x -C "$new/source"
+    python3 -m venv "$new/venv"
+    "$new/venv/bin/python" -m pip install --quiet --disable-pip-version-check "$new/source[web]"
+    touch "$new/.complete"
+fi
+# Does it start at all? Until here, the old version is still in use.
+runuser -u opv -- "$new/venv/bin/opv" --version >/dev/null
+runuser -u opv -- "$new/venv/bin/python" -c 'import onpremvault.web.command, onpremvault.notify.command'
+
+switch_to() { # units and program always change together
+    install -m 0644 "$1"/source/deploy/proxmox/units/opv-* /etc/systemd/system/
+    install -m 0755 "$1/source/deploy/proxmox/opv" /usr/local/bin/opv
+    ln -sfn "$1" $APP/current.new
+    mv -T $APP/current.new $APP/current
+    systemctl daemon-reload
+}
+
+page_answers() {
+    for _ in $(seq 20); do
+        if python3 -c 'import urllib.request as u; u.urlopen("http://127.0.0.1:8080/login", timeout=3)' \
+            2>/dev/null; then return 0; fi
+        sleep 1
+    done
+    return 1
+}
+
+if backup_is_running; then
+    fail "a backup has started in the meantime; try again when it has ended"
+fi
+step "Services"
+switch_to "$new"
+systemctl enable --quiet opv-web.service
+systemctl restart opv-web.service
+if ! page_answers; then
+    journalctl -u opv-web.service -n 20 --no-pager >&2 || true
+    if [ -n "$old" ] && [ "$old" != "$new" ] && [ -e "$old/.complete" ]; then
+        switch_to "$old"
+        systemctl restart opv-web.service
+        fail "the status page of version $commit does not start; the previous version is back"
+    fi
+    fail "the status page does not start"
+fi
+
+# --- archive
+
+if ! grep -q '^OPV_ARCHIVE_ID=.' $SETTINGS; then
+    content=$(ls -A /data) || fail "cannot read /data"
+    if [ -z "$content" ]; then
+        step "New archive"
+        line=$(/usr/local/bin/opv init | grep '^OPV_ARCHIVE_ID=')
+        echo "$line" >>$SETTINGS
+    elif [ -n "$archive" ]; then
+        step "Existing archive: building the index"
+        # The ID is saved only after opv has accepted the archive with it.
+        OPV_ARCHIVE_ID=$archive /usr/local/bin/opv reindex
+        echo "OPV_ARCHIVE_ID=$archive" >>$SETTINGS
+    else
+        fail "/data is not empty; run install.sh again"
+    fi
+    systemctl restart opv-web.service
+fi
+systemctl enable --quiet --now opv-backup.timer opv-gc.timer opv-notify.timer
+
+# The newest three versions stay, so that an older --ref is a quick way back.
+find $APP/versions -mindepth 1 -maxdepth 1 -type d -printf '%T@ %p\n' | sort -rn | tail -n +4 |
+    while read -r _ folder; do
+        [ "$folder" = "$(readlink $APP/current)" ] || [ "$folder" = "$old" ] || rm -rf "$folder"
+    done
+step "Done"

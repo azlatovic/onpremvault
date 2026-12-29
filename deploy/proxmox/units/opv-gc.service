@@ -1,0 +1,17 @@
+[Unit]
+Description=OnPremVault report of unused content (deletes nothing)
+
+[Service]
+Type=oneshot
+User=opv
+Group=opv
+UMask=0027
+EnvironmentFile=/etc/onpremvault/opv.env
+WorkingDirectory=/var/lib/onpremvault
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/data /var/lib/onpremvault
+ExecStart=/opt/onpremvault/current/venv/bin/opv gc
+Nice=10

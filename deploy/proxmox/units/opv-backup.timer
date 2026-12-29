@@ -1,0 +1,11 @@
+[Unit]
+Description=OnPremVault: backup every night
+
+[Timer]
+# Local time of the container, which is that of the host.
+OnCalendar=*-*-* 01:30
+# After a night without power, one backup starts soon.
+Persistent=true
+
+[Install]
+WantedBy=timers.target
