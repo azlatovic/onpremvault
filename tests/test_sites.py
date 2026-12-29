@@ -8,7 +8,7 @@ import pytest
 from backup_tools import ALL, Setup, command_setup, grant, two_mailboxes
 from fake_graph import graph_error
 from fake_mailbox import FakeTenant
-from fake_sharepoint import HOST, FakeSharePoint, FakeSite
+from fake_sharepoint import HOST, FakeItem, FakeSharePoint, FakeSite
 from sharepoint_tools import SharePointSetup
 
 from onpremvault.cli import main
@@ -195,8 +195,8 @@ def test_backup_of_mail_and_sharepoint(
     assert main(["backup"]) == 0
     output = capsys.readouterr().out
     assert lines(output)["ana@example.com"] == ["1", "1,500", "1", "0", "0", "0"]
-    assert lines(output)["/sites/Prodaja"] == ["2", "12", "2", "0", "0", "1", "0", "0"]
-    assert "NOTE: 1 files are stored, but do not match the hash" in output
+    assert lines(output)["/sites/Prodaja"] == ["2", "12", "2", "0", "0", "1", "0", "0", "0"]
+    assert "NOTE: 1 new in 'not verified'" in output
     for private in ("Tajna", "Tajni", "Dokumenti"):
         assert private not in output + caplog.text
     settings = json.loads((command.data / ".system/config/settings.json").read_text())
@@ -205,6 +205,42 @@ def test_backup_of_mail_and_sharepoint(
     command.clock.advance(days=1)
     assert main(["backup"]) == 0
     assert lines(capsys.readouterr().out)["/sites/Prodaja"][2:5] == ["0", "0", "0"]
+
+
+def test_notes_only_for_new_items(
+    command: Setup,
+    sharepoint: FakeSharePoint,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("OPV_FEATURES", "sharepoint")
+    drive = sharepoint.site("/sites/Bilješke").drive("d9")
+
+    def back_up() -> tuple[list[str], list[str]]:
+        """Return the special columns of the site and the columns that a note explains."""
+        assert main(["backup"]) == 0
+        command.clock.advance(days=1)
+        output = capsys.readouterr().out
+        notes = [line.split("'")[1] for line in output.splitlines() if line.startswith("NOTE")]
+        return lines(output)["/sites/Bilješke"][5:8], notes
+
+    drive.file("doc", "a.docx", b"content")
+    assert back_up() == (["0", "0", "0"], ["not verified"])  # that of the other site
+    drive.put(FakeItem("nb", "Zapisi", drive.root, facets={"package": {"type": "oneNote"}}))
+    drive.file("one", "Dio.one", b"section", "nb", hash=None)
+    drive.file("toc", "Sadržaj.ONETOC2", b"contents", "nb", hash=None)
+    assert back_up() == (["0", "2", "1"], ["OneNote parts", "no content"])
+    assert back_up() == (["0", "2", "1"], [])
+    drive.edit("one", content=b"longer section", hash=None)  # known already
+    drive.edit("nb", name="Novi zapisi")
+    assert back_up() == (["0", "2", "1"], [])
+    drive.file("odd", "b.docx", b"content", hash=None)  # a document is never taken for a part
+    drive.file("bad", "c.one", b"announced", sent=b"something")
+    assert back_up() == (["2", "2", "1"], ["not verified"])
+    drive.edit("doc", content=b"new", sent=b"else")  # was fine until now
+    assert back_up() == (["3", "2", "1"], ["not verified"])
+    drive.delete("nb")
+    assert back_up() == (["3", "0", "0"], [])
 
 
 def test_only_sharepoint(

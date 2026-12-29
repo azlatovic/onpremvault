@@ -94,8 +94,11 @@ SharePoint alone, list the features in `OPV_FEATURES`, for example `sharepoint` 
 - Each download is checked with the hash that SharePoint reports. SharePoint is known to change
   some Office files by itself, so that their hash never matches. Such a file is downloaded twice,
   stored anyway and marked with `hash_verified: false`; the summary counts it as "not verified".
+- SharePoint reports no hash for the files of a OneNote notebook (`.one`, `.onetoc2`). They are
+  stored like all others and counted as "OneNote parts".
 - OneNote notebooks, shortcuts to other libraries and files that Microsoft marks as malware have no
   content to download. A small JSON file describes each of them ("no content" in the summary).
+  The summary explains these three columns only when a run finds new items of that sort.
 - Not backed up yet: SharePoint lists, versions from before the first backup, pages, permissions.
 
 Deleting a mail in Outlook moves it to Deleted Items, which is backed up like any other

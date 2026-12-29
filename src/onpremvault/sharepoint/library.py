@@ -365,13 +365,14 @@ class _Library:
                     "hash_graph": entry.hash,
                     "hash_computed": computed,
                 }
-                reason = "does not match" if entry.hash else "cannot be compared with"
-                log.warning(
-                    "%s: the content %s the hash that SharePoint reports; stored and marked as "
-                    "not verified",
-                    item.key,
-                    reason,
-                )
+                if entry.hash:
+                    log.warning(
+                        "%s: the content does not match the hash that SharePoint reports; stored "
+                        "and marked as not verified",
+                        item.key,
+                    )
+                else:
+                    log.info("%s: SharePoint reports no hash to compare it with", item.key)
             item = replace(
                 item,
                 source_version=entry.version,

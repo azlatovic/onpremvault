@@ -48,8 +48,12 @@ class ScopeSummary:
     added: int = 0
     changed: int = 0
     deleted: int = 0
-    unverified: int = 0  # current items whose content does not match the hash of the source
+    unverified: int = 0  # current items whose content the hash of the source did not confirm
+    unhashed: int = 0  # current items of a type for which the source never reports a hash
     placeholders: int = 0  # current items that only describe something without content
+    new_unverified: int = 0  # those that were not in this state before the run
+    new_unhashed: int = 0
+    new_placeholders: int = 0
 
 
 @dataclass(frozen=True)
@@ -287,7 +291,7 @@ class Run:
             self._before_end()
             self._disk.write_atomic(self._folder / RUN_FILE, [info.to_json()])
             # The run counts from here on.
-            changes = self._index.scope_changes()
+            changes = self._index.scope_changes() + self._index.scope_news()
             with self._index:
                 self._index.apply_changes(info, read_changes(self._folder, info))
                 self._index.check_count(info)

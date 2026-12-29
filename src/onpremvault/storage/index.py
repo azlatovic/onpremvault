@@ -13,6 +13,7 @@ from onpremvault.storage.errors import ArchiveError, DamagedFile
 from onpremvault.storage.format import (
     CONTENT_META,
     ENTRY_FIELDS,
+    HASHLESS_TYPES,
     PLACEHOLDER,
     Change,
     Entry,
@@ -27,6 +28,14 @@ _ENTRY_MARKS = ", ".join("?" for _ in ENTRY_FIELDS)
 _ENTRY_SCHEMA = ", ".join(
     f"{name} {'INTEGER' if name == 'size' else 'TEXT'} NOT NULL" for name in ENTRY_FIELDS
 )
+# What is special about an item: a counter of ScopeSummary, or NULL.
+_SPECIAL = f"""CASE
+    WHEN kind = '{PLACEHOLDER}' THEN 'placeholders'
+    WHEN json_extract(meta, '$.hash_verified') = 0 THEN
+        CASE WHEN json_extract(meta, '$.hash_graph') IS NULL
+            AND ({" OR ".join(f"lower(path) LIKE '%{end}'" for end in HASHLESS_TYPES)})
+        THEN 'unhashed' ELSE 'unverified' END
+    END"""
 _RUN_FIELDS = tuple(f.name for f in fields(RunInfo) if f.compare)
 
 # items      state of every item over time
@@ -269,12 +278,12 @@ class Index:
     def scope_totals(self) -> dict[str, dict[str, int]]:
         """Count the current items by scope, with their size and what is special about them."""
         rows = self._db.execute(
-            "SELECT scope, count(*), sum(size),"
-            " coalesce(sum(json_extract(meta, '$.hash_verified') = 0), 0), sum(kind = ?)"
-            " FROM items WHERE valid_to_run IS NULL GROUP BY scope",
-            (PLACEHOLDER,),
+            "SELECT scope, count(*), sum(size), sum(special IS 'unverified'),"
+            " sum(special IS 'unhashed'), sum(special IS 'placeholders')"
+            f" FROM (SELECT scope, size, {_SPECIAL} AS special FROM items"
+            " WHERE valid_to_run IS NULL) GROUP BY scope"
         )
-        names = ("items", "size", "unverified", "placeholders")
+        names = ("items", "size", "unverified", "unhashed", "placeholders")
         return {scope: dict(zip(names, totals, strict=True)) for scope, *totals in rows}
 
     # --- the run in progress
@@ -353,6 +362,19 @@ class Index:
             " UNION ALL SELECT scope, 'deleted', count(*) FROM items"
             " WHERE valid_to_run IS NULL AND key IN (SELECT key FROM temp.deletions)"
             " GROUP BY scope"
+        ).fetchall()
+
+    def scope_news(self) -> list[tuple[str, str, int]]:
+        """Count what became special in the run in progress, by scope and counter.
+
+        Must be called before the run is applied.
+        """
+        return self._db.execute(
+            "SELECT scope, 'new_' || special, count(*)"
+            f" FROM (SELECT key, scope, {_SPECIAL} AS special FROM temp.pending) p"
+            " WHERE special IS NOT NULL AND NOT EXISTS (SELECT 1 FROM items"
+            f" WHERE key = p.key AND valid_to_run IS NULL AND {_SPECIAL} IS p.special)"
+            " GROUP BY scope, special"
         ).fetchall()
 
     def new_counts(self) -> dict[str, int]:

@@ -119,7 +119,7 @@ def print_result(result: BackupResult) -> None:
             "Site",
             (
                 *("items", "bytes", "added", "changed", "deleted"),
-                *("not verified", "no content", "errors"),
+                *("not verified", "OneNote parts", "no content", "errors"),
             ),
             [
                 (
@@ -127,6 +127,7 @@ def print_result(result: BackupResult) -> None:
                     [
                         *_numbers(site.summary),
                         site.summary.unverified,
+                        site.summary.unhashed,
                         site.summary.placeholders,
                         site.errors,
                     ],
@@ -146,16 +147,21 @@ def print_result(result: BackupResult) -> None:
 
 
 def _explain(sites: list[SiteResult]) -> None:
-    """Say what the two special columns mean, if they are not all 0."""
-    if unverified := sum(site.summary.unverified for site in sites):
+    """Say what the special columns mean, only when this run found new items of that sort."""
+    if unverified := sum(site.summary.new_unverified for site in sites):
         print(
-            f"NOTE: {unverified} files are stored, but do not match the hash that SharePoint "
-            "reports (not verified)"
+            f"NOTE: {unverified} new in 'not verified': stored, but a hash from SharePoint could "
+            "not confirm the content"
         )
-    if placeholders := sum(site.summary.placeholders for site in sites):
+    if unhashed := sum(site.summary.new_unhashed for site in sites):
         print(
-            f"NOTE: {placeholders} items such as OneNote notebooks or shortcuts have no content "
-            "to download; only a description is stored (no content)"
+            f"NOTE: {unhashed} new in 'OneNote parts': files of OneNote notebooks. They are "
+            "stored like all others; SharePoint only reports no hash to compare them with"
+        )
+    if placeholders := sum(site.summary.new_placeholders for site in sites):
+        print(
+            f"NOTE: {placeholders} new in 'no content': items such as OneNote notebooks or "
+            "shortcuts have nothing to download; a description is stored"
         )
 
 
