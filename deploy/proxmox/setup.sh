@@ -22,7 +22,7 @@ fail() {
 }
 step() { echo "--- $*"; }
 
-timezone='' tenant='' client='' mailboxes='' sites='' archive=''
+timezone='' tenant='' client='' mailboxes='' sites='' web_allow='' archive=''
 while [ $# -gt 1 ]; do
     case $1 in
         --timezone) timezone=$2 ;;
@@ -30,6 +30,7 @@ while [ $# -gt 1 ]; do
         --client-id) client=$2 ;;
         --mailboxes) mailboxes=$2 ;;
         --sites) sites=$2 ;;
+        --web-allow) web_allow=$2 ;;
         --archive) archive=$2 ;;
         *) fail "unknown option $1" ;;
     esac
@@ -53,7 +54,7 @@ fi
 
 step "Packages"
 packages=(python3 python3-venv openssl openssh-server ca-certificates tzdata procps
-    unattended-upgrades)
+    iproute2 unattended-upgrades)
 if ! dpkg-query -W -f '${Status}\n' "${packages[@]}" 2>/dev/null |
     awk '/ installed$/ { n++ } END { exit n != '${#packages[@]}' }'; then
     export DEBIAN_FRONTEND=noninteractive
@@ -99,6 +100,25 @@ elif [ ! -e $SECRETS/key.pem ] || [ ! -e $SECRETS/cert.pem ]; then
     chown opv:opv $SECRETS/key.pem.new $SECRETS/cert.pem.new
     mv $SECRETS/key.pem.new $SECRETS/key.pem
     mv $SECRETS/cert.pem.new $SECRETS/cert.pem
+fi
+
+# The certificate of the status page has nothing to do with Microsoft 365. Files that exist are kept,
+# so they can be replaced: web-cert.pem (with the chain) and web-key.pem, then restart opv-web.
+if [ ! -e $SECRETS/web-key.pem ] || [ ! -e $SECRETS/web-cert.pem ]; then
+    step "Certificate of the status page: a new one for ten years"
+    names="DNS:$(hostname)"
+    for address in $(hostname -I); do names+=",IP:$address"; done
+    (
+        umask 077
+        openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc -sha256 -days 3650 \
+            -subj "/CN=$(hostname)" -addext "subjectAltName=$names" \
+            -addext "basicConstraints=critical,CA:FALSE" -addext "keyUsage=critical,digitalSignature" \
+            -addext "extendedKeyUsage=serverAuth" \
+            -keyout $SECRETS/web-key.pem.new -out $SECRETS/web-cert.pem.new 2>/dev/null
+    )
+    chown opv:opv $SECRETS/web-key.pem.new $SECRETS/web-cert.pem.new
+    mv $SECRETS/web-key.pem.new $SECRETS/web-key.pem
+    mv $SECRETS/web-cert.pem.new $SECRETS/web-cert.pem
 fi
 
 # --- SSH: one user who can open the status page and nothing else; without a key, no SSH at all
@@ -156,9 +176,44 @@ OPV_STATE_DIR="$HOME_DIR/state"
 OPV_CONFIG_DIR="$HOME_DIR/config"
 OPV_SECRETS_DIR="$SECRETS"
 OPV_STATUS_MAX_AGE_HOURS="26"
+OPV_WEB_HOST="0.0.0.0"
+OPV_WEB_PORT="8443"
+OPV_WEB_CERT_FILE="$SECRETS/web-cert.pem"
+OPV_WEB_KEY_FILE="$SECRETS/web-key.pem"
+OPV_WEB_HOSTS=""
 OPV_FREE_WARN="50G"
 OPV_FREE_MIN="10G"
 SETTINGS
+    chown root:opv $SETTINGS.new
+    chmod 0640 $SETTINGS.new
+    mv $SETTINGS.new $SETTINGS
+fi
+
+# Who may open the status page. This is the only setting that a later run changes, if it is given.
+if [ -n "$web_allow" ]; then
+    networks=$(python3 - "$web_allow" "$(ip -o -4 addr show scope global)" <<'PYTHON'
+import ipaddress
+import sys
+
+found = []
+for part in sys.argv[1].split(","):
+    if part == "own":
+        lines = [line.split() for line in sys.argv[2].splitlines()]
+        found += [ipaddress.ip_interface(line[line.index("inet") + 1]).network for line in lines]
+        if not lines:
+            sys.exit("ERROR: the container has no IPv4 address; name the networks in --web-allow")
+    elif part:
+        try:
+            found.append(ipaddress.ip_network(part))
+        except ValueError as error:
+            sys.exit(f"ERROR: --web-allow: {error}")
+print(",".join(dict.fromkeys(map(str, found))))
+PYTHON
+    )
+    [ -n "$networks" ] || fail "--web-allow contains no network"
+    step "The status page can be opened from $networks"
+    grep -v '^OPV_WEB_ALLOW=' $SETTINGS >$SETTINGS.new
+    echo "OPV_WEB_ALLOW=\"$networks\"" >>$SETTINGS.new
     chown root:opv $SETTINGS.new
     chmod 0640 $SETTINGS.new
     mv $SETTINGS.new $SETTINGS
@@ -190,10 +245,14 @@ switch_to() { # units and program always change together
     systemctl daemon-reload
 }
 
-page_answers() {
+page_answers() { # from this container, so the certificate is not checked
+    local port
+    # shellcheck source=/dev/null
+    port=$(. $SETTINGS && echo "${OPV_WEB_PORT:-8443}")
     for _ in $(seq 20); do
-        if python3 -c 'import urllib.request as u; u.urlopen("http://127.0.0.1:8080/login", timeout=3)' \
-            2>/dev/null; then return 0; fi
+        if python3 -c 'import ssl, sys, urllib.request as u
+u.urlopen(sys.argv[1], timeout=3, context=ssl._create_unverified_context())' \
+            "https://127.0.0.1:$port/login" 2>/dev/null; then return 0; fi
         sleep 1
     done
     return 1
@@ -233,6 +292,7 @@ if ! grep -q '^OPV_ARCHIVE_ID=.' $SETTINGS; then
         fail "/data is not empty; run install.sh again"
     fi
     systemctl restart opv-web.service
+    page_answers || fail "the status page does not start; see: journalctl -u opv-web"
 fi
 systemctl enable --quiet --now opv-backup.timer opv-gc.timer opv-notify.timer
 

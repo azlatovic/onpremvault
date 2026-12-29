@@ -52,7 +52,10 @@ case $1 in
             "test -e "*) [ -e "$dir/env" ] ;;
             "grep -q ^OPV_ARCHIVE_ID"*) grep -q ARCHIVE "$dir/env" 2>/dev/null ;;
             getent*) ;;
+            "grep -q ^OPV_WEB_ALLOW"*) grep -q WEB "$dir/env" 2>/dev/null ;;
             "hostname -I") echo "192.0.2.7 2001:db8::1" ;;
+            *OPV_WEB_PORT*) echo 8443 ;;
+            *OPV_WEB_ALLOW*) echo 192.0.2.0/24 ;;
             hostname) echo onpremvault ;;
             *fingerprint*) echo "sha1 Fingerprint=AA:BB:CC" ;;
             "cat "*cert.pem) echo "-----BEGIN CERTIFICATE-----" ;;
@@ -60,7 +63,7 @@ case $1 in
             "date +%Z") echo CET ;;
             *--version) echo "opv 1.0" ;;
             *setup.sh*) echo "exec ${*//$'\\n'/ }" >>"$LOG"; [ -z "$SETUP_FAILS" ] || exit 1
-                echo ARCHIVE >"$dir/env" ;;
+                echo "ARCHIVE WEB" >"$dir/env" ;;
             *) echo "exec ${*//$'\\n'/ }" >>"$LOG" ;;
         esac ;;
 esac""",
@@ -159,7 +162,7 @@ def test_new_installation(host: Host) -> None:
     assert log[4] == "start 105"
     assert log[-1].endswith(
         f"setup.sh --timezone Europe/Zagreb --tenant-id {ID} --client-id {ID} "
-        "--mailboxes all --sites all"
+        "--mailboxes all --sites all --web-allow own"
     )
     assert "Created: container 105 (onpremvault), address 192.0.2.7" in text
     for part in (
@@ -167,7 +170,7 @@ def test_new_installation(host: Host) -> None:
         "web-password",
         "Send test mail",
         "ADD it",
-        "--ssh-key",
+        "https://192.0.2.7:8443/",
         "time zone CET",
     ):
         assert part in text
@@ -182,7 +185,7 @@ def test_all_parameters(host: Host, tmp_path: Path) -> None:
         *("--storage", "local", "--disk", "32", "--memory", "4096", "--cores", "4", "--yes"),
         *("--ip", "192.0.2.10/24", "--gateway", "192.0.2.1", "--ssh-key", str(key)),
         *("--tenant-id", ID, "--client-id", ID, "--mailboxes", "a@example.com", "--sites", "none"),
-        *("--ref", "v1.2"),
+        *("--ref", "v1.2", "--web-allow", "192.0.2.0/24,2001:db8::/32"),
     )
     assert not any("download" in line for line in log)
     create = next(line for line in log if line.startswith("create"))
@@ -190,8 +193,11 @@ def test_all_parameters(host: Host, tmp_path: Path) -> None:
     assert "ip=192.0.2.10/24,gw=192.0.2.1 " in create and "--hostname backup-1" in create
     assert "--memory 4096" in create and "--cores 4" in create
     assert any(line.startswith("push") and "tunnel.pub" in line for line in log)
-    assert "ssh -N -L 8080:127.0.0.1:8080 tunnel@192.0.2.7" in text
-    assert log[-1].endswith("--mailboxes a@example.com --sites none")
+    assert "ssh -N -L 8443:127.0.0.1:8443 tunnel@192.0.2.7" in text
+    assert log[-1].endswith(
+        "--mailboxes a@example.com --sites none --web-allow 192.0.2.0/24,2001:db8::/32"
+    )
+    assert "WARNING" not in text
 
 
 def test_dry_run_changes_nothing(host: Host) -> None:
@@ -311,6 +317,11 @@ def test_data_disk_is_not_mounted(host: Host) -> None:
         (["--cert", "/etc/hosts"], "--cert needs --key"),
         (["--key", "/nope", "--cert", "/etc/hosts"], "cannot read /nope"),
         (["--nonsense", "1"], "unknown option"),
+        (["--web-allow", "192.0.2.7/24"], "the network is 192.0.2.0/24"),
+        (["--web-allow", "192.0.2.0/33"], "Not a network"),
+        (["--web-allow", "192.0.300.0/24"], "Not a network"),
+        (["--web-allow", "192.0.2.0/24,all"], "Not a network"),
+        (["--web-allow", '192.0.2.0/24"$(id)'], "Not a network"),
         (["--data"], "needs a value"),
         (["--data", "relative"], "full path"),
         (["--data", "/mnt/../etc"], "must be written as /etc"),
@@ -321,13 +332,67 @@ def test_wrong_options(host: Host, arguments: list[str], problem: str) -> None:
     assert problem in text and log == [] and not host.data.exists()
 
 
+# --- who may open the status page
+
+GIVEN = f"{ID}\n{ID}\n\n\n"  # the answers if --web-allow is given
+
+
+@pytest.mark.parametrize(
+    ("networks", "warned"),
+    [
+        ("own", False),
+        ("192.0.2.0/24", False),
+        ("192.0.2.7", False),
+        ("0.0.0.0/0", False),
+        ("198.51.100.0/24,192.0.2.0/29", False),
+        ("198.51.100.0/24", True),
+        ("192.0.2.8/29,198.51.100.0/24", True),
+        ("2001:db8::/32", True),
+    ],
+)
+def test_warning_with_dhcp(host: Host, networks: str, warned: bool) -> None:
+    """The address is known only after the start; the container is prepared only after a yes."""
+    text, log = host.install("--web-allow", networks, answers=f"{GIVEN}y\ny\n")
+    assert ("WARNING: the container's own address (192.0.2.7)" in text) is warned
+    assert log[-1].endswith(f"--web-allow {networks}")
+    if warned:
+        (host.containers / "105/env").unlink()
+        text, log = host.run("--web-allow", networks, answers=f"{GIVEN}y\nn\n", exit_code=2)
+        assert "choose other networks" in text
+        assert not any(line.startswith("exec") for line in log)
+
+
+def test_warning_with_a_fixed_address(host: Host) -> None:
+    fixed = ("--ip", "192.0.2.10/24", "--gateway", "192.0.2.1", "--web-allow", "198.51.100.0/24")
+    text, log = host.install(*fixed, answers=f"{GIVEN}\n", exit_code=2)
+    assert "(192.0.2.10)" in text and log == [] and not host.data.exists()
+    text, log = host.install(*fixed, "--dry-run")
+    assert "WARNING" in text and log == []
+    text, log = host.install(*fixed, "--yes")
+    assert text.count("WARNING") == 1 and "Created" in text
+
+
+def test_wrong_networks_are_asked_again(host: Host) -> None:
+    text, log = host.install(answers=f"{GIVEN}192.0.2.7/24\nx y\n192.0.2.0/24\ny\n")
+    assert "the network is 192.0.2.0/24" in text and log[-1].endswith("--web-allow 192.0.2.0/24")
+
+
+def test_networks_can_be_changed_later(host: Host) -> None:
+    host.install()
+    text, log = host.run("--web-allow", "192.0.2.0/25", answers="y\n")
+    assert log[-1].endswith("setup.sh --timezone Europe/Zagreb --web-allow 192.0.2.0/25")
+
+
+def test_wrong_networks_during_an_upgrade(host: Host) -> None:
+    host.install()
+    text, log = host.run("--web-allow", "192.0.2.7/24", answers="y\n", exit_code=2)
+    assert "the network is 192.0.2.0/24" in text and log == []
+
+
 def test_private_ssh_key_is_refused(host: Host, tmp_path: Path) -> None:
     key = tmp_path / "id"
     key.write_text("-----BEGIN OPENSSH PRIVATE KEY-----")
     assert "private key" in host.install("--ssh-key", str(key), exit_code=2)[0]
-    answers = f"{ID}\n{ID}\n\n\n{key}\ny\n"
-    text, log = host.install(answers=answers, exit_code=2)
-    assert "private key" in text and log == []
 
 
 def test_old_proxmox_and_no(host: Host) -> None:
@@ -374,7 +439,7 @@ def test_effective_ssh_settings(tmp_path: Path) -> None:
     assert effective("tunnel") >= {
         "authenticationmethods publickey",
         "allowtcpforwarding local",
-        "permitopen 127.0.0.1:8080 localhost:8080",
+        "permitopen 127.0.0.1:8443 localhost:8443",
         "permittty no",
         "forcecommand /usr/sbin/nologin",
     }

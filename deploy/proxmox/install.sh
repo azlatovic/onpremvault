@@ -39,7 +39,11 @@ OnPremVault:
   --client-id ID       app registration                 (asked for)
   --mailboxes LIST     all, or addresses with commas    (asked for)
   --sites LIST         all, none, or site addresses with commas    (asked for)
-  --ssh-key FILE       public SSH key that may open the status page (asked for)
+  --web-allow LIST     networks that may open the status page, with commas, such as 192.0.2.0/24;
+                       'own' is the network of the container (asked for, default: own).
+                       Can be used again later to change them
+  --ssh-key FILE       also allow an SSH tunnel to the status page with this public key
+                       (default: no SSH at all)
   --cert FILE --key FILE    use this certificate and key; default: create new ones in the container
 USAGE
 }
@@ -54,7 +58,7 @@ fail() {
 dry_run='' yes='' data='' ctid='' name=onpremvault storage=local-lvm disk=16
 template_storage=local bridge=vmbr0 ip=dhcp gateway='' memory=2048 cores=2
 ref=main repo=https://github.com/azlatovic/onpremvault.git
-tenant='' client='' mailboxes='' sites='' ssh_key='' cert='' key=''
+tenant='' client='' mailboxes='' sites='' web_allow='' ssh_key='' cert='' key=''
 only_new=() # options that make no sense for a container that exists
 
 while [ $# -gt 0 ]; do
@@ -90,6 +94,7 @@ while [ $# -gt 0 ]; do
         --client-id) client=$value ;;
         --mailboxes) mailboxes=$value ;;
         --sites) sites=$value ;;
+        --web-allow) web_allow=$value ;;
         --ssh-key) ssh_key=$value ;;
         --cert) cert=$value ;;
         --key) key=$value ;;
@@ -104,6 +109,46 @@ readonly GUID='^[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}$'
 readonly LIST='^[A-Za-z0-9@._:/%+,~-]+$'  # nothing that a shell or systemd could interpret
 
 matches() { [[ $1 =~ $2 ]]; }
+
+to_number() { # an IPv4 address as a number
+    local a b c d
+    IFS=. read -r a b c d <<<"$1"
+    echo $(((a << 24) + (b << 16) + (c << 8) + d))
+}
+
+contains_address() { # contains_address NETWORK ADDRESS, both IPv4
+    local bits=32 mask
+    [[ $1 != */* ]] || bits=${1#*/}
+    mask=$(((0xFFFFFFFF << (32 - bits)) & 0xFFFFFFFF))
+    [ $(($(to_number "${1%/*}") & mask)) = $(($(to_number "$2") & mask)) ]
+}
+
+check_networks() { # a comma list of IPv4 or IPv6 networks, or 'own'; setup.sh checks IPv6 fully
+    local part byte='(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])' networks
+    IFS=, read -r -a networks <<<"$1"
+    [ ${#networks[@]} -gt 0 ] || return 1
+    for part in "${networks[@]}"; do
+        if [ "$part" = own ] || matches "$part" '^[0-9A-Fa-f]*:[0-9A-Fa-f:]*(/[0-9]{1,3})?$'; then
+            continue
+        fi
+        if ! matches "$part" "^$byte(\\.$byte){3}(/(3[0-2]|[12]?[0-9]))?\$"; then
+            echo "Not a network such as 192.0.2.0/24: $part" >&2
+            return 1
+        fi
+        if ! contains_address "${part%/*}/32" "$(network_start "$part")"; then
+            echo "$part is an address inside a network; the network is" \
+                "$(network_start "$part")/${part#*/}" >&2
+            return 1
+        fi
+    done
+}
+
+network_start() { # the first address of an IPv4 network
+    local bits=32 start
+    [[ $1 != */* ]] || bits=${1#*/}
+    start=$(($(to_number "${1%/*}") & (0xFFFFFFFF << (32 - bits)) & 0xFFFFFFFF))
+    echo "$((start >> 24)).$((start >> 16 & 255)).$((start >> 8 & 255)).$((start & 255))"
+}
 matches "$disk$memory$cores" '^[0-9]+$' || fail "--disk, --memory and --cores need numbers"
 [ -z "$ctid" ] || matches "$ctid" '^[1-9][0-9]{2,8}$' || fail "--ctid needs a number from 100"
 matches "$name" '^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$' || fail "--hostname is not valid"
@@ -120,6 +165,7 @@ fi
 [ -z "$client" ] || matches "$client" "$GUID" || fail "--client-id is not an ID"
 [ -z "$mailboxes" ] || matches "$mailboxes" "$LIST" || fail "--mailboxes contains strange characters"
 [ -z "$sites" ] || matches "$sites" "$LIST" || fail "--sites contains strange characters"
+[ -z "$web_allow" ] || check_networks "$web_allow" || fail "--web-allow is not valid"
 [ -n "$cert" ] && [ -z "$key" ] && fail "--cert needs --key"
 [ -n "$key" ] && [ -z "$cert" ] && fail "--key needs --cert"
 for file in "$cert" "$key" "$ssh_key"; do
@@ -218,11 +264,11 @@ nearest=$data
 
 # Is this the first time, or did an earlier installation stop halfway?
 settings=/etc/onpremvault/opv.env
-configured='' archive_known=''
+configured='' archive_known='' web_known=''
 if [ -n "$exists" ]; then
     if [ "$(pct status "$ctid")" != "status: running" ]; then
         if [ -n "$dry_run" ]; then
-            configured=1 archive_known=1
+            configured=1 archive_known=1 web_known=1
             echo "Container $ctid is not running; --dry-run assumes a complete installation."
         else
             pct start "$ctid"
@@ -230,6 +276,7 @@ if [ -n "$exists" ]; then
     fi
     if look_inside test -e "$settings"; then configured=1; fi
     if look_inside grep -q '^OPV_ARCHIVE_ID=.' "$settings"; then archive_known=1; fi
+    if look_inside grep -q '^OPV_WEB_ALLOW=.' "$settings"; then web_known=1; fi
 fi
 
 prepare_folder='' archive=''
@@ -297,11 +344,42 @@ if [ -z "$configured" ]; then
     ask client "Client ID of the app registration" "$GUID"
     ask mailboxes "Mailboxes: all, or addresses with commas" "$LIST" all
     ask sites "SharePoint sites: all, none, or addresses with commas" "$LIST" all
-    if [ -z "$ssh_key" ] && [ -z "$dry_run" ]; then
-        read -r -p "File with your PUBLIC SSH key for the status page (empty: later): " ssh_key || true
-        [ -z "$ssh_key" ] || [ -r "$ssh_key" ] || fail "cannot read $ssh_key"
-        [ -z "$ssh_key" ] || ! grep -q 'PRIVATE KEY' "$ssh_key" || fail "$ssh_key is a private key"
+fi
+if [ -z "$web_known" ]; then
+    given=$web_allow
+    while true; do
+        ask web_allow "Networks that may open the status page, such as 192.0.2.0/24; own = the \
+network of the container" '^[0-9A-Za-z:./,]+$' own
+        if check_networks "$web_allow"; then break; fi
+        [ -z "$given" ] || fail "--web-allow is not valid"
+        web_allow=''
+    done
+fi
+
+# Not an error: the page can be meant for other networks only.
+warn_if_outside() { # warn_if_outside ADDRESS...
+    local network address networks
+    IFS=, read -r -a networks <<<"$web_allow"
+    for network in "${networks[@]}"; do
+        [ "$network" != own ] || return 0
+        [[ $network != *:* ]] || continue
+        for address in "$@"; do
+            if contains_address "$network" "$address"; then return 0; fi
+        done
+    done
+    echo
+    echo "WARNING: the container's own address ($*) is not in the allowed networks: $web_allow"
+    echo "         Computers in the same network as the container cannot open the status page."
+    if [ -z "$yes" ] && [ -z "$dry_run" ]; then
+        read -r -p "Continue anyway? [y/N] " answer || answer=''
+        [ "$answer" = y ] || [ "$answer" = Y ] || fail "choose other networks with --web-allow"
     fi
+}
+if [ -n "$web_allow" ] && [ -z "$exists" ] && [ "$ip" != dhcp ]; then
+    warn_if_outside "${ip%/*}"
+fi
+if [ -n "$web_allow" ]; then
+    echo "The status page can be opened from: $web_allow"
 fi
 if [ -n "$archive" ] && [ -z "$dry_run" ]; then
     echo "$data already contains an archive. It will be used for new backups; nothing is deleted."
@@ -350,6 +428,15 @@ if [ -z "$dry_run" ]; then
     done >/dev/null
 fi
 
+# With DHCP, the address is known only now.
+if [ -n "$web_allow" ] && [ -z "$dry_run" ] && { [ -n "$exists" ] || [ "$ip" = dhcp ]; }; then
+    addresses=()
+    for each in $(look_inside hostname -I); do
+        [[ $each == *:* ]] || addresses+=("$each")
+    done
+    [ ${#addresses[@]} -eq 0 ] || warn_if_outside "${addresses[@]}"
+fi
+
 # --- the container part
 
 inside sh -c 'command -v git >/dev/null || { apt-get -qq update && \
@@ -383,6 +470,7 @@ if [ -z "$configured" ]; then
     arguments+=(--tenant-id "$tenant" --client-id "$client")
     arguments+=(--mailboxes "$mailboxes" --sites "$sites")
 fi
+[ -z "$web_allow" ] || arguments+=(--web-allow "$web_allow")
 [ -z "$archive" ] || arguments+=(--archive "$archive")
 inside bash /opt/onpremvault/repo/deploy/proxmox/setup.sh "${arguments[@]}"
 
@@ -397,17 +485,29 @@ address=$(look_inside hostname -I | awk '{ print $1 }')
 thumbprint=$(look_inside openssl x509 -in /var/lib/onpremvault/secrets/cert.pem \
     -noout -fingerprint -sha1 | sed 's/.*=//; s/://g')
 opv="pct exec $ctid -- /usr/local/bin/opv"
+# shellcheck disable=SC2016  # for the shell in the container
+port=$(look_inside sh -c '. /etc/onpremvault/opv.env; echo "${OPV_WEB_PORT:-8443}"')
+# shellcheck disable=SC2016
+allowed=$(look_inside sh -c '. /etc/onpremvault/opv.env; echo "$OPV_WEB_ALLOW"')
+page_print=$(look_inside openssl x509 -in /var/lib/onpremvault/secrets/web-cert.pem \
+    -noout -fingerprint -sha256 | sed 's/.*=//')
 cat <<SUMMARY
 
 ================================================================
 $([ -n "$exists" ] && echo "Upgraded" || echo "Created"): container $ctid ($(look_inside hostname)), address ${address:-unknown}
 Version: $(look_inside /usr/local/bin/opv --version), $ref
 
+Status page: https://${address:-ADDRESS}:$port/
+  Allowed networks    $allowed
+  Its certificate     signed by itself, so the browser warns the first time. Compare (SHA-256):
+                      $page_print
+
 Where things are
   Archive             $data on this host, /data in the container
                       NOT part of Proxmox backups of the container
   Settings            $settings
-  Key, certificate    /var/lib/onpremvault/secrets
+  Keys, certificates  /var/lib/onpremvault/secrets
+                      cert.pem, key.pem: Microsoft 365; web-cert.pem, web-key.pem: status page
   Index, history      /var/lib/onpremvault
   Program             /opt/onpremvault
 
@@ -429,15 +529,14 @@ $(look_inside cat /var/lib/onpremvault/secrets/cert.pem)
 
 2. Check the connection:           $opv check
 3. Set the password for the page:  $opv web-password
-4. Open the status page from your computer:
-$(if look_inside test -s /etc/ssh/opv_tunnel_keys; then
-        echo "     ssh -N -L 8080:127.0.0.1:8080 tunnel@${address:-ADDRESS}"
-        echo "   and then http://localhost:8080"
-    else
-        echo "     first run this script again with --ssh-key FILE"
-    fi)
+4. Open the status page:           https://${address:-ADDRESS}:$port/
 5. On the page: Settings > mail server > Save > "Send test mail"
 6. Press "Run now" for the first backup, or wait for the night
 SUMMARY
+fi
+if look_inside test -s /etc/ssh/opv_tunnel_keys; then
+    echo
+    echo "SSH tunnel: ssh -N -L 8443:127.0.0.1:8443 tunnel@${address:-ADDRESS}"
+    echo "            and then https://localhost:8443/"
 fi
 echo "================================================================"

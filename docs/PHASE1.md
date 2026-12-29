@@ -112,7 +112,7 @@ only their path; deleted files and folders are recorded as deleted.
   button to run or stop a backup. Optional extra `web` (Starlette, uvicorn, Jinja2)
 - Every attempt of `opv backup` is recorded in a local SQLite file outside `/data`; a copy goes to
   `.system/history/` (newest 7). `--recover` (later) restores it; no backup ever needs it
-- Loopback only; counts only, no names of items
+- Counts only, no names of items
 - `deploy/systemd-user/`: hourly backup with a systemd user timer, installed from a given commit
 
 **Accept:** every attempt is visible, also failed ones; a stopped backup continues in the next one;
@@ -123,8 +123,10 @@ the page never writes to the archive.
 - `deploy/proxmox/`: `install.sh` on the host creates an unprivileged Debian 13 container (LXC) with
   the data folder as a bind mount; `setup.sh` inside installs and upgrades. Nightly backup, weekly
   `opv gc` (report only), `opv notify` every 10 minutes, `opv web`
-- Login for the status page: one local administrator, `opv web-password`, scrypt hash. Still loopback
-  only; access through an SSH tunnel. TOTP comes with the admin UI
+- Login for the status page: one local administrator, `opv web-password`, scrypt hash. TOTP comes
+  with the admin UI
+- The status page for the LAN: HTTPS with its own certificate, only from allowed networks
+  (`OPV_WEB_ALLOW`), known host names, login limits per address. An SSH tunnel is optional
 - Mails about problems, one per problem; the mail server is set on the settings page
 
 **Accept (on a test server):** dry run, installation, first backup, test mail, one provoked failure

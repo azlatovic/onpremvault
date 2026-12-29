@@ -342,7 +342,7 @@ Razvoj ide u četiri faze. Svaka završava uvjetom koji mora biti ispunjen prije
    - quickXorHash za SharePoint, SHA-256 hash svake spremljene stavke u indeksu.
    - Kalendar i kontakti uz JSON i kao `.ics`/`.vcf`.
    - *Uvjet:* tjedan dana uspješnog rada na testnom tenantu i jednom stvarnom klijentu.
-   - Statusna stranica `opv web` (samo lokalno, prijava jednim lokalnim računom): stanje po mailboxu i siteu, povijest s grafikonima, pokretanje i zaustavljanje backupa. Starlette umjesto FastAPI-ja; za fazu 2 odlučuje se ponovno.
+   - Statusna stranica `opv web` (lokalno, ili iz dopuštenih mreža preko HTTPS-a; prijava jednim lokalnim računom): stanje po mailboxu i siteu, povijest s grafikonima, pokretanje i zaustavljanje backupa. Starlette umjesto FastAPI-ja; za fazu 2 odlučuje se ponovno.
    - M6-lite: instalacijska skripta za Proxmox (`deploy/proxmox/`), mail obavijesti (jedan mail po problemu) i stranica s postavkama mail servera.
 2. **Faza 2: Admin sučelje**
    - Prijava s TOTP-om, postavke, generiranje certifikata.

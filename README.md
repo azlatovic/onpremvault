@@ -46,9 +46,13 @@ git clone https://github.com/azlatovic/onpremvault.git && cd onpremvault/deploy/
   `deploy/entra-setup.ps1`.
 - Backup every night at 01:30, a report of unused content on Sundays (deletes nothing), and a check
   for problems every 10 minutes. To change a time: `systemctl edit opv-backup.timer` in the container.
-- The status page is reachable only through an SSH tunnel, with the key given in `--ssh-key`:
-  `ssh -N -L 8080:127.0.0.1:8080 tunnel@<address>`. That user can do nothing else, and nobody else can
-  log in by SSH; without a key, SSH is off. For a shell, use `pct enter <ID>` on the host.
+- The status page is at `https://<address>:8443/`, only for the networks in `--web-allow` (default: the
+  network of the container). Its certificate is signed by itself and valid for ten years, so the browser
+  warns the first time; the script shows the fingerprint to compare. To use your own, replace
+  `web-cert.pem` (with its chain) and `web-key.pem` in the secrets folder, owned by `opv`, and restart
+  `opv-web`. If the page is opened with another name than the host name, add it to `OPV_WEB_HOSTS`.
+- SSH is off. With `--ssh-key FILE`, one user can open a tunnel to the status page and do nothing else:
+  `ssh -N -L 8443:127.0.0.1:8443 tunnel@<address>`. For a shell, use `pct enter <ID>` on the host.
 - Security updates of Debian are installed every day. OnPremVault itself changes only when you run
   `install.sh` again.
 
@@ -162,10 +166,12 @@ needs a few more packages: `pip install -e ".[web]"`.
 - It never writes to the archive; only the `opv backup` that it starts does.
 - It shows names of mailboxes and sites and numbers, never subjects, senders or file names.
 - It needs a password, which is set with `opv web-password`. Only a hash is stored. A login ends after
-  12 hours, with a new password and when the page restarts. After five wrong passwords, everybody has
-  to wait for 1 to 15 minutes.
-- It listens only on this computer, because it is not encrypted. From another computer, use port
-  forwarding, for example with SSH or VS Code.
+  12 hours, with a new password and when the page restarts. After five wrong passwords, that address has
+  to wait for 1 to 15 minutes; after 20 within 15 minutes, all addresses have to.
+- Without a certificate it listens only on this computer. For other computers, set `OPV_WEB_HOST`
+  (`0.0.0.0` for all addresses), `OPV_WEB_CERT_FILE`, `OPV_WEB_KEY_FILE` and `OPV_WEB_ALLOW`, the networks
+  that may open it. It then uses only HTTPS, by default on port 8443. All other addresses are refused
+  before the login page. Behind a reverse proxy or NAT, every visitor has the address of that device.
 - A mailbox or site turns red after `OPV_STATUS_MAX_AGE_HOURS` (26) without a successful backup.
 
 `opv backup` records every attempt in `OPV_STATE_DIR` (`~/.local/state/onpremvault`), also those
