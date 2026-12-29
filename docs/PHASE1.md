@@ -130,6 +130,10 @@ the page never writes to the archive.
 **Accept (on a test server):** dry run, installation, first backup, test mail, one provoked failure
 with exactly one mail, upgrade by running the installer again, restart of the host.
 
+**Open, before the first real customer:** `pip` installs the dependencies from version ranges. Use a
+locked requirements file with hashes instead, so that every installation gets the same, checked
+packages.
+
 ## M6 — Running it
 
 - Config: one file in `/config` + environment variables; validation with clear errors.

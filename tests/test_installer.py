@@ -2,6 +2,7 @@
 
 import os
 import re
+import shutil
 import stat
 import subprocess
 from pathlib import Path
@@ -10,6 +11,7 @@ import pytest
 
 DEPLOY = Path(__file__).parents[1] / "deploy/proxmox"
 UNITS = DEPLOY / "units"
+SSHD = shutil.which("sshd", path="/usr/sbin:/usr/local/sbin:/sbin")
 ID = "11111111-2222-3333-4444-555555555555"
 TEMPLATE = "debian-13-standard_13.1-2_amd64.tar.zst"
 
@@ -345,6 +347,44 @@ def test_setup_refuses_a_proxmox_host(host: Host) -> None:
         timeout=10,
     )
     assert done.returncode == 2
+
+
+# --- SSH and updates
+
+
+@pytest.mark.skipif(not SSHD, reason="needs sshd")
+def test_effective_ssh_settings(tmp_path: Path) -> None:
+    key = tmp_path / "host_key"
+    subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", key], check=True)
+
+    def effective(user: str) -> set[str]:
+        command = [SSHD, "-T", "-f", DEPLOY / "sshd.conf", "-h", key]
+        command += ["-C", f"user={user},host=localhost,addr=127.0.0.1"]
+        done = subprocess.run(command, capture_output=True, text=True, timeout=10)
+        assert done.returncode == 0, done.stderr
+        return set(done.stdout.splitlines())
+
+    for user in ("root", "opv", "tunnel"):
+        assert effective(user) >= {
+            "passwordauthentication no",
+            "kbdinteractiveauthentication no",
+            "permitrootlogin no",
+            "allowusers tunnel",
+        }
+    assert effective("tunnel") >= {
+        "authenticationmethods publickey",
+        "allowtcpforwarding local",
+        "permitopen 127.0.0.1:8080 localhost:8080",
+        "permittty no",
+        "forcecommand /usr/sbin/nologin",
+    }
+
+
+def test_only_security_updates() -> None:
+    text = (DEPLOY / "apt-security.conf").read_text()
+    assert re.findall(r'"(origin=.*)"', text) == [
+        "origin=Debian,codename=${distro_codename}-security,label=Debian-Security"
+    ]
 
 
 # --- the units

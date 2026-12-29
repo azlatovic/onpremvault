@@ -13,7 +13,8 @@ readonly HOME_DIR=/var/lib/onpremvault
 readonly SECRETS=$HOME_DIR/secrets
 readonly SETTINGS=/etc/onpremvault/opv.env
 readonly IMPORT=/root/opv-import
-readonly TUNNEL_KEYS=/etc/ssh/opv_tunnel_keys
+readonly TUNNEL_KEYS=/etc/ssh/opv_tunnel_keys   # also in sshd.conf
+readonly FILES=$APP/repo/deploy/proxmox
 
 fail() {
     echo "ERROR: $*" >&2
@@ -51,13 +52,18 @@ fi
 # --- system
 
 step "Packages"
-packages=(python3 python3-venv openssl openssh-server ca-certificates tzdata procps)
+packages=(python3 python3-venv openssl openssh-server ca-certificates tzdata procps
+    unattended-upgrades)
 if ! dpkg-query -W -f '${Status}\n' "${packages[@]}" 2>/dev/null |
     awk '/ installed$/ { n++ } END { exit n != '${#packages[@]}' }'; then
     export DEBIAN_FRONTEND=noninteractive
     apt-get -qq update
     apt-get -qq -y -o Dpkg::Use-Pty=0 install --no-install-recommends "${packages[@]}"
 fi
+
+step "Security updates of Debian, every day"
+install -m 0644 "$FILES/apt-security.conf" /etc/apt/apt.conf.d/99onpremvault
+systemctl enable --quiet --now apt-daily.timer apt-daily-upgrade.timer
 
 step "Time zone $timezone"
 [ -n "$timezone" ] && [ -f "/usr/share/zoneinfo/$timezone" ] || fail "unknown time zone '$timezone'"
@@ -95,33 +101,32 @@ elif [ ! -e $SECRETS/key.pem ] || [ ! -e $SECRETS/cert.pem ]; then
     mv $SECRETS/cert.pem.new $SECRETS/cert.pem
 fi
 
-# --- SSH: one user who can open the status page and nothing else
+# --- SSH: one user who can open the status page and nothing else; without a key, no SSH at all
 
+step "SSH"
+install -m 0644 "$FILES/sshd.conf" /etc/ssh/sshd_config.d/00-onpremvault.conf
+mkdir -p /run/sshd
+effective=$(sshd -T -C user=root,host=localhost,addr=127.0.0.1) || fail "the SSH settings are not valid"
+for line in "passwordauthentication no" "kbdinteractiveauthentication no" "permitrootlogin no" \
+    "allowusers tunnel"; do
+    grep -qx "$line" <<<"$effective" || fail "another file in /etc/ssh prevents '$line'"
+done
+[ "$(grep -c '^allowusers ' <<<"$effective")" = 1 ] || fail "another file in /etc/ssh allows more users"
 if [ -e $IMPORT/tunnel.pub ]; then
-    step "Access to the status page by SSH"
     ssh-keygen -l -f $IMPORT/tunnel.pub >/dev/null || fail "--ssh-key is not a public SSH key"
-    install -m 0644 $IMPORT/tunnel.pub $TUNNEL_KEYS
     getent passwd tunnel >/dev/null ||
         useradd --system --uid $TUNNEL --user-group --home-dir /nonexistent --no-create-home \
             --shell /usr/sbin/nologin --password '*' tunnel
-    cat >/etc/ssh/sshd_config.d/onpremvault.conf <<SSHD
-# Written by setup.sh
-Match User tunnel
-    AuthenticationMethods publickey
-    AuthorizedKeysFile $TUNNEL_KEYS
-    AllowTcpForwarding local
-    PermitOpen 127.0.0.1:8080 localhost:8080
-    AllowStreamLocalForwarding no
-    AllowAgentForwarding no
-    X11Forwarding no
-    PermitTunnel no
-    PermitTTY no
-    ForceCommand /usr/sbin/nologin
-SSHD
-    mkdir -p /run/sshd
-    sshd -t
+    install -m 0644 $IMPORT/tunnel.pub $TUNNEL_KEYS
+fi
+# With the socket, systemd would start SSH on demand even if the service is off.
+systemctl disable --quiet --now ssh.socket 2>/dev/null || true
+if [ -s $TUNNEL_KEYS ]; then
     systemctl enable --quiet ssh.service
     systemctl restart ssh.service
+else
+    systemctl disable --quiet --now ssh.service
+    echo "SSH is off, because there is no key for the tunnel."
 fi
 rm -rf $IMPORT
 

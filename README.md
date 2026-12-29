@@ -47,7 +47,10 @@ git clone https://github.com/azlatovic/onpremvault.git && cd onpremvault/deploy/
 - Backup every night at 01:30, a report of unused content on Sundays (deletes nothing), and a check
   for problems every 10 minutes. To change a time: `systemctl edit opv-backup.timer` in the container.
 - The status page is reachable only through an SSH tunnel, with the key given in `--ssh-key`:
-  `ssh -N -L 8080:127.0.0.1:8080 tunnel@<address>`. That user can do nothing else.
+  `ssh -N -L 8080:127.0.0.1:8080 tunnel@<address>`. That user can do nothing else, and nobody else can
+  log in by SSH; without a key, SSH is off. For a shell, use `pct enter <ID>` on the host.
+- Security updates of Debian are installed every day. OnPremVault itself changes only when you run
+  `install.sh` again.
 
 Run `install.sh` again to upgrade, with `--ref` for another version. It refuses while a backup runs,
 and goes back to the previous version if the new status page does not start. Settings are in
