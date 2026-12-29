@@ -1,0 +1,16 @@
+{% extends "base.html" %}
+{% block title %}Log in{% endblock %}
+{% block main %}
+<section>
+{% if ready %}
+{% if problem %}<p class="status critical" role="alert">{{ problem }}</p>{% endif %}
+<form class="fields" method="post" action="/login">
+<label>Password <input type="password" name="password" autocomplete="current-password" required autofocus></label>
+<button>Log in</button>
+</form>
+{% else %}
+<p>There is no password for this page yet. Set one on the server, then reload this page:</p>
+<p><code>opv web-password</code></p>
+{% endif %}
+</section>
+{% endblock %}

@@ -1,5 +1,6 @@
 """The pages and the rules that protect them."""
 
+import logging
 import re
 import secrets
 import sqlite3
@@ -24,6 +25,9 @@ from onpremvault.history import Attempt, History
 from onpremvault.web import launcher as launch
 from onpremvault.web.charts import bar_chart, level_chart, number_text, size_text, slots
 from onpremvault.web.launcher import Launcher
+from onpremvault.web.login import Login, Password, Session
+
+log = logging.getLogger(__name__)
 
 PAGE = 50
 RANGES = (7, 30, 365)
@@ -73,6 +77,34 @@ class Protection:
         await app(scope, receive, send_with_headers)
 
 
+class Gate:
+    """Let nobody in without a session, except to the login page and its style sheet."""
+
+    OPEN = ("/login", "/static/style.css")
+
+    def __init__(self, app: ASGIApp, login: Login) -> None:
+        self._app = app
+        self._login = login
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        request = Request(scope)
+        secret = request.cookies.get(_cookie_name(request), "")
+        session = self._login.session(secret) if secret else None
+        scope["opv_session"] = session
+        app = self._app
+        if session is None and scope["path"] not in self.OPEN:
+            if scope["path"] == "/progress":
+                app = PlainTextResponse("Log in first.\n", 401)  # for our script
+            else:
+                app = RedirectResponse("/login", 303)
+        await app(scope, receive, send)
+
+
+def _cookie_name(request: Request) -> str:
+    """Cookies do not know ports, so two forwarded servers would overwrite each other's."""
+    return f"opv-session-{request.headers['host'].rpartition(':')[2].strip(']') or 'x'}"
+
+
 # Only names of this computer, with any port because of port forwarding.
 _LOCAL = re.compile(r"(localhost|127\.0\.0\.1|\[::1\])(:[0-9]{1,5})?")
 
@@ -82,13 +114,15 @@ def create_app(
     state: Path,
     max_age: timedelta,
     *,
+    secrets_dir: Path,
     clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     launcher: Launcher | None = None,
 ) -> ASGIApp:
     """Build the application. ``env`` is what a started backup gets."""
     history = History(state)
     launcher = launcher or Launcher(env, state, history)
-    pages = _Pages(history, launcher, state, max_age, clock)
+    login = Login(Password(secrets_dir), clock)
+    pages = _Pages(history, launcher, state, max_age, clock, login)
     app = Starlette(
         routes=[
             Route("/", pages.overview),
@@ -96,13 +130,16 @@ def create_app(
             Route("/runs/{id:int}", pages.run),
             Route("/system", pages.system),
             Route("/progress", pages.progress),
+            Route("/login", pages.login),
+            Route("/login", pages.log_in, methods=["POST"]),
+            Route("/logout", pages.log_out, methods=["POST"]),
             Route("/start", pages.start, methods=["POST"]),
             Route("/stop", pages.stop, methods=["POST"]),
             Mount("/static", StaticFiles(packages=[("onpremvault.web", "static")])),
         ],
         exception_handlers={sqlite3.Error: pages.unreadable},
     )
-    return Protection(app)
+    return Protection(Gate(app, login))
 
 
 class _Pages:
@@ -113,13 +150,14 @@ class _Pages:
         state: Path,
         max_age: timedelta,
         clock: Callable[[], datetime],
+        login: Login,
     ) -> None:
         self._history = history
         self._launcher = launcher
         self._state = state
         self._max_age = max_age
         self._clock = clock
-        self._token = secrets.token_urlsafe(32)
+        self._login = login
         self._templates = Environment(
             loader=PackageLoader("onpremvault.web"),
             autoescape=True,
@@ -149,6 +187,7 @@ class _Pages:
         first = self._history.attempts(limit=1, offset=max(0, self._history.count() - 1))
         reference = success or (first[0].started if first else None)
         return self._page(
+            request,
             "overview.html",
             statuses=self._history.statuses(now, self._max_age),
             last=attempts[0] if attempts else None,
@@ -183,6 +222,7 @@ class _Pages:
             values = [(run.started, getattr(run, name)) for run in runs]
             charts.append((title, bar_chart(title, slots(values, days, now, add=True))))
         return self._page(
+            request,
             "history.html",
             charts=charts,
             days=days,
@@ -196,8 +236,11 @@ class _Pages:
     def run(self, request: Request) -> Response:
         attempt = self._history.attempt(request.path_params["id"])
         if attempt is None:
-            return self._page("message.html", 404, title="Not found", text="There is no such run.")
+            return self._page(
+                request, "message.html", 404, title="Not found", text="There is no such run."
+            )
         return self._page(
+            request,
             "run.html",
             attempt=attempt,
             groups=self._groups(attempt),
@@ -219,6 +262,7 @@ class _Pages:
         sample = self._history.system()
         expires = sample.values.get("certificate_expires")
         return self._page(
+            request,
             "system.html",
             values=sample.values,
             times=sample.times,
@@ -233,12 +277,13 @@ class _Pages:
     def progress(self, request: Request) -> Response:
         """Return only the part of the overview that changes during a backup."""
         activity = self._activity()
-        response = self._page("progress.html", **activity)
+        response = self._page(request, "progress.html", **activity)
         response.headers["X-Active"] = "1" if activity["active"] else "0"
         return response
 
     async def unreadable(self, request: Request, error: Exception) -> Response:
         return self._page(
+            request,
             "message.html",
             500,
             title="The history cannot be read",
@@ -254,31 +299,77 @@ class _Pages:
         return await self._press(request, self._launcher.stop)
 
     async def _press(self, request: Request, action: Callable[[], str]) -> Response:
-        if not await self._is_ours(request):
-            return self._page(
-                "message.html",
-                403,
-                title="Not accepted",
-                text="This request did not come from this page, or the page was restarted since "
-                "you opened it. Go back to the overview and try again.",
-            )
+        if await self._form(request) is None:
+            return self._refused(request)
         notice = await run_in_threadpool(action)
         return RedirectResponse(f"/?notice={notice}", 303)
 
-    async def _is_ours(self, request: Request) -> bool:
-        """Check that a form of ours was sent, not one of another website."""
+    def _refused(self, request: Request) -> Response:
+        return self._page(
+            request,
+            "message.html",
+            403,
+            title="Not accepted",
+            text="This request did not come from this page, or you have logged in again since you "
+            "opened it. Go back to the overview and try again.",
+        )
+
+    async def _form(self, request: Request, *, with_token: bool = True) -> dict[str, str] | None:
+        """Return what a form of ours sent, or None if it was not one of ours."""
         if request.headers.get("origin") != f"http://{request.headers['host']}":
-            return False
+            return None
         body = b""
         async for chunk in request.stream():
             body += chunk
             if len(body) > MAX_FORM:
-                return False
+                return None
         try:
-            token = parse_qs(body.decode("ascii")).get("token", [""])[0]
+            found = parse_qs(body.decode("ascii"), keep_blank_values=True, max_num_fields=50)
         except ValueError:
-            return False
-        return secrets.compare_digest(token.encode(), self._token.encode())
+            return None
+        form = {name: values[0] for name, values in found.items()}
+        if with_token:
+            session: Session | None = request.scope["opv_session"]
+            token = form.get("token", "").encode()
+            if session is None or not secrets.compare_digest(token, session.token.encode()):
+                return None
+        return form
+
+    # --- login
+
+    def login(self, request: Request) -> Response:
+        if request.scope["opv_session"]:
+            return RedirectResponse("/", 303)
+        return self._login_page(request)
+
+    def _login_page(self, request: Request, status: int = 200, problem: str = "") -> Response:
+        ready = self._login.password.version() is not None
+        return self._page(request, "login.html", status, ready=ready, problem=problem)
+
+    async def log_in(self, request: Request) -> Response:
+        # There is no session yet, so no token; the Origin header shows that the form is ours.
+        form = await self._form(request, with_token=False)
+        if form is None:
+            return self._refused(request)
+        secret, problem = await run_in_threadpool(
+            self._login.try_password, form.get("password", "")
+        )
+        if secret is None:
+            log.warning("status page: login refused: %s", problem)
+            return self._login_page(request, 403, problem)
+        log.info("status page: logged in")
+        response = RedirectResponse("/", 303)
+        response.set_cookie(_cookie_name(request), secret, httponly=True, samesite="strict")
+        return response
+
+    async def log_out(self, request: Request) -> Response:
+        if await self._form(request) is None:
+            return self._refused(request)
+        name = _cookie_name(request)
+        self._login.end(request.cookies.get(name, ""))
+        response = RedirectResponse("/login", 303)
+        response.delete_cookie(name, httponly=True, samesite="strict")
+        return response
 
     # --- helpers
 
@@ -298,9 +389,17 @@ class _Pages:
         ]
         return [group for group in groups if group[1]]
 
-    def _page(self, template: str, status: int = 200, **values: Any) -> Response:  # noqa: ANN401
+    def _page(
+        self,
+        request: Request,
+        template: str,
+        status: int = 200,
+        **values: Any,  # noqa: ANN401
+    ) -> Response:
+        session: Session | None = request.scope["opv_session"]
         text = self._templates.get_template(template).render(
-            token=self._token,
+            token=session.token if session else "",
+            logged_in=session is not None,
             version=__version__,
             zone=f"{self._clock().astimezone():%Z}",
             **values,

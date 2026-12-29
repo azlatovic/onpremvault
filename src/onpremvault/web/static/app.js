@@ -6,6 +6,10 @@ const box = document.getElementById("progress");
 async function refresh() {
   try {
     const response = await fetch("/progress");
+    if (response.status === 401) {
+      window.location.replace("/login");
+      return;
+    }
     if (!response.ok) throw new Error(String(response.status));
     const active = response.headers.get("X-Active");
     if (active !== box.dataset.active) {

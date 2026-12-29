@@ -250,7 +250,7 @@ def load_web_config(env: Mapping[str, str]) -> WebConfig:
     if not local:
         problems.append(
             f"OPV_WEB_HOST must be a loopback address such as 127.0.0.1: {host}. The status page "
-            "has no login yet, so it must not be reachable from other computers."
+            "is not encrypted, so other computers must use a tunnel, for example of SSH."
         )
     port = number("OPV_WEB_PORT", 8080, 65535)
     hours = number("OPV_STATUS_MAX_AGE_HOURS", 26, 24 * 365)

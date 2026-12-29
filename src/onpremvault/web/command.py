@@ -9,6 +9,7 @@ from ipaddress import ip_address
 
 from onpremvault.commands import show_progress
 from onpremvault.config import ConfigError, load_web_config, state_folder
+from onpremvault.local import secrets_folder
 
 EXIT_OK = 0
 EXIT_FAILED = 2
@@ -26,6 +27,7 @@ def run_web(env: Mapping[str, str], port: int | None = None) -> int:
                 raise ConfigError(f"--port must be a number from 1 to 65535: {port}")
             config = replace(config, port=port)
         state = state_folder(env)
+        secrets = secrets_folder(env)
     except ConfigError as error:
         print(f"ERROR: {error}", file=sys.stderr)
         return EXIT_FAILED
@@ -55,7 +57,7 @@ def run_web(env: Mapping[str, str], port: int | None = None) -> int:
         logging.getLogger("uvicorn").setLevel(logging.WARNING)
         server = uvicorn.Server(
             uvicorn.Config(
-                create_app(env, state, config.max_age),
+                create_app(env, state, config.max_age, secrets_dir=secrets),
                 log_config=None,
                 access_log=False,
                 server_header=False,

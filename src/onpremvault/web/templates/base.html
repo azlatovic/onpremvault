@@ -13,12 +13,15 @@
 <body>
 <header><div>
 <strong>OnPremVault</strong>
+{% if logged_in %}
 <nav>
 {% set current = self.title() %}
 {{ tab("/", "Overview", current) }}
 {{ tab("/history", "History", current) }}
 {{ tab("/system", "System", current) }}
 </nav>
+<form class="logout" method="post" action="/logout"><input type="hidden" name="token" value="{{ token }}"><button>Log out</button></form>
+{% endif %}
 </div></header>
 <main>
 <h1>{{ self.title() }}</h1>

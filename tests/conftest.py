@@ -42,8 +42,10 @@ def any_disk(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.fixture(autouse=True)
 def own_history(monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory) -> None:
-    """Keep the tests away from the real history of backups."""
+    """Keep the tests away from the real history, settings and secrets."""
     monkeypatch.setenv("OPV_STATE_DIR", str(tmp_path_factory.mktemp("state")))
+    monkeypatch.setenv("OPV_CONFIG_DIR", str(tmp_path_factory.mktemp("config")))
+    monkeypatch.setenv("OPV_SECRETS_DIR", "")
 
 
 @pytest.fixture(autouse=True)

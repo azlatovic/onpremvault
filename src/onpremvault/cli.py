@@ -53,9 +53,15 @@ def build_parser() -> argparse.ArgumentParser:
         "web",
         help="show the status page on this computer",
         description="Show the history of backups in a browser, with a button to start one. "
-        "Listens only on this computer, because there is no login yet.",
+        "Listens only on this computer. The password is set with 'opv web-password'.",
     )
     web.add_argument("--port", type=int, help="port (default: OPV_WEB_PORT or 8080)")
+    commands.add_parser(
+        "web-password",
+        help="set the password for the status page",
+        description="Ask for a new password for the status page and store its hash in "
+        "OPV_SECRETS_DIR. Everybody who is logged in must log in again.",
+    )
     view = commands.add_parser(
         "view",
         help="build a folder with the archive's state at a date",
@@ -98,6 +104,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         from onpremvault.web.command import run_web  # needs the optional extra "web"
 
         return run_web(os.environ, args.port)
+    if args.command == "web-password":
+        from onpremvault.web.password_command import run_web_password
+
+        return run_web_password(os.environ)
     if args.command == "view":
         return run_view(os.environ, args.date, args.folder)
     if args.command == "reindex":
