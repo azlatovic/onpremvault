@@ -57,6 +57,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     web.add_argument("--port", type=int, help="port (default: OPV_WEB_PORT or 8080)")
     commands.add_parser(
+        "notify",
+        help="send a mail about new and solved problems",
+        description="Look for problems with backups, free space and the certificate, and send one "
+        "mail for each new or solved one. Meant to run every few minutes. The mail server is set "
+        "on the status page. Exit codes: 0 = fine, 1 = the mail could not be sent, 2 = error.",
+    )
+    commands.add_parser(
         "web-password",
         help="set the password for the status page",
         description="Ask for a new password for the status page and store its hash in "
@@ -104,6 +111,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         from onpremvault.web.command import run_web  # needs the optional extra "web"
 
         return run_web(os.environ, args.port)
+    if args.command == "notify":
+        from onpremvault.notify.command import run_notify
+
+        return run_notify(os.environ)
     if args.command == "web-password":
         from onpremvault.web.password_command import run_web_password
 

@@ -26,6 +26,7 @@ from onpremvault import __version__
 from onpremvault.history import Attempt, History
 from onpremvault.notify.settings import MailStore, SmtpSettings, parse_settings
 from onpremvault.notify.smtp import MailError, send
+from onpremvault.notify.state import load_state
 from onpremvault.web import launcher as launch
 from onpremvault.web.charts import bar_chart, level_chart, number_text, size_text, slots
 from onpremvault.web.launcher import Launcher
@@ -37,6 +38,7 @@ PAGE = 50
 RANGES = (7, 30, 365)
 MAX_FORM = 10_000
 MAX_PASSWORD = 500
+NOTIFY_LATE = timedelta(hours=1)
 CERTIFICATE_WARNING = timedelta(days=30)
 
 HEADERS = {
@@ -289,7 +291,23 @@ class _Pages:
             days=days,
             ranges=RANGES,
             state=self._state,
+            mails=self._mails(now),
         )
+
+    def _mails(self, now: datetime) -> tuple[str, str]:
+        """Describe whether mails about problems work: a level and a text."""
+        try:
+            if self._mail.load() is None:
+                return "warning", "Off"
+        except (OSError, ValueError) as error:
+            return "critical", str(error)
+        state = load_state(self._state)
+        checked = state.time("checked")
+        if checked is None or now - checked > NOTIFY_LATE:
+            return "critical", "Nothing looks for problems: 'opv notify' has not run for an hour"
+        if state.error:
+            return "critical", f"Not sent: {state.error}"
+        return "good", f"On, {len(state.sent)} open problem{'' if len(state.sent) == 1 else 's'}"
 
     def progress(self, request: Request) -> Response:
         """Return only the part of the overview that changes during a backup."""
