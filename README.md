@@ -18,11 +18,40 @@ OnPremVault:
 
 A worker container talks to Microsoft Graph with a certificate-based, read-only app
 registration and writes to a data disk mounted as `/data`. A small SQLite index on a local
-SSD speeds things up and can always be rebuilt from the data disk. An admin web UI
-follows in phase 2.
+SSD speeds things up and can always be rebuilt from the data disk. A status page shows how
+backups went; the full admin web UI follows in phase 2.
 
 See [`docs/concept-hr.md`](docs/concept-hr.md) (Croatian) for the full design and
 [`docs/PHASE1.md`](docs/PHASE1.md) for the current plan.
+
+## Installation on Proxmox
+
+For a first test server; needs Proxmox VE 8 or newer and a data disk that is mounted on the host.
+Read both scripts in [`deploy/proxmox/`](deploy/proxmox) first, because the first one runs as root
+on the host:
+
+```bash
+git clone https://github.com/azlatovic/onpremvault.git && cd onpremvault/deploy/proxmox
+./install.sh --dry-run --data /mnt/backup/onpremvault   # shows every step, changes nothing
+./install.sh --data /mnt/backup/onpremvault             # asks for the rest
+```
+
+- It creates one unprivileged Debian 13 container with the time zone of the host. ID, storage,
+  network, address and host name are options; see `--help`.
+- The data folder must be new, empty or an existing archive of the same container user. A folder with
+  content is never changed; an existing archive is used only after you confirm its ID.
+- **The data folder is not part of Proxmox backups of the container.** It needs a second copy.
+- The key is created inside the container and stays there (`/var/lib/onpremvault/secrets`). The script
+  shows the certificate, which you **add** to the app registration in Entra. For a new app, use
+  `deploy/entra-setup.ps1`.
+- Backup every night at 01:30, a report of unused content on Sundays (deletes nothing), and a check
+  for problems every 10 minutes. To change a time: `systemctl edit opv-backup.timer` in the container.
+- The status page is reachable only through an SSH tunnel, with the key given in `--ssh-key`:
+  `ssh -N -L 8080:127.0.0.1:8080 tunnel@<address>`. That user can do nothing else.
+
+Run `install.sh` again to upgrade, with `--ref` for another version. It refuses while a backup runs,
+and goes back to the previous version if the new status page does not start. Settings are in
+`/etc/onpremvault/opv.env`; `opv` in the container always uses them and its own user.
 
 ## Development
 
@@ -129,8 +158,11 @@ needs a few more packages: `pip install -e ".[web]"`.
 
 - It never writes to the archive; only the `opv backup` that it starts does.
 - It shows names of mailboxes and sites and numbers, never subjects, senders or file names.
-- It listens only on this computer, because there is no login yet. Any user of this computer can
-  open it and press the buttons. From another computer, use port forwarding, for example in VS Code.
+- It needs a password, which is set with `opv web-password`. Only a hash is stored. A login ends after
+  12 hours, with a new password and when the page restarts. After five wrong passwords, everybody has
+  to wait for 1 to 15 minutes.
+- It listens only on this computer, because it is not encrypted. From another computer, use port
+  forwarding, for example with SSH or VS Code.
 - A mailbox or site turns red after `OPV_STATUS_MAX_AGE_HOURS` (26) without a successful backup.
 
 `opv backup` records every attempt in `OPV_STATE_DIR` (`~/.local/state/onpremvault`), also those
@@ -141,6 +173,23 @@ backup brings back the totals of all runs; numbers per mailbox and site are in t
 All pages count like the summary of `opv backup`: an event or contact is one item, and its `.ics` or
 `.vcf` file counts only in the size.
 
+### Mails about problems
+
+The mail server is set on the page "Settings", which can also send a test mail. `opv notify` has to
+run every few minutes; the schedules below do that. It sends **one mail per problem**, not one per
+run, and another one when it is solved:
+
+- the last backup failed or was interrupted, or a mailbox or site had errors
+- a mailbox or site has no successful backup for `OPV_STATUS_MAX_AGE_HOURS`
+- less than `OPV_FREE_WARN` is free on the data disk
+- the certificate expires within 30 days
+
+Mails name mailboxes and sites, but no subjects, files or folders. The connection is always encrypted
+and the certificate of the mail server is checked. The password is stored in `OPV_SECRETS_DIR` and never
+shown; the other values are copied to `.system/config/smtp.json` by the next backup. Microsoft is phasing
+out passwords for sending through Microsoft 365, so another mail server is the better choice; it also
+works when Microsoft 365 does not. Nobody gets a mail if this whole server is down.
+
 ### Scheduled backups
 
 For systemd, without root. The installed copy is separate from this folder, so changes here do not
@@ -150,6 +199,7 @@ affect scheduled backups:
 deploy/systemd-user/install.sh          # install or update from main; or give a branch, tag, commit
 systemctl --user enable --now opv-backup.timer     # hourly
 systemctl --user enable --now opv-web.service      # the status page
+systemctl --user enable --now opv-notify.timer     # mails about problems
 sudo loginctl enable-linger "$USER"                # also run while nobody is logged in
 systemctl --user stop opv-backup.timer             # pause; "start" resumes
 ```
