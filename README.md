@@ -155,6 +155,7 @@ systemctl --user stop opv-backup.timer             # pause; "start" resumes
 ```
 
 Both read `.env` of this folder and then `~/.config/onpremvault/schedule.env`, whose settings win.
+Scheduled backups include SharePoint like any other backup, so `.env` needs `OPV_SITES`.
 
 `.env` is git-ignored and must never be committed. Keep the certificate's private key
 outside the repository and outside `/data`.

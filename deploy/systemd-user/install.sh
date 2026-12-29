@@ -50,8 +50,8 @@ done
 if [ ! -e "$settings" ]; then
     cat >"$settings" <<'SETTINGS'
 # Settings for scheduled backups and the status page. They win over those in .env.
-# SharePoint is left out until M5 is tested. Delete the next line to use the same as .env.
-OPV_FEATURES=mail,calendar,contacts,users
+# For example, to leave SharePoint out:
+#OPV_FEATURES=mail,calendar,contacts,users
 SETTINGS
     echo "Created $settings"
 fi
