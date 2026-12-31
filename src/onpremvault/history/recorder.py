@@ -17,8 +17,10 @@ from onpremvault.history.schema import (
     SCHEMA,
     SCHEMA_VERSION,
     SIGN_INS,
+    add_changes,
     history_file,
     missing_columns,
+    set_identity,
 )
 from onpremvault.history.texts import public_text
 from onpremvault.processes import process_identity
@@ -77,12 +79,22 @@ class Recorder:
                 self._db.close()
                 self._db = None
 
+    @property
+    def attempt(self) -> int | None:
+        """The ID of the attempt that ``begin`` recorded."""
+        return self._attempt
+
     # --- an attempt
 
     def begin(self, trigger: str) -> None:
         """Record that a backup starts, before anything else can fail."""
 
         def write(db: sqlite3.Connection) -> None:
+            for old, pid, process in db.execute(
+                "SELECT id, pid, process FROM attempts WHERE outcome IS NULL"
+            ).fetchall():
+                if process is None or process_identity(pid) != process:
+                    db.execute("UPDATE attempts SET outcome = 'interrupted' WHERE id = ?", (old,))
             pid = os.getpid()
             self._attempt = db.execute(
                 "INSERT INTO attempts (started, trigger, pid, process) VALUES (?, ?, ?, ?)",
@@ -324,6 +336,8 @@ class Recorder:
             with closing(sqlite3.connect(target)) as copy:
                 db.backup(copy)
                 copy.execute("PRAGMA journal_mode = DELETE")
+                with copy:  # its numbers will be behind if it is ever put back
+                    set_identity(copy)
 
         return self._write(write)
 
@@ -397,6 +411,7 @@ def _open(folder: Path) -> sqlite3.Connection:
             for table, name, kind in missing_columns(db):
                 db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
             db.execute(SIGN_INS)
+            add_changes(db)
     except BaseException:
         db.close()
         raise

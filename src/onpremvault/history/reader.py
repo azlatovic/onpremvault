@@ -10,15 +10,32 @@ from pathlib import Path
 from typing import Any
 
 from onpremvault.history.schema import (
+    CHANGES,
     SCHEMA,
     SCHEMA_VERSION,
     history_file,
+    lacks_changes,
     lacks_sign_ins,
     missing_columns,
 )
 from onpremvault.processes import process_identity
 
 FINISHED = ("ok", "problem")
+
+# How much one portion contains; an attempt is never split.
+PORTION = 200
+PORTION_PARTS = 5000
+PORTION_ROWS = 2000
+
+# What a copy gets. Process IDs mean nothing on another computer.
+SENT = (
+    *("id", "trigger", "exit_code", "outcome", "message", "run", "items", "size", "added"),
+    *("changed", "deleted", "errors", "cause"),
+)
+SAMPLE_FIELDS = (
+    *("time", "source", "free", "archive_size", "disk", "certificate_expires", "permissions"),
+)
+SIGN_IN_FIELDS = ("time", "source", "cause")
 
 
 @dataclass(frozen=True)
@@ -112,6 +129,15 @@ class Sample:
     times: dict[str, datetime] = field(default_factory=dict)
 
 
+@dataclass(frozen=True)
+class Cursor:
+    """How far a copy is: the last change, sample and sign-in that it has."""
+
+    change: int = 0
+    sample: int = 0
+    sign_in: int = 0
+
+
 class History:
     """Read access. A file that does not exist yet is an empty history."""
 
@@ -143,11 +169,83 @@ class History:
         """Return the attempt that is running now, if any."""
         with self._db() as db:
             rows = db.execute(
-                f"SELECT {_ATTEMPT} FROM attempts a WHERE outcome IS NULL ORDER BY started DESC"
+                f"SELECT {_ATTEMPT} FROM attempts a WHERE outcome IS NULL OR outcome = 'running'"
+                " ORDER BY started DESC"
             ).fetchall()
         found = [attempt for attempt in map(_attempt, rows) if attempt.outcome == "running"]
         # Two can overlap for a moment until the second one finds the lock; the first one counts.
         return found[-1] if found else None
+
+    def portion(self, cursor: "Cursor") -> dict[str, Any]:
+        """Return what is new or changed since ``cursor``, for a copy on another computer.
+
+        Attempts are complete, with their parts and messages, and in the order of their changes.
+        ``more`` says that the portion is not the last one.
+        """
+        with self._db() as db:
+            db.execute("BEGIN")  # one state for all queries
+            identity = db.execute("SELECT id FROM identity").fetchone()
+            rows = db.execute(
+                f"SELECT c.number, a.mailboxes, a.sites, {_ATTEMPT} FROM changes c"
+                " JOIN attempts a ON a.id = c.attempt WHERE c.number > ? ORDER BY c.number LIMIT ?",
+                (cursor.change, PORTION + 1),
+            )
+            attempts, count, more = [], 0, False
+            for number, mailboxes, sites, *row in rows:
+                if len(attempts) == PORTION or count > PORTION_PARTS:
+                    more = True
+                    break
+                attempt = _attempt(tuple(row))
+                parts = db.execute(
+                    f"SELECT {_PART} FROM results r WHERE attempt = ?", (attempt.id,)
+                ).fetchall()
+                messages = db.execute(
+                    "SELECT level, text FROM messages WHERE attempt = ? ORDER BY rowid",
+                    (attempt.id,),
+                ).fetchall()
+                count += len(parts) + len(messages)
+                values = {name: getattr(attempt, name) for name in SENT}
+                values |= {
+                    "number": number,
+                    "started": _text(attempt.started),
+                    "finished": _text(attempt.finished) if attempt.finished else None,
+                    "mailboxes": mailboxes,
+                    "sites": sites,
+                    "parts": [dict(zip(PART_FIELDS, part, strict=True)) for part in parts],
+                    "messages": [list(message) for message in messages],
+                }
+                attempts.append(values)
+            tables = {}
+            for table, after, names in (
+                ("samples", cursor.sample, SAMPLE_FIELDS),
+                ("sign_ins", cursor.sign_in, SIGN_IN_FIELDS),
+            ):
+                found = db.execute(
+                    f"SELECT rowid, {', '.join(names)} FROM {table} WHERE rowid > ?"
+                    " ORDER BY rowid LIMIT ?",
+                    (after, PORTION_ROWS + 1),
+                ).fetchall()
+                more = more or len(found) > PORTION_ROWS
+                tables[table] = [
+                    dict(zip(("row", *names), row, strict=True)) for row in found[:PORTION_ROWS]
+                ]
+            last = db.execute("SELECT coalesce(max(number), 0) FROM changes").fetchone()[0]
+            # These end without a change if their process is killed.
+            unfinished = [
+                _attempt(row)
+                for row in db.execute(
+                    f"SELECT {_ATTEMPT} FROM attempts a WHERE outcome IS NULL"
+                    " ORDER BY started DESC LIMIT 100"
+                )
+            ]
+        return {
+            "history": identity[0] if identity else "",
+            "last": last,
+            "more": more,
+            "attempts": attempts,
+            **tables,
+            "unfinished": [[attempt.id, attempt.outcome] for attempt in unfinished],
+        }
 
     def parts(self, attempt: int) -> list[Part]:
         with self._db() as db:
@@ -250,12 +348,16 @@ class History:
                         )
                     if lacks_sign_ins(db):
                         db.execute("CREATE TEMP TABLE sign_ins (time, source, cause)")
+                    if lacks_changes(db):
+                        db.execute("CREATE TEMP TABLE identity (id)")
+                        db.execute("CREATE TEMP TABLE changes (attempt, number)")
                     yield db
                     return
             if version != 0:  # 0: the first backup is creating the file right now
                 raise sqlite3.DatabaseError(f"it has version {version}, not {SCHEMA_VERSION}")
         with closing(sqlite3.connect(":memory:")) as db:
             db.executescript(SCHEMA)
+            db.executescript(";".join(CHANGES))
             yield db
 
 
@@ -267,6 +369,7 @@ _ATTEMPT = ", ".join(
     )
 )
 _PART = ", ".join(f"r.{name}" for name in Part.__dataclass_fields__)
+PART_FIELDS = tuple(Part.__dataclass_fields__)
 _PARTS = len(Part.__dataclass_fields__)
 
 

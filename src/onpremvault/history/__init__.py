@@ -5,6 +5,7 @@ The archive never depends on it. If it is lost, only statistics are lost.
 
 from onpremvault.history.reader import (
     Attempt,
+    Cursor,
     History,
     Message,
     Part,
@@ -18,6 +19,7 @@ from onpremvault.history.texts import public_text, reason
 
 __all__ = [
     "Attempt",
+    "Cursor",
     "History",
     "Message",
     "Part",
