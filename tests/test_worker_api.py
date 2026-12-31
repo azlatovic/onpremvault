@@ -6,8 +6,10 @@ import os
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Callable, Iterator, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
@@ -628,3 +630,16 @@ def test_wrong_worker_settings(
     for command in ("worker", "worker-token"):
         assert main([command]) == 2
         assert problem in capsys.readouterr().err
+
+
+def test_certificate_is_created_only_once(tmp_path: Path) -> None:
+    for n in range(10):
+        together = threading.Barrier(4)
+
+        def create(folder: Path = tmp_path / str(n), start: threading.Barrier = together) -> str:
+            start.wait(10)
+            return identity.fingerprint(identity.ensure_certificate(folder)[0])
+
+        with ThreadPoolExecutor(4) as pool:
+            found = [pool.submit(create) for _ in range(4)]
+            assert len({future.result() for future in found}) == 1
