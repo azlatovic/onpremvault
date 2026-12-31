@@ -163,6 +163,19 @@ folder and key; without a client ID there is no backup and no mail; the link wor
 creates an app, and keeps the certificates of one that exists; the client ID is entered on the page and
 the first backup runs; the first tenant is not affected.
 
+## OneDrive (after M7d)
+
+- Feature `onedrive`, off by default: `OPV_ONEDRIVES` (`all` or a list) and `OPV_ONEDRIVE_EXCLUDE`, also on
+  the page. Same library code as SharePoint; files in `onedrive/<address>/`
+- Permission `Sites.Read.All`. If Microsoft refuses it for all users, `opv check`, the backup and the
+  page ask for `Files.Read.All`, and the script adds it
+- `opv check` and the page name missing permissions; running the script again with `-ClientId` adds them
+- Sizes per user before turning it on (`opv onedrive-sizes`, or on the page)
+
+**Accept:** the sizes are shown while it is off; a chosen OneDrive is backed up, and a second run
+downloads nothing; changed, moved and deleted files as in M5; nothing is stored twice; a permission that
+is missing is named, and running the script again adds it.
+
 ## M6 — Running it
 
 - Config: one file in `/config` + environment variables; validation with clear errors.
@@ -178,8 +191,6 @@ the first backup runs; the first tenant is not affected.
 ## Later
 
 - To Do tasks as JSON (feature `todo`, off by default). Needs `Tasks.Read.All`.
-- OneDrive: a feature `onedrive`, off by default, for selected users. It can use the library code of
-  M5 and, by the documentation, the same permission.
 - After M5: optional feature `sizing` (off by default) with the command `opv estimate`,
   which estimates the backup size from Graph usage reports. Needs `Reports.Read.All`.
 

@@ -1,6 +1,6 @@
 # OnPremVault — project rules for Claude Code
 
-OnPremVault backs up a Microsoft 365 tenant (mailboxes, SharePoint) to the customer's
+OnPremVault backs up a Microsoft 365 tenant (mailboxes, SharePoint, OneDrive) to the customer's
 own disks, in open formats, via Microsoft Graph. One server per customer, typically Proxmox.
 Full concept (Croatian): `docs/concept-hr.md`. Current work plan: `docs/PHASE1.md`.
 

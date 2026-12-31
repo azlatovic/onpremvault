@@ -104,6 +104,8 @@ All of them are below `/v1/` and use JSON.
 | `POST check` | check sign-in and permissions now, at most once a minute |
 | `POST backup/start` | start `opv backup` |
 | `POST backup/stop` | end a backup that was started through the API, unless the schedule relies on it |
+| `GET onedrive/sizes` | the last measured size of every OneDrive, by address |
+| `POST onedrive/sizes` | measure them now in the background; only one at a time, and not again within a minute |
 | `GET certificate` | the public certificate for Entra ID, for the setup script |
 
 Answers: 400 or 422 for a wrong request, with reasons; 401 wrong token; 403 wrong address; 409 a
@@ -112,17 +114,18 @@ have changed in the meantime; 429 too often; 503 the
 archive cannot be used now.
 
 **There is no call** for keys or the token, names or content of archived items, paths, free commands,
-`gc`, `reindex`, `init`, the schedule, retention, or deleting anything. Names of mailboxes and sites
-do appear, as on today's status page. Subjects, senders, and names of files and folders do not.
+`gc`, `reindex`, `init`, the schedule, retention, or deleting anything. Names of mailboxes, sites
+and users with a OneDrive do appear, as on today's status page. Subjects, senders, and names of files and folders do not.
 
 ### Settings
 
 - Exactly these can be changed: client ID, features, mailboxes, excluded mailboxes, sites, excluded
-  sites. A request with any other name is refused as a whole.
+  sites, OneDrives, excluded OneDrives. An older worker does not know the last two; the page then does not
+  offer them. A request with any other name is refused as a whole.
 - Tenant ID and archive ID can be read but not changed. Folders, limits for free space, retention and
   the network settings of the worker are not part of the API at all.
 - The worker checks every value with the same rules as `opv backup`.
-- **It refuses a change after which nothing would be backed up:** no mailbox and no site, for example
+- **It refuses a change after which nothing would be backed up:** no mailbox, no site and no OneDrive, for example
   because of the features, or because every listed mailbox is also excluded.
 - A new client ID is accepted only if signing in with it works. A typing error cannot stop the
   backups, and neither can somebody who wants to.
@@ -130,7 +133,7 @@ do appear, as on today's status page. Subjects, senders, and names of files and 
   win over the environment. `opv check` says which settings come from there.
 - A change names the revision that it is based on, so two browser windows do not overwrite each other.
   It applies from the next backup on; a running one is not changed.
-- A mailbox or site that is no longer selected stays in the archive as it is. It is not recorded as
+- A mailbox, site or OneDrive that is no longer selected stays in the archive as it is. It is not recorded as
   deleted.
 
 - **Lock:** with `OPV_WORKER_SETTINGS_LOCKED=1` in the environment of the worker, `PUT settings` always
