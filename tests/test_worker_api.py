@@ -3,10 +3,12 @@
 import json
 import logging
 import os
+import sqlite3
 import subprocess
 import sys
 import time
 from collections.abc import Callable, Iterator, Mapping
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -17,8 +19,10 @@ from fake_graph import Reply, graph_error
 from fake_mailbox import FakeTenant
 from fake_sharepoint import FakeSharePoint
 from test_sites import join
-from worker_tools import ARCHIVE, Running, running_worker
+from web_tools import browser, serve_page
+from worker_tools import ARCHIVE, Running, paired_worker, running_worker
 
+from onpremvault import backup_command
 from onpremvault.admin.client import Declined
 from onpremvault.cli import main
 from onpremvault.graph.auth import AuthError
@@ -224,6 +228,51 @@ def test_disk_that_is_not_there(setup: Setup, monkeypatch: pytest.MonkeyPatch) -
         monkeypatch.setenv("OPV_ARCHIVE_ID", ARCHIVE)
         answer = ask(worker, "GET", "status", right(worker)).json()
         assert answer["disk"] is None
+
+
+ENTRA = (
+    "Sign-in failed: unauthorized_client: AADSTS700038: 11111111-2222-3333-4444-555555555555 is "
+    "not a valid application identifier. Trace ID: 0a0a0a0a-1111-2222-3333-444444444444 "
+    "Correlation ID: 0b0b0b0b-1111-2222-3333-444444444444 Timestamp: 2026-12-31 10:00:00Z"
+)
+
+
+def test_message_of_microsoft_is_only_in_the_log(
+    setup: Setup, state: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Pages, the API and both history files get a fixed text and the code, also for old rows."""
+
+    def refuse(config: object) -> None:
+        raise AuthError(ENTRA)
+
+    monkeypatch.setattr(backup_command, "sign_in", refuse)
+    assert main(["backup"]) == 2
+    assert ENTRA in capsys.readouterr().err
+    expected = "the sign-in to Microsoft 365 failed (AADSTS700038)"
+    with closing(sqlite3.connect(state / "history.sqlite")) as db, db:
+        assert db.execute("SELECT message FROM attempts").fetchall() == [(expected,)]
+        db.execute(
+            "INSERT INTO attempts (started, finished, trigger, exit_code, outcome, message,"
+            " cause) SELECT started, finished, trigger, 2, 'failed', ?, cause FROM attempts",
+            (ENTRA,),
+        )
+    with paired_worker() as worker, serve_page() as url:
+        shown = ask(worker, "GET", "history", right(worker)).text
+        for path in ("/", "/history", "/runs/1", "/runs/2", "/system"):
+            answer = browser.get(url + path, timeout=10)
+            assert answer.status_code == 200
+            assert expected in answer.text or path == "/system"
+            shown += answer.text
+    assert shown.count(expected) >= 6
+    for private in (
+        "Trace",
+        "Correlation",
+        "11111111-2222",
+        "0a0a0a0a",
+        "0b0b0b0b",
+        "unauthorized",
+    ):
+        assert private not in shown
 
 
 # --- settings

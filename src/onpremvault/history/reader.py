@@ -9,6 +9,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from onpremvault.causes import failure_text
 from onpremvault.history.schema import (
     CHANGES,
     SCHEMA,
@@ -378,9 +379,12 @@ def _attempt(row: tuple[Any, ...]) -> Attempt:
     if outcome is None:
         alive = process is not None and process_identity(pid) == process
         outcome = "running" if alive else "interrupted"
+    message = message or ""
+    if outcome == "failed":  # earlier versions recorded the full text, with IDs
+        message = failure_text(rest[-1], message)
     start = datetime.fromisoformat(started)
     return Attempt(
-        *(id, start, _time(finished), trigger, pid, process, exit_code, outcome, message or ""),
+        *(id, start, _time(finished), trigger, pid, process, exit_code, outcome, message),
         *rest,
     )
 

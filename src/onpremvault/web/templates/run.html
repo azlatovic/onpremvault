@@ -5,7 +5,7 @@
 <section>
 <table>
 <tr><th>Result</th><td>{{ outcome(attempt) }} {{ attempt.message }}</td></tr>
-{% if attempt.cause %}
+{% if attempt.cause and attempt.outcome != "failed" %}
 <tr><th>Kind of problem</th><td>{{ attempt.cause|cause }}</td></tr>
 {% endif %}
 <tr><th>Started by</th><td>{{ attempt.trigger }}</td></tr>

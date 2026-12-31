@@ -193,7 +193,10 @@ def test_failed_attempts_are_shown_until_a_backup_works(
     assert main(["backup"]) == 2
     with serve() as url:
         text = browser.get(url, timeout=10).text
-        assert "Failed since the last finished backup" in text and "Is the disk mounted?" in text
+        assert (
+            "Failed since the last finished backup" in text
+            and "disk of the archive is missing" in text
+        )
         gone.rename(setup.data)
         assert main(["backup"]) == 0
         assert "Failed since" not in browser.get(url, timeout=10).text

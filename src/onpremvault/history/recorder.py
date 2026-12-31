@@ -11,6 +11,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple, Self
 
+from onpremvault.causes import failure_text
 from onpremvault.config import ConfigError, state_folder
 from onpremvault.graph.permissions import PermissionReport
 from onpremvault.history.schema import (
@@ -106,7 +107,12 @@ class Recorder:
     def finish(
         self, exit_code: int, outcome: str, message: str = "", cause: str | None = None
     ) -> None:
-        """Record how the attempt ended; ``cause`` is the kind of problem, see ``causes``."""
+        """Record how the attempt ended; ``cause`` is the kind of problem, see ``causes``.
+
+        Of a failure, only a fixed text is kept. The full one is in the log.
+        """
+        if outcome == "failed":
+            message = failure_text(cause, message)
         self._update(
             finished=self._now(),
             exit_code=exit_code,
