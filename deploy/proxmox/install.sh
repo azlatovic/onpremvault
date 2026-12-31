@@ -4,6 +4,7 @@
 #   ./install.sh --dry-run --data /mnt/backup/onpremvault     show every step, change nothing
 #   ./install.sh --data /mnt/backup/onpremvault               install; it asks for the rest
 #   ./install.sh                                              run again: upgrade everything
+#   ./install.sh --new                                        add another tenant
 #
 # There is one admin container (status page and mails, no access to archives) and one worker
 # container for each archive. An installation from before that, with everything in one container,
@@ -30,21 +31,25 @@ Usage: install.sh [options]
   --repo URL           where to get it from             (default: the project on GitHub)
 
 Worker, one for each archive:
+  --new                add a worker for another tenant; it asks for the domain and suggests the rest
   --data FOLDER        folder on the host for the archive, on a mounted disk. A folder that no
                        worker uses means a new worker
   --ctid ID            container ID of the new worker   (default: the first free one from 101).
                        Of a container that exists: upgrade only this one
-  --hostname NAME      host name                        (default: onpremvault)
+  --hostname NAME      host name                        (default: opv- and the name of the domain)
   --disk GB            size of the system disk          (default: 16)
   --ip ADDRESS         dhcp, or an address such as 192.0.2.10/24   (default: dhcp)
   --gateway ADDRESS    gateway, only with a fixed address
   --memory MB          memory                           (default: 2048)
   --cores N            processors                       (default: 2)
-  --tenant-id ID       Microsoft 365 tenant             (asked for)
-  --client-id ID       app registration                 (asked for)
+  --domain NAME        a domain of the Microsoft 365 tenant, to look up its ID (asked for)
+  --tenant-id ID       the ID itself, instead of the domain
+  --client-id ID       app registration, if it exists. Otherwise the worker waits until you enter
+                       it on the status page
   --mailboxes LIST     all, or addresses with commas    (asked for)
   --sites LIST         all, none, or site addresses with commas    (asked for)
-  --cert FILE --key FILE    use this certificate and key; default: create new ones in the container
+  --cert FILE --key FILE    use this certificate and key; default: create new ones in the
+                       container, which is safer. Never the ones of another worker
   --backup-time HH:MM  start of the backup every night  (default: 01:30, and 30 minutes later for
                        each further worker). Can be used again later to change it
 
@@ -78,7 +83,7 @@ fail() {
 
 # --- options
 
-dry_run='' yes='' data='' ctid='' name=onpremvault storage=local-lvm disk=16
+dry_run='' yes='' data='' ctid='' name='' add='' domain='' storage=local-lvm disk=16
 template_storage=local bridge=vmbr0 ip=dhcp gateway='' memory=2048 cores=2
 ref=main repo=https://github.com/azlatovic/onpremvault.git
 tenant='' client='' mailboxes='' sites='' web_allow='' ssh_key='' cert='' key=''
@@ -93,6 +98,7 @@ while [ $# -gt 0 ]; do
     case $option in
         --dry-run) dry_run=1; continue ;;
         --yes) yes=1; continue ;;
+        --new) add=1; continue ;;
         --no-backup) no_backup=1; continue ;;
         -h | --help) usage; exit 0 ;;
     esac
@@ -100,8 +106,8 @@ while [ $# -gt 0 ]; do
     value=$1
     shift
     case $option in
-        --hostname | --disk | --ip | --gateway | --memory | --cores | --tenant-id | --client-id | \
-            --mailboxes | --sites) for_worker+=("$option") ;;
+        --hostname | --disk | --ip | --gateway | --memory | --cores | --domain | --tenant-id | \
+            --client-id | --mailboxes | --sites) for_worker+=("$option") ;;
         --admin-hostname | --admin-ip | --admin-gateway) for_admin+=("$option") ;;
         --storage | --template-storage | --bridge) for_new+=("$option") ;;
         --cert | --key | --backup-time) for_one+=("$option") ;;
@@ -120,6 +126,7 @@ while [ $# -gt 0 ]; do
         --cores) cores=$value ;;
         --ref) ref=$value ;;
         --repo) repo=$value ;;
+        --domain) domain=${value,,} ;;
         --tenant-id) tenant=$value ;;
         --client-id) client=$value ;;
         --mailboxes) mailboxes=$value ;;
@@ -142,6 +149,7 @@ readonly TAG=onpremvault        # marks a container that this script has created
 readonly OWNER=850              # user and group opv inside the container, see setup.sh
 readonly HOST_OWNER=$((100000 + OWNER))   # the same user, seen from the host
 readonly GUID='^[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}$'
+readonly DOMAIN='^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]*[a-z0-9]$'
 readonly LIST='^[A-Za-z0-9@._:/%+,~-]+$'  # nothing that a shell or systemd could interpret
 
 matches() { [[ $1 =~ $2 ]]; }
@@ -188,7 +196,7 @@ network_start() { # the first address of an IPv4 network
 matches "$disk$memory$cores" '^[0-9]+$' || fail "--disk, --memory and --cores need numbers"
 [ -z "$ctid" ] || matches "$ctid" '^[1-9][0-9]{2,8}$' || fail "--ctid needs a number from 100"
 [ -z "$admin" ] || matches "$admin" '^[1-9][0-9]{2,8}$' || fail "--admin-ctid needs a number from 100"
-matches "$name" '^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$' || fail "--hostname is not valid"
+[ -z "$name" ] || matches "$name" '^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$' || fail "--hostname is not valid"
 matches "$admin_name" '^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$' ||
     fail "--admin-hostname is not valid"
 [ -z "$backup_time" ] || matches "$backup_time" '^([01][0-9]|2[0-3]):[0-5][0-9]$' ||
@@ -206,6 +214,7 @@ check_address() { # check_address OPTION_PREFIX ADDRESS GATEWAY
 }
 check_address '' "$ip" "$gateway"
 check_address admin- "$admin_ip" "$admin_gateway"
+[ -z "$domain" ] || matches "$domain" "$DOMAIN" || fail "--domain is not a domain such as example.com"
 [ -z "$tenant" ] || matches "$tenant" "$GUID" || fail "--tenant-id is not an ID"
 [ -z "$client" ] || matches "$client" "$GUID" || fail "--client-id is not an ID"
 [ -z "$mailboxes" ] || matches "$mailboxes" "$LIST" || fail "--mailboxes contains strange characters"
@@ -350,10 +359,10 @@ if [ -n "$ctid" ] && pct config "$ctid" >/dev/null 2>&1; then
             fail "container $ctid uses the data folder ${folder_of[$ctid]}, not $data"
         targets=("$ctid")
     fi
-elif [ -n "$ctid" ] || [ -n "$data" ]; then
+elif [ -n "$ctid" ] || [ -n "$data" ] || [ -n "$add" ]; then
     for id in "${workers[@]}"; do
         if [ -n "$data" ] && [ "${folder_of[$id]}" = "$data" ]; then
-            [ -z "$ctid" ] || fail "container $id uses the data folder $data already"
+            [ -z "$ctid" ] && [ -z "$add" ] || fail "container $id uses the data folder $data already"
             targets=("$id")
         fi
     done
@@ -365,9 +374,45 @@ else
     fail "--data is missing: the folder on the host for the archive; see --help"
 fi
 
+[ -z "$add" ] || [ -n "$new" ] || fail "--new is only for a new container"
+
+check_folder() { # an archive must not be inside another one
+    local id
+    for id in "${workers[@]}"; do
+        case $data/ in "${folder_of[$id]}"/*) fail "$data is inside the archive of container $id" ;; esac
+        case ${folder_of[$id]}/ in "$data"/*) fail "$data contains the archive of container $id" ;; esac
+    done
+}
+if [ -n "$new" ]; then
+    [ -z "$old" ] || fail "upgrade the older installation in container $old first: run this without --data"
+    [ -z "$data" ] || check_folder
+    # An archive that exists says itself which tenant it is for.
+    if [ -z "$domain$tenant" ] && { [ -z "$data" ] || [ ! -f "$data/.system/install.json" ]; }; then
+        ask domain "A domain of the Microsoft 365 tenant, such as example.com (empty: enter its ID)" \
+            "$DOMAIN|^\$"
+    fi
+    short=''
+    if matches "$domain" "$DOMAIN"; then short=${domain%%.*}; else domain=''; fi
+    if [ -z "$name" ] && [ -n "$short" ]; then
+        name=opv-${short:0:50}
+        name=${name%-}
+    fi
+    if [ -z "$data" ] && [ -n "$add" ]; then
+        # Beside the archive that exists, but never on the system disk.
+        suggestion=''
+        if [ ${#workers[@]} -gt 0 ]; then
+            beside=$(dirname "${folder_of[${workers[0]}]}")
+            [ "$(findmnt -n -o TARGET -T "$beside")" = / ] ||
+                suggestion=$beside/${short:-$(printf 'tenant-%s' $((${#workers[@]} + 1)))}
+        fi
+        ask data "Folder on this host for the archive, new or empty" '^/[A-Za-z0-9._/-]+$' "$suggestion"
+        [ "$data" != "<asked for>" ] || fail "--dry-run needs --data here"
+        [ "$(realpath -m "$data")" = "$data" ] || fail "write the folder as $(realpath -m "$data")"
+        check_folder
+    fi
+fi
 if [ -n "$new" ]; then
     [ -n "$data" ] || fail "--data is missing: the folder on the host for the archive; see --help"
-    [ -z "$old" ] || fail "upgrade the older installation in container $old first: run this without --data"
     if [ -z "$ctid" ]; then
         for ctid in $(seq 101 999); do
             if [ "$ctid" != "$admin" ] && free_id "$ctid"; then break; fi
@@ -377,9 +422,17 @@ if [ -n "$new" ]; then
     fi
     [ "$ctid" != "$admin" ] && [ "$ctid" != 100 ] || fail "$ctid is reserved for the admin"
     free_id "$ctid" || fail "the number $ctid is in use already"
-    for id in "${workers[@]}"; do
-        case $data/ in "${folder_of[$id]}"/*) fail "$data is inside the archive of container $id" ;; esac
-        case ${folder_of[$id]}/ in "$data"/*) fail "$data contains the archive of container $id" ;; esac
+    if [ -z "$name" ]; then
+        name=onpremvault
+        [ ${#workers[@]} -eq 0 ] || name=opv-$ctid
+    fi
+    for id in "${workers[@]}"; do # pages and mails show this name
+        if pct config "$id" | contains -Fxi "hostname: $name"; then
+            [ ${#for_worker[@]} -eq 0 ] || [[ " ${for_worker[*]} " != *" --hostname "* ]] ||
+                fail "container $id has the host name $name already"
+            name=$name-$ctid
+            break
+        fi
     done
 fi
 
@@ -434,7 +487,7 @@ for id in "${targets[@]}"; do
         fail "${folder_of[$id]} is on the system disk of the host. Is the data disk mounted?"
 done
 
-prepare_folder='' archive=''
+prepare_folder='' archive='' archive_tenant=''
 if [ -z "$archive_known" ]; then
     content=''
     if [ -d "$data" ]; then
@@ -446,6 +499,9 @@ if [ -z "$archive_known" ]; then
     elif [ -f "$data/.system/install.json" ]; then
         archive=$(sed -n 's/.*"archive_id": *"\([0-9a-f-]*\)".*/\1/p' "$data/.system/install.json")
         [ -n "$archive" ] || fail "the archive in $data has no ID; see 'opv init --existing'"
+        archive_tenant=$(sed -n 's/.*"tenant_id": *"\([0-9A-Fa-f-]*\)".*/\1/p' "$data/.system/install.json")
+        [ -z "$tenant" ] || [ -z "$archive_tenant" ] || [ "${tenant,,}" = "${archive_tenant,,}" ] ||
+            fail "the archive in $data belongs to another tenant, $archive_tenant. Nothing was changed."
         for path in "$data" "$data"/* "$data/.system"; do
             [ "$(stat -c %u:%g "$path")" = "$HOST_OWNER:$HOST_OWNER" ] ||
                 fail "$path belongs to $(stat -c %u:%g "$path"), not to $HOST_OWNER:$HOST_OWNER," \
@@ -510,6 +566,60 @@ if [ -n "$fresh" ] && [ -z "$backup_time" ]; then
     done
 fi
 
+# --- the certificate for Microsoft 365
+
+print_of() { openssl x509 -noout -fingerprint -sha256 | sed 's/.*=//'; }
+if [ -n "$cert" ]; then
+    given=$(print_of <"$cert") || fail "$cert is not a certificate in PEM format"
+    for id in "${workers[@]}"; do
+        [ "$id" != "${fresh:-${targets[0]:-}}" ] || continue
+        [ "$(look_inside "$id" cat /var/lib/onpremvault/secrets/cert.pem | print_of 2>/dev/null)" != "$given" ] ||
+            fail "worker $id uses this certificate. Every worker needs its own, or one of them could" \
+                "read the other tenant. Without --cert, a new one is created"
+    done
+    echo "WARNING: with --cert, the key exists in more than one place. Without it, a new key is created"
+    echo "         inside the container and never leaves it. Delete $key when the installation works."
+fi
+
+# --- which tenant? Microsoft tells the ID of a domain to everybody, without signing in
+
+find_tenant() { # find_tenant DOMAIN: print its ID, or nothing
+    local url="https://login.microsoftonline.com/$1/v2.0/.well-known/openid-configuration" answer
+    if command -v curl >/dev/null; then
+        answer=$(curl -s --max-time 20 --proto =https "$url")
+    else
+        answer=$(wget -q -T 20 -t 1 -O - "$url")
+    fi || true
+    sed -n 's|.*"token_endpoint" *: *"https://login\.microsoftonline\.com/\([0-9A-Fa-f-]*\)/.*|\1|p' <<<"$answer"
+}
+if [ -n "$fresh" ] && [ -z "$configured" ] && [ -z "$tenant" ]; then
+    if [ -z "$domain" ] && [ -z "$archive_tenant" ] && [ -z "$new" ]; then
+        ask domain "A domain of the Microsoft 365 tenant, such as example.com (empty: enter its ID)" \
+            "$DOMAIN|^\$"
+    fi
+    found_tenant=''
+    if matches "$domain" "$DOMAIN"; then
+        found_tenant=$(find_tenant "$domain")
+        if ! matches "$found_tenant" "$GUID"; then
+            found_tenant=''
+            echo "Microsoft does not know $domain, or cannot be reached. Enter the ID of the tenant:" \
+                "Entra admin center > Overview."
+        fi
+    fi
+    if [ -n "$archive_tenant" ]; then
+        [ -z "$found_tenant" ] || [ "${found_tenant,,}" = "${archive_tenant,,}" ] ||
+            fail "the archive in $data belongs to another tenant than $domain. Nothing was changed."
+        tenant=$archive_tenant
+        echo "Tenant ID: $tenant (from the archive)"
+    elif [ -n "$found_tenant" ]; then
+        echo "The tenant of $domain has the ID $found_tenant."
+        if [ -n "$dry_run" ]; then tenant=$found_tenant; fi
+        ask tenant "Press Enter if that is right, or type another ID" "$GUID" "$found_tenant"
+    else
+        ask tenant "Tenant ID" "$GUID"
+    fi
+fi
+
 # --- what is going to happen
 
 network_text() { echo "$bridge, $1${2:+, gateway $2}"; }
@@ -561,6 +671,14 @@ fi
 if [ -n "$fresh" ]; then
     echo "  Data folder    $data, visible in the container as /data"
     echo "  Backup         every night at $backup_time"
+    [ -z "$tenant" ] || echo "  Tenant         $tenant${domain:+ ($domain)}"
+    for id in "${workers[@]}"; do
+        [ "$id" != "$fresh" ] || continue
+        other=$(look_inside "$id" sed -n 's/^OPV_TENANT_ID="\{0,1\}\([^"]*\)"\{0,1\}$/\1/p' "$settings" || true)
+        if [ -n "$other" ] && [ "${other,,}" = "${tenant,,}" ]; then
+            echo "  WARNING: worker $id backs up this tenant already. This would be a second archive of it."
+        fi
+    done
     [ -z "$prepare_folder" ] || echo "  Archive        new; the folder gets the owner $HOST_OWNER"
     [ -z "$archive" ] || echo "  Archive        existing one, $archive"
 fi
@@ -568,8 +686,8 @@ echo "Time zone $timezone (that of this host), version $ref from $repo"
 echo
 
 if [ -n "$fresh" ] && [ -z "$configured" ]; then
-    ask tenant "Tenant ID" "$GUID"
-    ask client "Client ID of the app registration" "$GUID"
+    ask client "Client ID of the app, if it exists already (empty: a script creates the app later)" \
+        "$GUID|^\$"
     ask mailboxes "Mailboxes: all, or addresses with commas" "$LIST" all
     ask sites "SharePoint sites: all, none, or addresses with commas" "$LIST" all
 fi
@@ -970,23 +1088,34 @@ fi
 opv="pct exec $admin -- /usr/local/bin/opv"
 if [ -n "$fresh" ] || [ -n "$cert" ]; then
     id=${fresh:-${good[0]:-$ctid}}
-    thumbprint=$(look_inside "$id" openssl x509 -in /var/lib/onpremvault/secrets/cert.pem \
+    page="https://$admin_address:$port"
+    in_entra=$(look_inside "$id" openssl x509 -in /var/lib/onpremvault/secrets/cert.pem \
         -noout -fingerprint -sha1 | sed 's/.*=//; s/://g')
+    archive=$(look_inside "$id" sed -n 's/^OPV_ARCHIVE_ID="\{0,1\}\([0-9a-f-]*\)"\{0,1\}$/\1/p' "$settings")
+    # The link gives a script without any secret. Still, it works only once and for one hour.
+    link=$(look_inside "$admin" /usr/local/bin/opv script-link "$archive" || true)
+    if [ -n "$link" ]; then
+        link=$page$link
+    else
+        link='(there is no link now; use "Download script" on the page: Settings > Microsoft 365)'
+    fi
     cat <<SUMMARY
 
 Next steps
-1. Upload this certificate to the app registration in Entra
-   (Certificates & secrets > Certificates > Upload). ADD it; keep the ones that are there.
-   Copy it from here, or: pct pull $id /var/lib/onpremvault/secrets/cert.pem /root/opv-cert.pem
-   Thumbprint in Entra: $thumbprint
+1. Set the password for the page, if there is none:  $opv web-password
+2. On a Windows computer in an allowed network, open this link. It works once, for one hour:
+   $link
+   The script there creates the app in Microsoft Entra, or adds the certificate to the app that you
+   name. It keeps the other certificates of the app.
+3. Open the status page:  $page/
+   Enter the client ID that the script shows:  Settings > Microsoft 365
+4. Once, for mails about problems:  Settings > Mail > Save > "Send test mail"
+5. Press "Run now" for the first backup, or wait for the night
+
+Without the script: upload this certificate to the app yourself (Certificates & secrets >
+Certificates > Upload). ADD it; keep the ones that are there. Thumbprint in Entra: $in_entra
 
 $(look_inside "$id" cat /var/lib/onpremvault/secrets/cert.pem)
-
-2. Check the connection:           pct exec $id -- /usr/local/bin/opv check
-3. Set the password for the page:  $opv web-password   (once)
-4. Open the status page:           https://$admin_address:$port/
-5. On the page: Settings > mail server > Save > "Send test mail"
-6. Press "Run now" for the first backup, or wait for the night
 SUMMARY
 fi
 if look_inside "$admin" test -s /etc/ssh/opv_tunnel_keys; then

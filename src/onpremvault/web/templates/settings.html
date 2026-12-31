@@ -1,6 +1,8 @@
 {% extends "base.html" %}
+{% from "macros.html" import settings_tabs %}
 {% block title %}Settings{% endblock %}
 {% block main %}
+{{ settings_tabs("Mail", link) }}
 {% if notice %}<section class="notice" role="status">{{ notice }}</section>{% endif %}
 {% if problems %}
 <section class="critical" role="alert">

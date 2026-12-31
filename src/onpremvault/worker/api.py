@@ -35,8 +35,10 @@ from onpremvault.managed import (
     Refused,
     Unavailable,
     change_settings,
+    changed_at,
     current_settings,
     is_locked,
+    is_waiting,
     revision_of,
     try_sign_in,
 )
@@ -187,11 +189,14 @@ class _Calls:
             backup = self._backup()
         except sqlite3.Error:  # the call for the history reports it
             backup = {"active": self._launcher.other_writer(), "running": None}
+        changed = changed_at(self._env)
         return self._reply(
             backup=backup,
             disk=self._disk(),
             certificate_expires=self._certificate_expires(),
             settings_locked=is_locked(self._env),
+            waiting=is_waiting(self._env),
+            settings_changed=changed.isoformat() if changed else None,
         )
 
     def _backup(self) -> dict[str, Any]:

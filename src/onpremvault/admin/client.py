@@ -12,11 +12,14 @@ from requests.adapters import HTTPAdapter
 from onpremvault.admin.answers import (
     BadAnswer,
     Portion,
+    Settings,
     Status,
     read_portion,
+    read_settings,
     read_status,
     record,
     text,
+    text_or_none,
 )
 from onpremvault.admin.pairing import Worker
 from onpremvault.history import Cursor
@@ -91,12 +94,24 @@ class WorkerClient:
     def stop(self) -> None:
         self._call("POST", "backup/stop")
 
-    def settings(self) -> dict[str, Any]:
-        return self._call("GET", "settings")
+    def settings(self) -> Settings:
+        answer = self._call("GET", "settings")
+        return self._read(lambda: read_settings(answer))
 
-    def change_settings(self, revision: str, settings: Mapping[str, object]) -> dict[str, Any]:
+    def change_settings(self, revision: str, settings: Mapping[str, object]) -> Settings:
         body = {"revision": revision, "settings": dict(settings)}
-        return self._call("PUT", "settings", body)
+        answer = self._call("PUT", "settings", body)
+        return self._read(lambda: read_settings(answer))
+
+    def certificate(self) -> str:
+        """Return the public certificate for Entra ID as PEM text; it still has to be checked."""
+        answer = self._call("GET", "certificate")
+        return self._read(lambda: text(answer.get("certificate"), 20_000))
+
+    def check(self) -> str | None:
+        """Let the worker sign in now; return the kind of problem, or None if there is none."""
+        answer = self._call("POST", "check")
+        return self._read(lambda: text_or_none(answer.get("cause"), 50))
 
     @staticmethod
     def _read[T](function: Callable[[], T]) -> T:

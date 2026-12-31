@@ -3,3 +3,21 @@
 {% set names = {"ok": "OK", "problem": "Finished with problems", "running": "Running", "busy": "Not started", "stopped": "Stopped", "failed": "Failed", "interrupted": "Interrupted"} %}
 <span class="status {{ levels.get(attempt.outcome, "critical") }}">{{ names[attempt.outcome] }}</span>
 {% endmacro %}
+
+{% macro settings_tabs(current, link) %}
+<nav class="ranges" aria-label="Settings">
+{% for path, name in (("/settings", "Mail"), ("/microsoft", "Microsoft 365"), ("/tenants/new", "Add tenant")) %}
+<a href="{{ link(path) }}"{% if name == current %} aria-current="true"{% endif %}>{{ name }}</a>
+{% endfor %}
+</nav>
+{% endmacro %}
+
+{% macro run_script(file_name, sha256) %}
+<p>On a Windows computer, open PowerShell and run it as follows. It asks you to sign in as an administrator of the tenant. For a new app:</p>
+<pre>powershell -ExecutionPolicy Bypass -File "$HOME\Downloads\{{ file_name }}"</pre>
+<p>For an app that exists; its other certificates are kept:</p>
+<pre>powershell -ExecutionPolicy Bypass -File "$HOME\Downloads\{{ file_name }}" -ClientId CLIENT-ID</pre>
+<p class="muted">The script is not signed, so Windows would refuse it without "-ExecutionPolicy Bypass". To check the file first, compare its SHA-256:</p>
+<pre>(Get-FileHash "$HOME\Downloads\{{ file_name }}").Hash
+{{ sha256|upper }}</pre>
+{% endmacro %}

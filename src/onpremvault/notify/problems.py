@@ -72,7 +72,13 @@ def find_problems(
     try:
         if not contact.history_ok:
             raise sqlite3.DatabaseError("the worker cannot read it")
-        _check_history(found, history, now, max_age, watching_since)
+        if contact.status.waiting and history.last_success() is None:
+            # A new tenant without its app yet: nothing can run, and somebody is working on it.
+            found.unknown |= {FAILED, ERRORS, OVERDUE, CONNECTION, PERMISSION}
+        else:
+            # The time for the first backup begins when the settings for it are there.
+            since = max(watching_since, contact.status.settings_changed or watching_since)
+            _check_history(found, history, now, max_age, since)
     except sqlite3.Error as error:
         log.error("the history of backups cannot be read: %s", error)
         found.unknown |= {FAILED, ERRORS, OVERDUE, CONNECTION, PERMISSION}

@@ -48,9 +48,8 @@ git clone https://github.com/azlatovic/onpremvault.git && cd onpremvault/deploy/
 - **The addresses must stay the same**, because a worker answers only the address of the admin. Use
   `--ip` and `--admin-ip`, or reserve the addresses on your router; the script shows the MAC addresses.
   After a change, run the script again: it repairs the connection.
-- The key is created inside the worker and stays there (`/var/lib/onpremvault/secrets`). The script
-  shows the certificate, which you **add** to the app registration in Entra. For a new app, use
-  `deploy/entra-setup.ps1`.
+- The key is created inside the worker and stays there (`/var/lib/onpremvault/secrets`). The certificate
+  belongs into an app in Microsoft Entra; see "Connecting a tenant" below.
 - The status page is at `https://<address of the admin>:8443/`, only for the networks in `--web-allow`
   (default: the network of the container). Its certificate is signed by itself and valid for ten years,
   so the browser warns the first time; the script shows the fingerprint to compare. To use your own,
@@ -61,6 +60,23 @@ git clone https://github.com/azlatovic/onpremvault.git && cd onpremvault/deploy/
   `ssh -N -L 8443:127.0.0.1:8443 tunnel@<address>`. For a shell, use `pct enter <ID>` on the host.
 - Security updates of Debian are installed every day. OnPremVault itself changes only when you run
   `install.sh` again.
+
+**Connecting a tenant:**
+
+1. The installer asks for a domain of the tenant and looks up the tenant ID at Microsoft, without signing
+   in. Leave the client ID empty if there is no app yet: the worker then waits, without backups and
+   without mails.
+2. At the end it shows a link to a PowerShell script. The link works once, for one hour, and only from the
+   allowed networks. The script is also on the page, under Settings > Microsoft 365.
+3. Run the script on a Windows computer, as the page shows, and sign in as an administrator of the tenant.
+   It creates the app with the certificate and only the read permissions that are needed. With `-ClientId`
+   it adds the certificate to an app that exists, keeps its other certificates, and only reports other
+   permissions. The script contains no secret, and its SHA-256 is on the page.
+4. Enter the client ID that it shows on the page. It is saved only if signing in works.
+
+What is backed up can be changed on the same page. **For another tenant**, "Add tenant" on the page shows
+the command for the Proxmox host, or run `install.sh --new` there. Every tenant has its own container, key,
+app and archive.
 
 **What to back up yourself:**
 

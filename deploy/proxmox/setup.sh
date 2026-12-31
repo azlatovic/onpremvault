@@ -250,6 +250,7 @@ if [ ! -e "$new/.complete" ]; then
     step "Program, version $commit"
     rm -rf "$new"
     mkdir -p "$new/source"
+    git -C $APP/repo rev-parse HEAD >"$new/commit" # the page shows commands for this version
     git -C $APP/repo archive HEAD | tar -x -C "$new/source"
     python3 -m venv "$new/venv"
     # Exactly the packages of this version, checked with their hashes, and nothing built from source.

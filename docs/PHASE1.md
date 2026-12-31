@@ -158,6 +158,11 @@ runs; a worker that is off causes one mail, and one when it is solved; a change 
 settings are in the admin, and nothing in the archive has changed; the admin has no key and no archive; a
 second run upgrades both; both come back after a restart of the host; a backup runs while the admin is off.
 
+**Accept M7d:** a second tenant is added with the command from the page and has its own container,
+folder and key; without a client ID there is no backup and no mail; the link works once; the script
+creates an app, and keeps the certificates of one that exists; the client ID is entered on the page and
+the first backup runs; the first tenant is not affected.
+
 ## M6 — Running it
 
 - Config: one file in `/config` + environment variables; validation with clear errors.

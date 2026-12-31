@@ -8,7 +8,8 @@ from collections.abc import Mapping
 from onpremvault.admin.client import NOT_REACHED, Declined, Unusable, WorkerClient
 from onpremvault.admin.fleet import Fleet
 from onpremvault.admin.pairing import WorkerStore, make_worker
-from onpremvault.config import ConfigError
+from onpremvault.config import ConfigError, state_folder
+from onpremvault.entra.links import Links
 
 EXIT_OK = 0
 EXIT_PROBLEM = 1
@@ -74,3 +75,21 @@ def run_workers(env: Mapping[str, str]) -> int:
         code = code if good else EXIT_PROBLEM
         print(f"{worker.name}  {worker.address}:{worker.port}  archive {worker.archive_id}  {text}")
     return code
+
+
+def run_script_link(env: Mapping[str, str], archive_id: str | None = None) -> int:
+    """Print the path of a new link for the setup script of one worker."""
+    try:
+        workers = WorkerStore.from_env(env).load()
+        chosen = [w for w in workers if archive_id is None or w.archive_id == archive_id.lower()]
+        if len(chosen) != 1:
+            known = "".join(f"\n  {worker.archive_id}  {worker.name}" for worker in workers)
+            raise ValueError(f"name one of the workers by its archive ID:{known or ' none'}")
+        token = Links(state_folder(env)).create(chosen[0].archive_id)
+    except (ConfigError, OSError, ValueError) as error:
+        print(f"ERROR: {error}", file=sys.stderr)
+        return EXIT_FAILED
+    print(f"/script/{token}")
+    text = "Open this path at the address of the status page. It works once, for an hour."
+    print(text, file=sys.stderr)
+    return EXIT_OK

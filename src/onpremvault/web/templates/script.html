@@ -1,0 +1,11 @@
+{% extends "base.html" %}
+{% from "macros.html" import run_script %}
+{% block title %}Script for Microsoft Entra{% endblock %}
+{% block main %}
+<section>
+<p>This script creates the app for the backup in Microsoft Entra, or adds the certificate to an app that exists. It contains no secret. The link works once.</p>
+<form method="post"><button>Download script</button></form>
+{{ run_script(file_name, script.sha256) }}
+<p>At the end it shows the client ID. Log in here and enter it under Settings &gt; Microsoft 365.</p>
+</section>
+{% endblock %}
