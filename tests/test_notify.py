@@ -16,6 +16,7 @@ from certs import write_certificate
 from fake_smtp import FakeSmtp
 from test_history import Past
 from web_tools import browser, serve
+from worker_tools import paired_worker
 
 from onpremvault.cli import main
 from onpremvault.history.recorder import Recorder
@@ -72,7 +73,9 @@ class World:
 def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[World]:
     with FakeSmtp(tmp_path) as server:
         monkeypatch.setattr(smtp, "tls_context", server.context)
-        yield World(tmp_path, server, monkeypatch)
+        world = World(tmp_path, server, monkeypatch)
+        with paired_worker():
+            yield world
 
 
 def test_one_mail_per_problem_and_one_when_solved(world: World) -> None:
@@ -379,7 +382,7 @@ def test_nothing_private_in_mails(world: World) -> None:
 
 def test_system_page(world: World) -> None:
     clock = Clock(world.past.now)
-    with serve(clock=clock) as url:
+    with serve(with_worker=False, clock=clock) as url:
 
         def shown() -> str:
             page = browser.get(f"{url}/system", timeout=10).text
@@ -408,6 +411,6 @@ def test_system_page(world: World) -> None:
 
 def test_command(world: World, capsys: pytest.CaptureFixture[str]) -> None:
     assert main(["notify"]) == 0
-    assert "Nothing new" in capsys.readouterr().out
+    assert "nothing new" in capsys.readouterr().out
     world.monkeypatch.setenv("OPV_STATUS_MAX_AGE_HOURS", "x")
     assert main(["notify"]) == 2

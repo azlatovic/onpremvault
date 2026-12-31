@@ -237,6 +237,40 @@ class WebConfig:
         return self.cert_file is not None
 
 
+@dataclass(frozen=True)
+class WorkerConfig:
+    """Where the API of a worker listens, and the only address that it answers."""
+
+    host: str
+    port: int
+    admin: str | None
+
+
+def load_worker_config(env: Mapping[str, str]) -> WorkerConfig:
+    """Read the settings of the worker's API from ``env``, reporting all problems at once."""
+    problems: list[str] = []
+    for name in ("OPV_ARCHIVE_ID", "OPV_TENANT_ID"):
+        if not env.get(name, "").strip():
+            problems.append(f"{name} is not set")
+    host = env.get("OPV_WORKER_HOST", "").strip() or "127.0.0.1"
+    admin = env.get("OPV_WORKER_ADMIN", "").strip() or None
+    for name, value in (("OPV_WORKER_HOST", host), ("OPV_WORKER_ADMIN", admin)):
+        try:
+            address = ip_address(value) if value else None
+        except ValueError:
+            problems.append(f"{name} must be one address such as 192.0.2.10: {value}")
+            continue
+        if name == "OPV_WORKER_HOST" and address and not address.is_loopback and not admin:
+            problems.append(
+                f"OPV_WORKER_HOST {host} is not a loopback address, so OPV_WORKER_ADMIN must be "
+                "the address of the admin"
+            )
+    port = _number(env, "OPV_WORKER_PORT", 8444, 65535, problems)
+    if problems:
+        raise ConfigError("\n".join(problems))
+    return WorkerConfig(host, port, admin)
+
+
 def load_max_age(env: Mapping[str, str]) -> timedelta:
     """Read after how long without a successful backup a mailbox or site is overdue."""
     problems: list[str] = []

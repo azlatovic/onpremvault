@@ -2,22 +2,21 @@
 
 import os
 import re
-import socket
-import threading
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
 import requests
-import uvicorn
+from worker_tools import listening, paired_worker
 
+from onpremvault.admin.fleet import Fleet
 from onpremvault.local import config_folder, secrets_folder
 from onpremvault.web import login
 from onpremvault.web.app import create_app
-from onpremvault.web.launcher import Launcher
 from onpremvault.web.login import Password
+from onpremvault.worker.launcher import Launcher
 
 PASSWORD = "correct horse battery"
 
@@ -29,33 +28,36 @@ def serve(
     launcher: Launcher | None = None,
     *,
     logged_in: bool = True,
+    with_worker: bool = True,
     **options: Any,  # noqa: ANN401
 ) -> Iterator[str]:
-    """Run the status page with the settings in the environment; yield its address."""
+    """Run a worker and the status page with the settings in the environment; yield its address."""
+    with paired_worker(launcher) if with_worker else nullcontext():
+        with serve_page(logged_in=logged_in, **options) as url:
+            yield url
+
+
+@contextmanager
+def serve_page(*, logged_in: bool = True, **options: Any) -> Iterator[str]:  # noqa: ANN401
+    """Run only the status page, for the workers that are paired already."""
     secrets = secrets_folder(os.environ)
     app = create_app(
-        os.environ,
+        Fleet(os.environ),
         Path(os.environ["OPV_STATE_DIR"]),
         timedelta(hours=26),
         config_dir=config_folder(os.environ),
         secrets_dir=secrets,
-        launcher=launcher,
         **options,
     )
     browser.cookies.clear()
     if logged_in:
         with cheap_hashes():
             Password(secrets).save(PASSWORD)
-    with socket.create_server(("127.0.0.1", 0)) as listener:
-        server = uvicorn.Server(uvicorn.Config(app, log_config=None, lifespan="off"))
-        thread = threading.Thread(target=server.run, kwargs={"sockets": [listener]}, daemon=True)
-        thread.start()
-        url = f"http://127.0.0.1:{listener.getsockname()[1]}"
+    with listening(app, None, None) as port:
+        url = f"http://127.0.0.1:{port}"
         if logged_in:
             assert log_in(url).status_code == 303
         yield url
-        server.should_exit = True
-        thread.join(10)
 
 
 @contextmanager

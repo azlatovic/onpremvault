@@ -61,8 +61,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="show or change what is backed up",
         description="Show the client ID, features, mailboxes and sites, or change them, for "
         "example: opv settings mailboxes=all sites=https://example.sharepoint.com/sites/a. The new "
-        "values are stored in OPV_CONFIG_DIR, win over the environment, and are recorded in the archive. The "
-        "admin can change the same settings, unless OPV_WORKER_SETTINGS_LOCKED is 1.",
+        "values are stored in OPV_CONFIG_DIR, win over the environment, and are recorded in the "
+        "archive. The admin can change the same ones, unless OPV_WORKER_SETTINGS_LOCKED is 1.",
     )
     settings.add_argument("changes", nargs="*", metavar="name=value", help="lists have commas")
     web = commands.add_parser(
@@ -74,6 +74,33 @@ def build_parser() -> argparse.ArgumentParser:
     )
     web.add_argument(
         "--port", type=int, help="port (default: OPV_WEB_PORT, or 8443 with HTTPS and 8080 without)"
+    )
+    commands.add_parser(
+        "worker",
+        help="answer the admin (the status page) about this archive",
+        description="Serve the API through which 'opv web' shows and starts backups. "
+        "Listens only on this computer, unless OPV_WORKER_HOST and OPV_WORKER_ADMIN are set. "
+        "Scheduled backups do not need it.",
+    )
+    commands.add_parser(
+        "worker-token",
+        help="create a new token for the admin",
+        description="Create a new token for the API of this worker and print what the "
+        "admin needs for 'opv pair', as JSON. The old token is invalid at once. Use it with a "
+        "pipe: opv worker-token | opv pair",
+    )
+    pair = commands.add_parser(
+        "pair",
+        help="connect the status page with a worker",
+        description="Read the output of 'opv worker-token' from standard input, check the "
+        "worker and remember it. The token is stored in OPV_SECRETS_DIR.",
+    )
+    pair.add_argument("--address", help="address of the worker, if it is not the one in the input")
+    commands.add_parser(
+        "workers",
+        help="show the workers of the status page",
+        description="Ask every worker and show the result. Exit codes: 0 = all answered, 1 = one "
+        "did not, 2 = there is none.",
     )
     commands.add_parser(
         "notify",
@@ -128,6 +155,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         return run_backup(os.environ, args.trigger)
     if args.command == "settings":
         return run_settings(os.environ, args.changes)
+    if args.command in ("worker", "worker-token"):
+        from onpremvault.worker.command import run_worker, run_worker_token
+
+        return (run_worker if args.command == "worker" else run_worker_token)(os.environ)
+    if args.command == "pair":
+        from onpremvault.admin.command import run_pair
+
+        return run_pair(os.environ, args.address)
+    if args.command == "workers":
+        from onpremvault.admin.command import run_workers
+
+        return run_workers(os.environ)
     if args.command == "web":
         from onpremvault.web.command import run_web  # needs the optional extra "web"
 

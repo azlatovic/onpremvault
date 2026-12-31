@@ -4,33 +4,32 @@ They do name mailboxes and sites; ``without_names`` replaces these with numbers.
 """
 
 import logging
-import shutil
 import sqlite3
 from collections import Counter
 from collections.abc import Container, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from pathlib import Path
 
+from onpremvault.admin.answers import Status
+from onpremvault.admin.copy import Contact
 from onpremvault.causes import CONNECTION as CONNECTION_CAUSES
 from onpremvault.causes import PERMISSION as MISSING_PERMISSION
 from onpremvault.causes import cause_text
-from onpremvault.config import ConfigError, load_max_age, load_storage_config, state_folder
-from onpremvault.graph.auth import AuthError, load_certificate
 from onpremvault.history.reader import FINISHED, Attempt, History, SignIn
-from onpremvault.storage import ArchiveError
-from onpremvault.storage.guard import check_identity, check_mount, size_text
+from onpremvault.storage.guard import size_text
 
 log = logging.getLogger(__name__)
 
 EXPIRY_WARNING = timedelta(days=30)
 # A disk around the limit would otherwise cause a mail with every backup.
 ENOUGH_AGAIN = 1.1
+# A restart or an upgrade of a worker is no problem.
+UNREACHABLE_AFTER = timedelta(minutes=30)
 
 # The beginnings of the keys. A key stands for one problem, for as long as it exists.
-FAILED, ERRORS, OVERDUE, SPACE, CERTIFICATE, HISTORY, CONNECTION, PERMISSION = (
+FAILED, ERRORS, OVERDUE, SPACE, CERTIFICATE, HISTORY, CONNECTION, PERMISSION, UNREACHABLE = ALL = (
     *("failed", "errors", "overdue", "space", "certificate", "history"),
-    *("connection", "permission"),
+    *("connection", "permission", "unreachable"),
 )
 
 
@@ -46,25 +45,42 @@ class Findings:
 
 
 def find_problems(
-    env: Mapping[str, str], now: datetime, watching_since: datetime, known: Container[str]
+    history: History,
+    contact: Contact,
+    max_age: timedelta,
+    now: datetime,
+    watching_since: datetime,
+    known: Container[str],
 ) -> Findings:
-    """Look at the history, the disk and the certificate.
+    """Look at what one worker says about its backups, its disk and its certificate.
 
     ``watching_since`` is when the checks began: a backup that never ran leaves no history.
     ``known`` are the problems that somebody was told about already.
     """
     found = Findings()
-    max_age = load_max_age(env)
+    if contact.problem or contact.status is None:
+        # What is known is old, so nothing is new and nothing is solved.
+        found.unknown |= set(ALL) - {UNREACHABLE}
+        since = contact.failing_since or now
+        if now - since >= UNREACHABLE_AFTER or UNREACHABLE in known:
+            reason = contact.problem or "it did not answer in time"
+            found.problems[UNREACHABLE] = (
+                f"The worker cannot be used since {_time(since)}: {reason}. Its scheduled backups "
+                "do not depend on this, but nobody is told about other problems until it is solved."
+            )
+        return found
     try:
-        _check_history(found, History(state_folder(env)), now, max_age, watching_since)
+        if not contact.history_ok:
+            raise sqlite3.DatabaseError("the worker cannot read it")
+        _check_history(found, history, now, max_age, watching_since)
     except sqlite3.Error as error:
         log.error("the history of backups cannot be read: %s", error)
         found.unknown |= {FAILED, ERRORS, OVERDUE, CONNECTION, PERMISSION}
         found.problems[HISTORY] = (
             "The history of backups cannot be read, so failed backups are not noticed."
         )
-    _check_space(found, env, SPACE in known)
-    _check_certificate(found, env, now)
+    _check_space(found, contact.status, SPACE in known)
+    _check_certificate(found, contact.status, now)
     return found
 
 
@@ -147,32 +163,20 @@ def _check_errors(found: Findings, history: History, attempt: Attempt) -> None:
         )
 
 
-def _check_space(found: Findings, env: Mapping[str, str], known: bool) -> None:
-    try:
-        config = load_storage_config(env)
-        # Without its disk, the folder would show the free space of another one.
-        check_identity(config.data_dir, config.guard)
-        check_mount(config.data_dir, config.guard)
-        free = shutil.disk_usage(config.data_dir).free
-    except (ConfigError, ArchiveError, OSError) as error:
-        log.warning("the free space is not checked: %s", error)
+def _check_space(found: Findings, status: Status, known: bool) -> None:
+    if status.free is None:  # the worker does not see the right disk
         found.unknown.add(SPACE)
         return
-    limit = config.guard.free_warn
-    if free < limit * (ENOUGH_AGAIN if known else 1):
+    if status.free < status.free_warn * (ENOUGH_AGAIN if known else 1):
         found.problems[SPACE] = (
-            f"Only {size_text(free)} are free on the disk of the archive; this warning comes below "
-            f"{size_text(limit)}. Below {size_text(config.guard.free_min)}, backups stop."
+            f"Only {size_text(status.free)} are free on the disk of the archive; this warning "
+            f"comes below {size_text(status.free_warn)}. Below {size_text(status.free_min)}, "
+            "backups stop."
         )
 
 
-def _check_certificate(found: Findings, env: Mapping[str, str], now: datetime) -> None:
-    path = env.get("OPV_CERT_FILE", "").strip()
-    try:
-        expires = load_certificate(Path(path)).expires if path else None
-    except AuthError as error:
-        log.warning("the certificate is not checked: %s", error)
-        expires = None
+def _check_certificate(found: Findings, status: Status, now: datetime) -> None:
+    expires = status.certificate_expires
     if expires is None:
         found.unknown.add(CERTIFICATE)
     elif expires - now <= EXPIRY_WARNING:

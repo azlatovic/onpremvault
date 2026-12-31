@@ -3,10 +3,21 @@
 {% block title %}Overview{% endblock %}
 {% block head %}
 <script src="/static/app.js" defer></script>
-{% if active %}<noscript><meta http-equiv="refresh" content="10;url=/"></noscript>{% endif %}
+{% if active %}<noscript><meta http-equiv="refresh" content="10;url={{ link("/") }}"></noscript>{% endif %}
 {% endblock %}
 {% block main %}
 {% if notice %}<section class="notice" role="status">{{ notice }}</section>{% endif %}
+{% if others %}
+<section>
+<h2>Workers</h2>
+<table>
+<tr><th>Name</th><th>Status</th><th>Last backup without problems</th></tr>
+{% for each in others %}
+<tr><td><a href="/?worker={{ each.worker.archive_id }}"{% if each.worker == view.worker %} aria-current="true"{% endif %}>{{ each.worker.name }}</a></td><td><span class="status {{ each.level }}">{{ each.text }}</span></td><td class="when">{{ each.success|time }}</td></tr>
+{% endfor %}
+</table>
+</section>
+{% endif %}
 {% if sign_in and sign_in.cause in connection_causes %}
 <section class="critical">
 <span class="status critical">No backup can run: {{ sign_in.cause|cause }}</span>
@@ -21,14 +32,16 @@
 {% endif %}
 <section>
 <div class="top">
-<p>{% if last %}Last attempt: <a href="/runs/{{ last.id }}">{{ last.started|time }}</a> {{ outcome(last) }}{% if last.message %} <span class="muted">{{ last.message }}</span>{% endif %}{% else %}<span class="muted">Nothing is recorded yet. The history begins with the next backup.</span>{% endif %}</p>
-{% if running %}
-<form method="post" action="/stop"><input type="hidden" name="token" value="{{ token }}"><button>Stop backup</button></form>
+<p>{% if last %}Last attempt: <a href="{{ link("/runs/%d"|format(last.id)) }}">{{ last.started|time }}</a> {{ outcome(last) }}{% if last.message %} <span class="muted">{{ last.message }}</span>{% endif %}{% else %}<span class="muted">Nothing is recorded yet. The history begins with the next backup.</span>{% endif %}</p>
+{% if running and running.stoppable %}
+<form method="post" action="/stop"><input type="hidden" name="token" value="{{ token }}"><input type="hidden" name="worker" value="{{ worker_id }}"><button>Stop backup</button></form>
+{% elif running %}
+<span class="muted">This backup can be stopped only inside the worker.</span>
 {% else %}
-<form method="post" action="/start"><input type="hidden" name="token" value="{{ token }}"><button{% if active %} disabled{% endif %}>Run now</button></form>
+<form method="post" action="/start"><input type="hidden" name="token" value="{{ token }}"><input type="hidden" name="worker" value="{{ worker_id }}"><button{% if active or not view.status %} disabled{% endif %}>Run now</button></form>
 {% endif %}
 </div>
-<div id="progress" data-active="{{ 1 if active else 0 }}">
+<div id="progress" data-active="{{ 1 if active else 0 }}" data-worker="{{ worker_id }}">
 {% include "progress.html" %}
 </div>
 </section>
@@ -38,7 +51,7 @@
 <table>
 <tr><th>Time</th><th>Started by</th><th>Result</th><th class="n">Exit code</th><th>Message</th></tr>
 {% for attempt in failed %}
-<tr><td class="when"><a href="/runs/{{ attempt.id }}">{{ attempt.started|time }}</a></td><td>{{ attempt.trigger }}</td><td>{{ outcome(attempt) }}</td><td class="n">{{ attempt.exit_code if attempt.exit_code is not none else "–" }}</td><td>{{ attempt.message }}</td></tr>
+<tr><td class="when"><a href="{{ link("/runs/%d"|format(attempt.id)) }}">{{ attempt.started|time }}</a></td><td>{{ attempt.trigger }}</td><td>{{ outcome(attempt) }}</td><td class="n">{{ attempt.exit_code if attempt.exit_code is not none else "–" }}</td><td>{{ attempt.message }}</td></tr>
 {% endfor %}
 </table>
 </section>
@@ -51,7 +64,7 @@
 <table>
 <tr><th>Name</th><th>Status</th><th>Last run</th><th>Last success</th><th class="n">Items</th><th class="n">Size</th><th class="n">Added</th><th class="n">Changed</th><th class="n">Deleted</th><th class="n">Errors</th></tr>
 {% for row in rows %}
-<tr><td>{{ row.name }}</td><td><span class="status {{ row.level }}">{{ row.text }}</span></td><td class="when"><a href="/runs/{{ row.last.id }}">{{ row.last.started|time }}</a></td><td class="when">{{ row.last_success|time }}</td><td class="n">{{ row.part.items|number }}</td><td class="n">{{ row.part.size|size }}</td><td class="n">{{ row.part.added|number }}</td><td class="n">{{ row.part.changed|number }}</td><td class="n">{{ row.part.deleted|number }}</td><td class="n">{{ row.part.errors|number }}</td></tr>
+<tr><td>{{ row.name }}</td><td><span class="status {{ row.level }}">{{ row.text }}</span></td><td class="when"><a href="{{ link("/runs/%d"|format(row.last.id)) }}">{{ row.last.started|time }}</a></td><td class="when">{{ row.last_success|time }}</td><td class="n">{{ row.part.items|number }}</td><td class="n">{{ row.part.size|size }}</td><td class="n">{{ row.part.added|number }}</td><td class="n">{{ row.part.changed|number }}</td><td class="n">{{ row.part.deleted|number }}</td><td class="n">{{ row.part.errors|number }}</td></tr>
 {% endfor %}
 </table>
 </section>

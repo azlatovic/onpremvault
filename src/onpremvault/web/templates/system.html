@@ -6,7 +6,7 @@
 {% block main %}
 <nav class="ranges" aria-label="Period">
 {% for each in ranges %}
-<a href="/system?days={{ each }}"{% if each == days %} aria-current="true"{% endif %}>{{ each }} days</a>
+<a href="{{ link("/system", days=each) }}"{% if each == days %} aria-current="true"{% endif %}>{{ each }} days</a>
 {% endfor %}
 </nav>
 <div class="charts">
@@ -24,7 +24,7 @@
 <tr><th>Certificate</th><td>{% if certificate_days is not none %}<span class="status {{ "good" if certificate_ok else "critical" }}">{% if certificate_days < 0 %}expired on{% else %}expires on{% endif %} {{ values["certificate_expires"].date() }}{% if certificate_days >= 0 %} (in {{ certificate_days }} days){% endif %}</span>{% else %}–{% endif %}</td><td class="when muted">{{ times.get("certificate_expires")|time }}</td></tr>
 <tr><th>Connection to Microsoft 365</th><td>{% if sign_in %}<span class="status {{ "critical" if sign_in.cause else "good" }}">{% if sign_in.cause %}Problem: {{ sign_in.cause|cause }}{% else %}Sign-in and permissions OK{% endif %}</span>{% else %}–{% endif %}</td><td class="when muted">{{ (sign_in.time if sign_in else none)|time }}</td></tr>
 <tr><th>Mails about problems</th><td><span class="status {{ mails[0] }}">{{ mails[1] }}</span></td><td></td></tr>
-<tr><th>History and logs</th><td>{{ state }}</td><td></td></tr>
+<tr><th>Worker</th><td>{{ view.worker.name }}, archive {{ view.worker.archive_id }}{% if view.status and view.status.settings_locked %}; its settings are locked{% endif %}</td><td class="when muted">{{ view.contact.last|time }}</td></tr>
 </table>
 </section>
 <section>

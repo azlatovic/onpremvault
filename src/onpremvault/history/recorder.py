@@ -60,7 +60,7 @@ class Recorder:
         if folder is None:
             return
         try:
-            self._db = _open(folder)
+            self._db = open_history(folder)
         except (OSError, sqlite3.Error, ValueError) as error:
             self._warn(error)
 
@@ -388,7 +388,7 @@ class Recorder:
         return _text(self._clock())
 
 
-def _open(folder: Path) -> sqlite3.Connection:
+def open_history(folder: Path) -> sqlite3.Connection:
     folder.mkdir(0o700, parents=True, exist_ok=True)
     path = history_file(folder)
     path.touch(0o600)

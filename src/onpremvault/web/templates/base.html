@@ -16,16 +16,32 @@
 {% if logged_in %}
 <nav>
 {% set current = self.title() %}
-{{ tab("/", "Overview", current) }}
-{{ tab("/history", "History", current) }}
-{{ tab("/system", "System", current) }}
-{{ tab("/settings", "Settings", current) }}
+{{ tab(link("/"), "Overview", current) }}
+{{ tab(link("/history"), "History", current) }}
+{{ tab(link("/system"), "System", current) }}
+{{ tab(link("/settings"), "Settings", current) }}
 </nav>
 <form class="logout" method="post" action="/logout"><input type="hidden" name="token" value="{{ token }}"><button>Log out</button></form>
 {% endif %}
 </div></header>
 <main>
 <h1>{{ self.title() }}</h1>
+{% if view %}
+{% if view.workers|length > 1 %}<p class="muted">Worker: {{ view.worker.name }}</p>{% endif %}
+{% if view.contact.problem %}
+<section class="critical">
+<span class="status critical">The worker {{ view.worker.name }} cannot be used: {{ view.contact.problem }}</span>
+<span class="muted">(since {{ view.contact.failing_since|time }}; its scheduled backups do not depend on this page). {% if view.contact.last %}What you see here is from {{ view.contact.last|time }}.{% else %}Nothing is known about it yet.{% endif %}</span>
+</section>
+{% elif not view.contact.history_ok %}
+<section class="critical">
+<span class="status critical">The history of backups cannot be read on the worker</span>
+<span class="muted">Backups do not need it and continue to work. What you see here is the last copy.</span>
+</section>
+{% elif not view.status %}
+<section class="critical"><span class="status critical">The worker {{ view.worker.name }} is slow to answer</span> <span class="muted">What you see here is from {{ view.contact.last|time }}.</span></section>
+{% endif %}
+{% endif %}
 {% block main %}{% endblock %}
 </main>
 <footer>Version {{ version }}. Times are in {{ zone }}. Sizes use 1 GB = 1024³ bytes.</footer>

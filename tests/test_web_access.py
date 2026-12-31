@@ -20,6 +20,7 @@ import pytest
 import requests
 from fake_smtp import FakeSmtp
 from web_tools import PASSWORD, browser, cheap_hashes, log_in, token
+from worker_tools import paired_worker
 
 from onpremvault.cli import main
 from onpremvault.config import ConfigError, load_web_config
@@ -306,4 +307,5 @@ def test_page_settings_do_not_stop_the_mails(
 ) -> None:
     caplog.set_level(logging.ERROR)
     monkeypatch.setenv("OPV_WEB_ALLOW", "nonsense")
-    assert main(["notify"]) == 0
+    with paired_worker():
+        assert main(["notify"]) == 0

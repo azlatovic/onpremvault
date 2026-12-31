@@ -15,13 +15,17 @@ STATE_FILE = "notify.json"
 
 @dataclass
 class NotifyState:
-    """Times are ISO texts. ``sent`` are the open problems that somebody was told about."""
+    """Times are ISO texts. ``sent`` are the open problems that somebody was told about.
+
+    Their keys begin with the archive ID of the worker and a slash.
+    """
 
     since: str = ""
     checked: str = ""
     sent: dict[str, str] = field(default_factory=dict)
     last_mail: str = ""
     error: str = ""
+    joined: dict[str, str] = field(default_factory=dict)  # when each worker was first seen
 
     def time(self, name: str) -> datetime | None:
         value = getattr(self, name)
@@ -35,7 +39,11 @@ def load_state(folder: Path) -> NotifyState:
         state = NotifyState(**{f.name: data[f.name] for f in fields(NotifyState) if f.name in data})
         for name in ("since", "checked", "last_mail"):
             state.time(name)
-        if not isinstance(state.sent, dict) or not isinstance(state.error, str):
+        if not all(isinstance(each, dict) for each in (state.sent, state.joined)):
+            return NotifyState()
+        for since in state.joined.values():
+            datetime.fromisoformat(since)
+        if not isinstance(state.error, str):
             return NotifyState()
     except (TypeError, ValueError):
         return NotifyState()

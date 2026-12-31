@@ -37,8 +37,8 @@ def run_check(env: Mapping[str, str], *, connection_only: bool = False) -> int:
     try:
         print("Microsoft 365")
         if connection_only:
-            return _check_connection(env, recorder, patient=True)
-        connection = _check_connection(env, recorder)
+            return check_connection(env, recorder, patient=True)
+        connection = check_connection(env, recorder)
         print("\nStorage")
         return max(connection, _check_storage(env, recorder))
     finally:
@@ -64,7 +64,7 @@ def _check_storage(env: Mapping[str, str], recorder: Recorder) -> int:
     return EXIT_PROBLEM if state.low_space else EXIT_OK
 
 
-def _check_connection(env: Mapping[str, str], recorder: Recorder, *, patient: bool = False) -> int:
+def check_connection(env: Mapping[str, str], recorder: Recorder, *, patient: bool = False) -> int:
     def sign_in() -> frozenset[str]:
         tokens = CertificateTokenSource(
             config.tenant_id, config.client_id, certificate, config.key_file
