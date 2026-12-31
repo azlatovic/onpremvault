@@ -2,7 +2,8 @@
 
 import re
 from collections.abc import Mapping
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
+from datetime import UTC, datetime
 from ipaddress import ip_address
 from pathlib import Path
 
@@ -26,6 +27,7 @@ class Worker:
     fingerprint: str
     name: str
     token: str = field(repr=False)
+    added: datetime | None = None  # known for everyone that WorkerStore loads
 
     @property
     def url(self) -> str:
@@ -80,11 +82,26 @@ class WorkerStore:
                 raise ValueError(f"{path} is damaged or has no token: {error}") from error
             if path.stem != worker.archive_id:
                 raise ValueError(f"{path} is damaged")
-            workers.append(worker)
+            workers.append(replace(worker, added=_added(path, data)))
         return sorted(workers, key=lambda worker: (worker.name, worker.archive_id))
 
     def save(self, worker: Worker) -> None:
+        path = self._settings / f"{worker.archive_id}.json"
         values = asdict(worker)
+        # Connecting it again, as an upgrade can do, does not make it a new one.
+        try:
+            added = _added(path, read_private(path) or {}) if path.exists() else None
+        except ValueError:
+            added = None  # damaged, and about to be repaired
+        values["added"] = (added or worker.added or datetime.now(UTC)).isoformat()
         # The token first: a worker without one would be an error.
         write_private(self._tokens / f"{worker.archive_id}.json", {"token": values.pop("token")})
-        write_private(self._settings / f"{worker.archive_id}.json", values)
+        write_private(path, values)
+
+
+def _added(path: Path, data: Mapping[str, object]) -> datetime:
+    """Return when a worker was connected. Earlier versions did not write it into the file."""
+    try:
+        return datetime.fromisoformat(str(data["added"])).astimezone(UTC)
+    except (KeyError, ValueError):
+        return datetime.fromtimestamp(path.stat().st_mtime, UTC)

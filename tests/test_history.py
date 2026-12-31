@@ -10,6 +10,7 @@ import subprocess
 import sys
 import threading
 from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -462,6 +463,20 @@ class Past:
         recorder.finish(0, outcome, cause=options.get("cause"))
         recorder.close()
 
+    @contextmanager
+    def running(self, names: set[str]) -> Iterator[None]:
+        """Record a backup that is still running."""
+        recorder = Recorder(self.state, clock=lambda: self.now)
+        recorder.begin("scheduled")
+        recorder.coverage(mailboxes="complete", sites="off")
+        parts = {PartKey("mailbox", name): name for name in names}
+        recorder.run_started(f"{self.now:%Y-%m-%d_%H%M}", parts)
+        try:
+            yield
+        finally:
+            recorder.finish(2, "stopped")
+            recorder.close()
+
     def sign_in(self, cause: str | None) -> None:
         recorder = Recorder(self.state, clock=lambda: self.now)
         recorder.sign_in("check", cause)
@@ -495,6 +510,22 @@ def test_never_successful(past: Past) -> None:
     past.attempt({"ana": 1}, "problem")
     assert past.levels(hours=1) == {"ana": ("warning", "Errors")}
     assert past.levels(hours=27) == {"ana": ("critical", "Never succeeded")}
+
+
+def test_first_backup_is_never_overdue(past: Past) -> None:
+    history = History(past.state)
+    past.attempt({"ana": 0}, "stopped")
+    assert not history.is_first_backup()
+    past.now += timedelta(hours=1)
+    with past.running({"ana"}):
+        assert history.is_first_backup()
+        assert past.levels(hours=99) == {"ana": ("warning", "Running")}
+    past.now += timedelta(hours=1)
+    past.attempt({"ana": 1}, "problem")
+    past.now += timedelta(hours=1)
+    with past.running({"ana"}):
+        assert not history.is_first_backup()  # it had its chance
+        assert past.levels(hours=99) == {"ana": ("critical", "Never succeeded")}
 
 
 def test_unfinished_and_failed_attempts(past: Past) -> None:

@@ -131,6 +131,18 @@ def test_interrupted_and_running(world: World, monkeypatch: pytest.MonkeyPatch) 
     recorder.close()
 
 
+def test_no_mail_during_the_first_backup(world: World) -> None:
+    assert world.notify() == []
+    with world.past.running({"ana@example.com"}):
+        assert world.notify(hours=27) == world.notify(hours=48) == []
+    mail = world.one(minutes=5)  # it was stopped, and there still is no backup
+    assert "No successful backup for more than 26 hours: ana@example.com" in mail
+    with world.past.running({"ana@example.com"}):
+        assert world.notify(hours=1) == []  # neither solved nor new
+    world.past.attempt({"ana@example.com": 0})
+    assert "1 solved" in world.one(minutes=5)
+
+
 def test_failure_keeps_older_errors(world: World) -> None:
     world.past.attempt({"ana@example.com": 1}, "problem")
     world.one()
