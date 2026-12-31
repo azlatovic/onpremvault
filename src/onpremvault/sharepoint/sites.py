@@ -58,7 +58,7 @@ def select_sites(client: GraphClient, config: SiteConfig) -> SiteSelection:
         site = _site(data)
         if site.id in found:
             return
-        matching = {excluded for excluded in config.excluded if _covers(excluded, site.url)}
+        matching = {excluded for excluded in config.excluded if covers(excluded, site.url)}
         unused.difference_update(matching)
         if matching:
             return
@@ -115,7 +115,7 @@ def _lookup(url: str) -> str:
     return f"/sites/{parts.netloc}" + (f":{quote(parts.path)}" if parts.path else "")
 
 
-def _covers(excluded: str, url: str) -> bool:
+def covers(excluded: str, url: str) -> bool:
     """Tell whether an address is an excluded one or below it."""
     rest = url.removeprefix(excluded)
     if url == excluded:

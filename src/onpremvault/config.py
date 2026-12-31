@@ -56,7 +56,7 @@ def load_connection_config(env: Mapping[str, str]) -> ConnectionConfig:
     client_id = required("OPV_CLIENT_ID")
     cert_file = readable_file("OPV_CERT_FILE")
     key_file = readable_file("OPV_KEY_FILE")
-    features = _parse_features(env.get("OPV_FEATURES", ""), problems)
+    features = parse_features(env.get("OPV_FEATURES", ""), problems)
 
     if problems:
         raise ConfigError("\n".join(problems))
@@ -246,6 +246,15 @@ def load_max_age(env: Mapping[str, str]) -> timedelta:
     return timedelta(hours=hours)
 
 
+def load_backup_wait(env: Mapping[str, str]) -> timedelta:
+    """Read how long a scheduled backup waits for another one."""
+    problems: list[str] = []
+    minutes = _number(env, "OPV_BACKUP_WAIT_MINUTES", 120, 24 * 60, problems)
+    if problems:
+        raise ConfigError("\n".join(problems))
+    return timedelta(minutes=minutes)
+
+
 def load_web_config(env: Mapping[str, str]) -> WebConfig:
     """Read the settings of the status page from ``env``, reporting all problems at once."""
     problems: list[str] = []
@@ -337,7 +346,7 @@ _SHIFT = {"": 0, "M": 20, "G": 30, "T": 40}
 _MAILBOX = re.compile(r"[^@\s/]+@[^@\s/]+|[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 
 
-def _parse_features(value: str, problems: list[str]) -> tuple[Feature, ...]:
+def parse_features(value: str, problems: list[str]) -> tuple[Feature, ...]:
     """Parse a comma list of feature names; an empty value means the defaults."""
     if not value.strip():
         return DEFAULT_FEATURES

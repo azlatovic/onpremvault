@@ -30,6 +30,7 @@ WRONG_ARCHIVE = "wrong-archive"
 ARCHIVE = "archive"
 INDEX = "index"
 SETTINGS = "settings"
+BUSY = "busy"
 OTHER = "other"
 
 # The problems of the connection to Microsoft 365 that 'opv check --connection' can find, too.
@@ -47,6 +48,7 @@ _TEXTS = {
     ARCHIVE: "the archive could not be used",
     INDEX: "the local index could not be used",
     SETTINGS: "the settings are not complete or not valid",
+    BUSY: "another backup is still running",
     OTHER: "the reason is on the status page",
 }
 

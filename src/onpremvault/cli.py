@@ -9,6 +9,7 @@ from onpremvault import __version__
 from onpremvault.archive_commands import parse_time, run_gc, run_init, run_reindex, run_view
 from onpremvault.backup_command import run_backup
 from onpremvault.check import run_check
+from onpremvault.managed import run_settings
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -50,10 +51,20 @@ def build_parser() -> argparse.ArgumentParser:
     )
     backup.add_argument(
         "--trigger",
-        choices=("manual", "scheduled"),
+        choices=("manual", "scheduled", "admin"),
         default="manual",
-        help="what the history of backups shows as the reason (default: manual)",
+        help="what the history of backups shows as the reason (default: manual). A scheduled "
+        "one waits for another one, up to OPV_BACKUP_WAIT_MINUTES (default: 120)",
     )
+    settings = commands.add_parser(
+        "settings",
+        help="show or change what is backed up",
+        description="Show the client ID, features, mailboxes and sites, or change them, for "
+        "example: opv settings mailboxes=all sites=https://example.sharepoint.com/sites/a. The new "
+        "values are stored in OPV_CONFIG_DIR, win over the environment, and are recorded in the archive. The "
+        "admin can change the same settings, unless OPV_WORKER_SETTINGS_LOCKED is 1.",
+    )
+    settings.add_argument("changes", nargs="*", metavar="name=value", help="lists have commas")
     web = commands.add_parser(
         "web",
         help="show the status page on this computer",
@@ -115,6 +126,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return run_init(os.environ, existing=args.existing)
     if args.command == "backup":
         return run_backup(os.environ, args.trigger)
+    if args.command == "settings":
+        return run_settings(os.environ, args.changes)
     if args.command == "web":
         from onpremvault.web.command import run_web  # needs the optional extra "web"
 

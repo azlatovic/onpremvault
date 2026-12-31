@@ -16,6 +16,7 @@ from onpremvault.graph.auth import (
 )
 from onpremvault.graph.permissions import check_permissions, is_read_only
 from onpremvault.history import Recorder
+from onpremvault.managed import describe_sources, effective_env
 from onpremvault.storage import Archive, ArchiveError, describe_error
 from onpremvault.storage.guard import size_text
 
@@ -71,6 +72,7 @@ def _check_connection(env: Mapping[str, str], recorder: Recorder, *, patient: bo
         return token_roles(tokens.get_token())
 
     try:
+        env = effective_env(env)
         config = load_connection_config(env)
         certificate = load_certificate(config.cert_file)
         recorder.sample("check", certificate_expires=certificate.expires)
@@ -82,7 +84,10 @@ def _check_connection(env: Mapping[str, str], recorder: Recorder, *, patient: bo
         print(f"ERROR: {error}", file=sys.stderr)
         return EXIT_CANNOT_CHECK
 
-    print("Sign-in: OK\n")
+    print("Sign-in: OK")
+    if sources := describe_sources(env):
+        print(f"Changed with the status page or 'opv settings': {sources}")
+    print()
     report = check_permissions(config.features, roles)
     recorder.sample("check", permissions=report)
     recorder.sign_in("check", PERMISSION if report.missing else None)
