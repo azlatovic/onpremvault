@@ -6,8 +6,11 @@ import json
 import os
 import re
 import shutil
+import socket
 import subprocess
+import sys
 from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -176,6 +179,49 @@ def test_locked(page: str, monkeypatch: pytest.MonkeyPatch) -> None:
     text = browser.get(f"{page}/microsoft", timeout=20).text
     assert "locked" in text and "<button disabled>Save" in text
     assert post(page, "/microsoft", **form).status_code == 400
+
+
+@contextmanager
+def worker_process(tmp_path: Path) -> Iterator[None]:
+    """Run ``opv worker`` as a service does: with the environment from when it was started."""
+    with socket.create_server(("127.0.0.1", 0)) as free:
+        port = free.getsockname()[1]
+    env = dict(os.environ) | {"OPV_WORKER_PORT": str(port), "OPV_WORKER_HOST": "127.0.0.1"}
+    opv = [sys.executable, "-m", "onpremvault"]
+    log = tmp_path / "worker.log"
+    with log.open("wb") as output:
+        process = subprocess.Popen([*opv, "worker"], env=env, stdout=output, stderr=output)
+    try:
+        made = subprocess.run([*opv, "worker-token"], env=env, capture_output=True, check=True)
+        subprocess.run([*opv, "pair"], env=env, input=made.stdout, capture_output=True, check=True)
+        yield
+    finally:
+        process.terminate()
+        process.wait(20)
+
+
+def test_lock_applies_to_a_worker_that_runs_already(
+    setup: Setup, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env_file = tmp_path / "opv.env"
+    env_file.write_text('OPV_FEATURES="mail"\n')
+    monkeypatch.setenv("OPV_ENV_FILE", str(env_file))
+    changes = setup.data / ".system/settings-changes.jsonl"
+    with worker_process(tmp_path), serve_page() as url:
+        form = form_of(url)
+        del form["calendar"]
+        assert "Saved." in post(url, "/microsoft", **form).text  # the form itself works
+        saved, recorded = settings_file(), changes.read_bytes()
+        assert "calendar" not in saved["features"]
+
+        form = form_of(url) | {"calendar": "yes"}  # a window that was open before
+        with env_file.open("a") as file:
+            file.write("OPV_WORKER_SETTINGS_LOCKED=1\n")
+        answer = post(url, "/microsoft", **form)
+        assert answer.status_code == 400
+        assert "settings are locked in this worker" in answer.text
+        assert "<button disabled>Save" in answer.text
+        assert settings_file() == saved and changes.read_bytes() == recorded
 
 
 def test_check_connection(page: str) -> None:

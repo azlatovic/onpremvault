@@ -27,6 +27,9 @@
 <span class="muted">(checked {{ sign_in.time|time }})</span>
 </section>
 {% endif %}
+{% if first_backup %}
+<section class="notice"><span class="status warning">The first backup is running. It copies everything, so it can take many hours.</span></section>
+{% endif %}
 {% if overdue %}
 <section class="critical">
 <span class="status critical">{% if last_success %}No backup without problems since {{ last_success|time }}{% else %}No backup has ended without problems yet{% endif %}</span>

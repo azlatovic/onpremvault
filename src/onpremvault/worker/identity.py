@@ -1,5 +1,6 @@
 """What a worker proves itself with, a certificate, and what it accepts, a token."""
 
+import fcntl
 import hashlib
 import hmac
 import os
@@ -29,6 +30,19 @@ def ensure_certificate(secrets_dir: Path) -> tuple[Path, Path]:
     cert_file, key_file = secrets_dir / CERT_FILE, secrets_dir / KEY_FILE
     if cert_file.exists() and key_file.exists():
         return cert_file, key_file
+    secrets_dir.mkdir(FOLDER_MODE, parents=True, exist_ok=True)
+    # 'opv worker' and 'opv worker-token' may both be the first; they must get the same one.
+    descriptor = os.open(secrets_dir / "worker-cert.lock", os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        if not (cert_file.exists() and key_file.exists()):
+            _create_certificate(cert_file, key_file)
+    finally:
+        os.close(descriptor)
+    return cert_file, key_file
+
+
+def _create_certificate(cert_file: Path, key_file: Path) -> None:
     key = ec.generate_private_key(ec.SECP256R1())
     name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, socket.gethostname()[:64])])
     now = datetime.now(UTC)
@@ -43,7 +57,6 @@ def ensure_certificate(secrets_dir: Path) -> tuple[Path, Path]:
         .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
         .sign(key, hashes.SHA256())
     )
-    secrets_dir.mkdir(FOLDER_MODE, parents=True, exist_ok=True)
     # The certificate comes last: until it exists, both are made again.
     cert_file.unlink(missing_ok=True)
     _write(
@@ -55,7 +68,6 @@ def ensure_certificate(secrets_dir: Path) -> tuple[Path, Path]:
         ),
     )
     _write(cert_file, certificate.public_bytes(serialization.Encoding.PEM))
-    return cert_file, key_file
 
 
 def _write(path: Path, content: bytes) -> None:

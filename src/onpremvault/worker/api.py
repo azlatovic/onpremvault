@@ -32,6 +32,7 @@ from onpremvault.graph.auth import AuthError, load_certificate
 from onpremvault.history import Cursor, History, Recorder
 from onpremvault.managed import (
     Conflict,
+    Locked,
     Refused,
     Unavailable,
     change_settings,
@@ -284,8 +285,15 @@ class _Calls:
     ) -> JSONResponse:
         try:
             after = change_settings(
-                self._env, changes, by=client, revision=revision, sign_in=self._sign_in
+                self._env,
+                changes,
+                by=client,
+                revision=revision,
+                respect_lock=True,
+                sign_in=self._sign_in,
             )
+        except Locked:
+            return self._error(409, "locked", LOCKED_REASON)
         except Refused as error:
             return self._error(422, "refused", *error.reasons)
         except Conflict as error:
@@ -294,7 +302,7 @@ class _Calls:
             log.warning("a change of the settings was not possible: %s", error.__cause__)
             return self._error(503, "unavailable", str(error))
         log.info("settings changed by %s", client)
-        return self._reply(settings=after, revision=revision_of(after), locked=False)
+        return self._reply(settings=after, revision=revision_of(after), locked=is_locked(self._env))
 
     def check(self, request: Request) -> JSONResponse:
         if not self._checking.acquire(blocking=False):

@@ -76,8 +76,7 @@ def find_problems(
             # A new tenant without its app yet: nothing can run, and somebody is working on it.
             found.unknown |= {FAILED, ERRORS, OVERDUE, CONNECTION, PERMISSION}
         else:
-            # The time for the first backup begins when the settings for it are there.
-            since = max(watching_since, contact.status.settings_changed or watching_since)
+            since = history.expected_since(watching_since, contact.status.settings_changed)
             _check_history(found, history, now, max_age, since)
     except sqlite3.Error as error:
         log.error("the history of backups cannot be read: %s", error)
@@ -111,10 +110,10 @@ def _check_history(
                 f"No successful backup for more than {hours} hours: {_line(status.name)}; "
                 f"{last if status.last_success else 'there never was one'}."
             )
-    if not statuses and history.last_success() is None:
-        began = min([since, *(a.started for a in attempts)])
-        if now - began > max_age:
-            found.problems[OVERDUE] = f"There was no successful backup for more than {hours} hours."
+    if history.is_first_backup():
+        found.unknown.add(OVERDUE)  # it takes as long as it takes: nothing new, nothing solved
+    elif not statuses and history.last_success() is None and now - since > max_age:
+        found.problems[OVERDUE] = f"There was no successful backup for more than {hours} hours."
 
 
 def _check_sign_in(found: Findings, last: SignIn | None, failed: Attempt | None) -> bool:

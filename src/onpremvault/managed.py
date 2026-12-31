@@ -6,6 +6,7 @@ They are stored in ``worker.json`` in OPV_CONFIG_DIR and win over the environmen
 import fcntl
 import hashlib
 import json
+import logging
 import os
 import re
 import sys
@@ -13,6 +14,7 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from pathlib import Path
 
 from onpremvault.config import (
     ConfigError,
@@ -28,13 +30,18 @@ from onpremvault.graph.auth import (
     SignInUnavailable,
     load_certificate,
 )
-from onpremvault.local import config_folder, read_private, write_private
+from onpremvault.local import config_folder, prepare_private, read_private
 from onpremvault.sharepoint.sites import covers
 from onpremvault.storage import ArchiveError, record_settings_change
+
+log = logging.getLogger(__name__)
 
 FILE = "worker.json"
 CLIENT_ID = "client_id"
 LOCKED = "OPV_WORKER_SETTINGS_LOCKED"
+# The file from which the environment of the services comes on a server; see is_locked.
+ENV_FILE = "OPV_ENV_FILE"
+DEFAULT_ENV_FILE = "/etc/onpremvault/opv.env"
 
 # Exactly these can be changed. All but the client ID are lists.
 NAMES = {
@@ -49,6 +56,7 @@ MAIL_FEATURES = frozenset({"mail", "calendar", "contacts"})
 MAX_ENTRIES = 10_000
 MAX_LENGTH = 1000
 
+_LOCK_LINE = re.compile(rf"\s*(?:export\s+)?{LOCKED}\s*=(.*)")
 _GUID = re.compile(r"[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
 
 Value = str | list[str]
@@ -63,7 +71,11 @@ class Refused(Exception):
 
 
 class Conflict(Exception):
-    """The settings are not those that the change was based on, or they are locked."""
+    """The settings are not those that the change was based on."""
+
+
+class Locked(Exception):
+    """Only ``opv settings`` may change the settings."""
 
 
 class Unavailable(Exception):
@@ -141,8 +153,25 @@ def revision_of(settings: Mapping[str, Value]) -> str:
 
 
 def is_locked(env: Mapping[str, str]) -> bool:
-    """Tell whether only ``opv settings`` may change them. Anything but 0 or empty locks them."""
-    return env.get(LOCKED, "").strip() not in ("", "0")
+    """Tell whether only ``opv settings`` may change them. Anything but 0 or empty locks them.
+
+    A service has the environment from when it was started. So the file it came from counts, too:
+    the lock applies as soon as it is written there, not only after a restart.
+    """
+    return env.get(LOCKED, "").strip() not in ("", "0") or _is_locked_in_file(env)
+
+
+def _is_locked_in_file(env: Mapping[str, str]) -> bool:
+    path = Path(env.get(ENV_FILE, "").strip() or DEFAULT_ENV_FILE)
+    try:
+        lines = path.read_text("utf-8", errors="replace").splitlines()
+    except (FileNotFoundError, NotADirectoryError):
+        return False  # the environment comes from somewhere else
+    except OSError as error:
+        log.error("%s cannot be read, so the settings count as locked: %s", path, error)
+        return True
+    values = [match[1] for line in lines if (match := _LOCK_LINE.match(line))]
+    return bool(values) and values[-1].strip().strip("\"'").strip() not in ("", "0")
 
 
 def try_sign_in(env: Mapping[str, str]) -> None:
@@ -160,13 +189,21 @@ def change_settings(
     *,
     by: str,
     revision: str | None = None,
+    respect_lock: bool = False,
     clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     sign_in: Callable[[Mapping[str, str]], None] = try_sign_in,
 ) -> dict[str, Value]:
     """Check the changes, record them in the archive, and only then store them.
 
-    ``revision`` is what the change is based on. Returns the settings that apply now.
+    ``revision`` is what the change is based on. Returns the settings that apply now. Whatever is
+    refused leaves no record. ``respect_lock`` is for everybody but ``opv settings``.
     """
+
+    def check_lock() -> None:
+        if respect_lock and is_locked(env):
+            raise Locked
+
+    check_lock()
     if reasons := _shape_problems(changes):
         raise Refused(*reasons)
     with _only_one(env):
@@ -187,19 +224,20 @@ def change_settings(
         stored = load_managed(env).settings | changed
         try:
             storage = load_storage_config(env)
-            record_settings_change(
-                storage.data_dir,
-                storage.guard,
-                {
-                    "time": now.isoformat(timespec="seconds"),
-                    "by": by,
-                    "old": {name: before[name] for name in changed},
-                    "new": changed,
-                },
-            )
-            write_private(
-                config_folder(env) / FILE, {"changed": now.isoformat(), "settings": stored}
-            )
+            content = {"changed": now.isoformat(), "settings": stored}
+            with prepare_private(config_folder(env) / FILE, content) as put_in_place:
+                check_lock()  # again: waiting for others and signing in can take a while
+                record_settings_change(
+                    storage.data_dir,
+                    storage.guard,
+                    {
+                        "time": now.isoformat(timespec="seconds"),
+                        "by": by,
+                        "old": {name: before[name] for name in changed},
+                        "new": changed,
+                    },
+                )
+                put_in_place()
         except (ArchiveError, ConfigError, OSError) as error:
             raise Unavailable(
                 "The change cannot be recorded in the archive or stored, so nothing was changed."

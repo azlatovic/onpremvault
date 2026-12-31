@@ -317,17 +317,33 @@ class Pages:
         found = []
         for worker in view.workers if len(view.workers) > 1 else []:
             contact, status = self._fleet.contact(worker), self._fleet.status(worker)
-            success = self._fleet.history(worker).last_success()
-            late = success is None or self._clock() - success > self._max_age
-            level, text = ("critical", "Overdue") if late else ("good", "OK")
+            history = self._fleet.history(worker)
+            success, first = history.last_success(), history.is_first_backup()
             if status and status.waiting and success is None:
                 level, text = "warning", "Waiting for its client ID"
+            elif first:
+                level, text = "warning", "First backup, running"
+            elif self._is_overdue(worker, history, success):
+                level, text = "critical", "Overdue"
+            else:
+                level, text = ("good", "OK") if success else ("warning", "No complete backup yet")
             if contact.problem:
                 level, text = "critical", f"Not usable: {contact.problem}"
-            elif status and status.running:
+            elif status and status.running and not first:
                 text += ", running"
             found.append({"worker": worker, "level": level, "text": text, "success": success})
         return found
+
+    def _is_overdue(self, worker: Worker, history: History, success: datetime | None) -> bool:
+        if success is None:
+            if history.is_first_backup():
+                return False
+            status = self._fleet.contact(worker).status
+            assert worker.added
+            success = history.expected_since(
+                worker.added, status.settings_changed if status else None
+            )
+        return self._clock() - success > self._max_age
 
     # --- pages
 
@@ -343,8 +359,8 @@ class Pages:
                 break
             if attempt.outcome not in ("running", "busy"):
                 failed.append(attempt)
-        first = history.attempts(limit=1, offset=max(0, history.count() - 1))
-        reference = success or (first[0].started if first else None)
+        waiting = view.status is not None and view.status.waiting
+        overdue = self._is_overdue(view.worker, history, success)
         return self.page(
             request,
             "overview.html",
@@ -356,8 +372,9 @@ class Pages:
             last_success=success,
             sign_in=history.sign_in(),
             connection_causes=CONNECTION,
-            waiting=view.status is not None and view.status.waiting,
-            overdue=reference is not None and now - reference > self._max_age,
+            waiting=waiting,
+            overdue=overdue and not (waiting and success is None),
+            first_backup=history.is_first_backup(),
             max_age_hours=self._max_age // timedelta(hours=1),
             notice=NOTICES.get(request.query_params.get("notice", "")),
             **_activity(view.status),

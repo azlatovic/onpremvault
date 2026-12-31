@@ -4,6 +4,7 @@ import io
 import json
 import logging
 import os
+import re
 import socket
 import sqlite3
 import ssl
@@ -569,6 +570,47 @@ def test_worker_that_is_off(mails: FakeSmtp, state: Path) -> None:
     with paired_worker():
         (mail,) = notify(mails, NOW + timedelta(hours=41))
     assert "2 solved" in mail
+
+
+def test_new_worker_is_not_overdue(tmp_path: Path) -> None:
+    def shown() -> str:
+        text = browser.get(f"{url}/?worker={SECOND}", timeout=20).text
+        return " ".join(re.findall(r'<span class="status \w+">[^<]*', text))
+
+    path = Path(os.environ["OPV_CONFIG_DIR"]) / f"workers/{SECOND}.json"
+    env = other_env(tmp_path / "second", SECOND)
+    with paired_worker(), running_worker(env, name="new") as second, serve_page() as url:
+        pair(second)
+        past = Past(Path(env["OPV_STATE_DIR"]))
+        past.now = datetime.now(UTC)
+        assert 'warning">No complete backup yet' in shown() and "critical" not in shown()
+
+        data = json.loads(path.read_text())
+        old = (past.now - timedelta(hours=27)).isoformat()
+        path.write_text(json.dumps(data | {"added": old}))
+        assert 'critical">Overdue' in shown() and "No backup has ended" in shown()
+        with past.running({"ana@example.com"}):
+            text = shown()
+            assert 'warning">First backup, running' in text and "critical" not in text
+            assert "The first backup is running" in text
+        pair(second)  # again, as an upgrade can do
+        assert json.loads(path.read_text())["added"] == old
+        past.attempt({"ana@example.com": 0})
+        assert "critical" not in shown() and "first" not in shown().lower()
+
+
+def test_worker_of_an_earlier_version_has_a_date(tmp_path: Path) -> None:
+    with running_worker() as worker:
+        pair(worker)
+    path = Path(os.environ["OPV_CONFIG_DIR"]) / f"workers/{ARCHIVE}.json"
+    data = json.loads(path.read_text())
+    del data["added"]
+    path.write_text(json.dumps(data))
+    os.utime(path, (NOW.timestamp(),) * 2)
+    store = WorkerStore.from_env(os.environ)
+    assert store.load()[0].added == NOW
+    store.save(worker.worker)
+    assert store.load()[0].added == NOW
 
 
 def test_one_worker_does_not_hold_up_the_others(mails: FakeSmtp, tmp_path: Path) -> None:

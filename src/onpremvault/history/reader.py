@@ -268,8 +268,27 @@ class History:
             row = db.execute("SELECT max(finished) FROM attempts WHERE outcome = 'ok'").fetchone()
         return _time(row[0])
 
+    def is_first_backup(self) -> bool:
+        """Tell whether a backup is running and none has ever finished. It can take days."""
+        with self._db() as db:
+            finished = db.execute(
+                "SELECT 1 FROM attempts WHERE outcome IN ('ok', 'problem') LIMIT 1"
+            ).fetchone()
+        return finished is None and self.running() is not None
+
+    def expected_since(self, added: datetime, settings_changed: datetime | None) -> datetime:
+        """Return since when there should be a successful backup, if there never was one.
+
+        That is when the worker was added, or got the settings it needs, or its first attempt.
+        """
+        with self._db() as db:
+            first = _time(db.execute("SELECT min(started) FROM attempts").fetchone()[0])
+        since = max(added, settings_changed or added)
+        return min(since, first) if first else since
+
     def statuses(self, now: datetime, max_age: timedelta) -> list[PartStatus]:
         """Return every mailbox and site that was ever backed up, as of its last attempt."""
+        first_backup = self.is_first_backup()
         with self._db() as db:
             rows = db.execute(
                 f"""
@@ -291,7 +310,7 @@ class History:
                 GROUP BY p.kind, p.key ORDER BY p.kind, r.name
                 """
             ).fetchall()
-        return [_status(row, now, max_age) for row in rows]
+        return [_status(row, now, max_age, first_backup) for row in rows]
 
     def sign_in(self) -> SignIn | None:
         """Return how the newest sign-in went, None if there is none yet."""
@@ -394,13 +413,15 @@ def _part(row: tuple[Any, ...]) -> Part:
     return Part(kind, key, name, state, bool(complete), *rest)
 
 
-def _status(row: tuple[Any, ...], now: datetime, max_age: timedelta) -> PartStatus:
+def _status(
+    row: tuple[Any, ...], now: datetime, max_age: timedelta, first_backup: bool
+) -> PartStatus:
     first, success, off, *rest = row
     part, attempt = _part(tuple(rest[:_PARTS])), _attempt(tuple(rest[_PARTS:]))
     last_success = _time(success)
     if off:
         level, text = "off", "Not selected"
-    elif now - (last_success or datetime.fromisoformat(first)) > max_age:
+    elif not first_backup and now - (last_success or datetime.fromisoformat(first)) > max_age:
         level, text = "critical", "Overdue" if last_success else "Never succeeded"
     elif attempt.outcome == "running":
         level, text = "good" if last_success else "warning", "Running"
