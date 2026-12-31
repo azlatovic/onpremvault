@@ -31,8 +31,12 @@ taken over by an attacker.
 - **A scheduled backup cannot be stopped through the API.** `backup/stop` ends only a backup that was
   started through the API. An administrator can still stop any backup inside the worker.
 - A scheduled backup that finds another one running waits for its end. If that one was complete, the
-  scheduled one is not needed; otherwise it runs. So nobody can block the schedule by starting and
-  stopping backups through the API.
+  scheduled one is not needed; otherwise it runs. While it waits, the API starts no new backup (409).
+- It waits **two hours at most** (a setting of the worker). Then it gives up, and this is recorded as a
+  failed attempt with its own kind of problem, "another backup is still running", so a mail is sent.
+  The running backup continues, but from then on it can no longer be stopped through the API,
+  because it now takes the place of the scheduled one.
+- So nobody can block the schedule by starting and stopping backups through the API.
 
 ### Who may do what
 
@@ -93,11 +97,12 @@ All of them are below `/v1/` and use JSON.
 | `PUT settings` | change them |
 | `POST check` | check sign-in and permissions now, at most once a minute |
 | `POST backup/start` | start `opv backup` |
-| `POST backup/stop` | end a backup that was started through the API |
+| `POST backup/stop` | end a backup that was started through the API, unless the schedule relies on it |
 | `GET certificate` | the public certificate for Entra ID, for the setup script |
 
 Answers: 400 or 422 for a wrong request, with reasons; 401 wrong token; 403 wrong address; 409 a
-backup is running already, or the settings have changed in the meantime; 429 too often; 503 the
+backup is running or waiting already, this backup cannot be stopped here, or the settings have changed
+in the meantime; 429 too often; 503 the
 archive cannot be used now.
 
 **There is no call** for keys or the token, names or content of archived items, paths, free commands,
@@ -176,7 +181,7 @@ data of another.
 **Someone takes over the admin.** They could
 
 - see names of mailboxes and sites, numbers, IDs and settings, and get the mail password
-- start backups, and stop those started through the API
+- start backups, and stop those started through the API, unless the schedule relies on them
 - **reduce what is backed up**, down to one mailbox or site; the record in the archive shows it, but
   no mail can be trusted any more
 - suppress or fake mails and the page
@@ -207,15 +212,26 @@ need a new owner or a mapped mount.
 - The web page no longer needs to read `/data`.
 - If only the admin fails, nobody gets a mail about it. The page and the mails should therefore be
   looked at from time to time.
+- **Proxmox can back up the admin completely.** Its container has no bind mount: settings, passwords,
+  worker tokens and history are all on its own disk. A scheduled Proxmox backup (vzdump) of the admin
+  container therefore covers everything, and restoring it brings the admin back with its workers.
+  The README recommends it. Such a backup contains the mail password and the tokens, so it must be
+  stored as safely as the admin itself. For workers this is different: vzdump leaves out bind mounts,
+  so the archive is not in it and needs its own second copy.
+- A first backup that takes longer than the maximum wait leads to one mail about a problem, although
+  nothing is wrong. It is solved with the next complete backup.
 - The admin needs a fixed address, or a DHCP reservation.
 - **`.system/config/smtp.json` ends with M7c.** The worker then no longer knows the mail server, and one
   admin serves several tenants, whose disks should not contain each other's settings. An existing file
-  stays, but is no longer updated. After losing the admin, the mail server must be entered again.
+  stays, but is no longer updated. After losing the admin without a Proxmox backup of it, the mail
+  server must be entered again.
 
 ### Tests that must exist
 
 - With no admin at all, and with one that keeps starting and stopping backups, the scheduled backup
   still finishes.
+- A scheduled backup that waits too long gives up, is recorded as a problem and does not disturb the
+  running one, which can then no longer be stopped through the API.
 - Wrong token, foreign address, wrong fingerprint and another archive or tenant ID are refused, and with
   a wrong fingerprint no token is sent.
 - No answer and no log line contains the key, the token, or the name of an archived item.

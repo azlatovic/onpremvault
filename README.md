@@ -41,6 +41,10 @@ git clone https://github.com/azlatovic/onpremvault.git && cd onpremvault/deploy/
 - The data folder must be new, empty or an existing archive of the same container user. A folder with
   content is never changed; an existing archive is used only after you confirm its ID.
 - **The data folder is not part of Proxmox backups of the container.** It needs a second copy.
+- Planned, not available yet: the status page moves to an admin container of its own
+  ([ADR 0002](docs/adr/0002-worker-api.md)). It will have no data folder, so a scheduled Proxmox backup
+  (vzdump) of it covers its settings, passwords and history. **We recommend setting one up then**, and
+  storing it safely, because it contains the passwords.
 - The key is created inside the container and stays there (`/var/lib/onpremvault/secrets`). The script
   shows the certificate, which you **add** to the app registration in Entra. For a new app, use
   `deploy/entra-setup.ps1`.
