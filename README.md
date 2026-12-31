@@ -78,6 +78,17 @@ What is backed up can be changed on the same page. **For another tenant**, "Add 
 the command for the Proxmox host, or run `install.sh --new` there. Every tenant has its own container, key,
 app and archive.
 
+**Removing a tenant:** "Remove tenant" on the page shows the command for the Proxmox host. It is
+`install.sh --remove-worker ID`, with the number of the container or the ID of its archive. Use `--dry-run`
+to see everything first.
+
+- It refuses while a backup of this worker runs. It then makes the admin forget the worker and deletes only
+  that container.
+- The archive stays in its folder, and `install.sh --data FOLDER` can use it again. Only `--delete-archive`
+  deletes it, after you have typed the first 8 characters of its ID.
+- It shows the thumbprint of the certificate to remove from the app in Microsoft Entra, and the Proxmox
+  backups of the container. They stay and contain its key.
+
 **What to back up yourself:**
 
 - **Admin:** set up a scheduled Proxmox backup (vzdump) of its container. It covers everything the admin

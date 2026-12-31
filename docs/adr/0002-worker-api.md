@@ -192,6 +192,8 @@ the archive, so the format version stays 2.
   are: one mail per problem, and one when it is solved.
 - New problem: a worker cannot be reached, or is not accepted, for 30 minutes. While that lasts,
   nothing else about this worker counts as solved.
+- `opv unpair` makes the admin forget a worker: its address, its token and what was sent about it. The
+  worker is not asked, so this also works when it is gone. No mail is sent about it from then on.
 - Each worker is asked on its own, with short time limits. One that is slow or off does not delay the
   others.
 

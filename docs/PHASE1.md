@@ -175,6 +175,17 @@ the first backup runs; the first tenant is not affected.
 
 **Accept:** `docker compose up -d` in `opv-dev` runs nightly backups to `/data/dev`.
 
+## Removing a tenant (after M7d)
+
+- `install.sh --remove-worker ID`: refuses during a backup, disconnects the worker from the admin, and
+  deletes only its container. The page shows the command and cannot remove anything itself
+- The archive stays, unless `--delete-archive` is used and the start of its ID is typed. Links are never
+  followed out of its folder
+- Shows the certificate to remove from the app and the Proxmox backups that contain the key
+
+**Accept:** `--dry-run` changes nothing; a running backup is refused; after the removal there are no mails
+about this worker, the other workers and the admin go on; the archive can be used by a new worker.
+
 ## Later
 
 - To Do tasks as JSON (feature `todo`, off by default). Needs `Tasks.Read.All`.
