@@ -13,6 +13,22 @@ class NotEnoughSpace(Exception):
     """One file does not fit on the disk; smaller ones still may."""
 
 
+class DiskMissing(ArchiveError):
+    """The data folder does not exist or is not on a mounted disk."""
+
+
+class DiskFull(ArchiveError):
+    """There is less free space than the minimum."""
+
+
+class DiskFailed(ArchiveError):
+    """The disk does not return what was written to it."""
+
+
+class WrongArchive(ArchiveError):
+    """The folder contains no archive, or the one of another installation or tenant."""
+
+
 class ArchiveLocked(ArchiveError):
     """Another process is writing to the archive."""
 

@@ -10,7 +10,15 @@ from pathlib import Path
 from typing import Any
 
 from onpremvault.storage.disk import Disk
-from onpremvault.storage.errors import ArchiveError, DamagedFile, is_disk_failure
+from onpremvault.storage.errors import (
+    ArchiveError,
+    DamagedFile,
+    DiskFailed,
+    DiskFull,
+    DiskMissing,
+    WrongArchive,
+    is_disk_failure,
+)
 
 INSTALL_FILE = Path(".system", "install.json")
 MOUNTINFO = Path("/proc/self/mountinfo")
@@ -80,7 +88,7 @@ def check_identity(data: Path, guard: Guard) -> None:
     except DamagedFile as error:
         raise ArchiveError(f"{error}. {_REPAIR}") from error
     if marker is None:
-        raise ArchiveError(
+        raise WrongArchive(
             f"{data} is not an archive: {INSTALL_FILE} is missing. Is the right disk mounted? "
             f"'opv init' creates a new archive in an empty folder. {_REPAIR}"
         )
@@ -88,7 +96,7 @@ def check_identity(data: Path, guard: Guard) -> None:
     if not found:
         raise ArchiveError(f"{data} has no archive ID to compare with OPV_ARCHIVE_ID. {_REPAIR}")
     if found != guard.archive_id:
-        raise ArchiveError(
+        raise WrongArchive(
             f"{data} is archive {found}, but OPV_ARCHIVE_ID is {guard.archive_id}. "
             "Is the right disk mounted?"
         )
@@ -140,7 +148,7 @@ def check_mount(data: Path, guard: Guard) -> tuple[Mount, list[str]]:
     if mount.path == "/":
         problem = f"{data} is not on a mounted disk, but on the root filesystem"
         if not guard.allow_unmounted:
-            raise ArchiveError(
+            raise DiskMissing(
                 f"{problem}. Is the disk mounted? To use this folder anyway, set "
                 "OPV_ALLOW_UNMOUNTED=1."
             )
@@ -168,7 +176,7 @@ def probe(disk: Disk, data: Path) -> bool:
             created.append(path)
             disk.append(file, content)
         if disk.read(path) != content:
-            raise ArchiveError(f"the disk of {data} returned other content than was written")
+            raise DiskFailed(f"the disk of {data} returned other content than was written")
         try:
             disk.link(path, link)
             created.append(link)
@@ -200,7 +208,7 @@ def check_disk(data: Path, guard: Guard, disk: Disk, *, need_space: bool) -> Dis
     free = disk.free_space(data)
     problem = space_problem(disk, data, guard)
     if problem and need_space:
-        raise ArchiveError(problem)
+        raise DiskFull(problem)
     low = free is not None and free < guard.free_warn
     if problem:
         warnings.append(problem)

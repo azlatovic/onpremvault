@@ -19,13 +19,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     commands = parser.add_subparsers(dest="command", metavar="<command>")
-    commands.add_parser(
+    check = commands.add_parser(
         "check",
         help="check Graph permissions and the archive's disk",
         description="Check the certificate, sign-in and the Graph permissions that the "
         "enabled features need, and whether a backup can write to the archive. Exit code: "
         "0 all good, 1 a permission is missing, the certificate expires within 30 days or "
         "space is low, 2 configuration or sign-in error, or a backup cannot write.",
+    )
+    check.add_argument(
+        "--connection",
+        action="store_true",
+        help="check only Microsoft 365, not the disk; for regular checks by a timer",
     )
     init = commands.add_parser(
         "init",
@@ -105,7 +110,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     if args.command == "check":
-        return run_check(os.environ)
+        return run_check(os.environ, connection_only=args.connection)
     if args.command == "init":
         return run_init(os.environ, existing=args.existing)
     if args.command == "backup":

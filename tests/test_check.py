@@ -3,6 +3,7 @@
 import base64
 import errno
 import json
+import os
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -13,8 +14,10 @@ from certs import write_certificate
 from onpremvault import check
 from onpremvault.cli import main
 from onpremvault.features import DEFAULT_FEATURES
-from onpremvault.graph.auth import AuthError
+from onpremvault.graph import auth
+from onpremvault.graph.auth import AuthError, SignInUnavailable
 from onpremvault.graph.permissions import is_read_only
+from onpremvault.history import History
 from onpremvault.storage import create_archive
 from onpremvault.storage import guard as storage_guard
 from onpremvault.storage.disk import Disk
@@ -183,6 +186,35 @@ def test_is_read_only(permission: str, expected: bool) -> None:
 
 
 # --- storage
+
+
+def test_connection_only(setup: Setup, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The regular check never touches the disk, not even a missing one."""
+    before = read_tree(setup.data)
+    history = History(Path(os.environ["OPV_STATE_DIR"]))
+
+    def cause() -> str | None:
+        sign_in = history.sign_in()
+        assert sign_in
+        return sign_in.cause
+
+    assert main(["check", "--connection"]) == 0
+    assert read_tree(setup.data) == before and "free" not in history.system().values
+    assert cause() is None
+    monkeypatch.setenv("OPV_DATA_DIR", str(setup.directory / "gone"))
+    setup.roles.remove("Mail.Read")
+    assert main(["check", "--connection"]) == 1
+    assert cause() == "permission"
+
+    waited: list[float] = []
+    monkeypatch.setattr(auth.time, "sleep", waited.append)
+    monkeypatch.setattr(auth, "PAUSES", (0, 0))
+    setup.error = AuthError("refused")
+    assert main(["check", "--connection"]) == 2
+    assert (cause(), waited) == ("sign-in", [])
+    setup.error = SignInUnavailable("down")
+    assert main(["check", "--connection"]) == 2
+    assert cause() == "network"
 
 
 def test_storage(setup: Setup, capsys: pytest.CaptureFixture[str]) -> None:

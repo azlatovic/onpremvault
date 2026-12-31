@@ -4,6 +4,7 @@ import sys
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 
+from onpremvault.causes import PERMISSION, cause_of
 from onpremvault.config import ConfigError, load_connection_config, load_storage_config
 from onpremvault.graph.auth import (
     AuthError,
@@ -11,6 +12,7 @@ from onpremvault.graph.auth import (
     CertificateTokenSource,
     load_certificate,
     token_roles,
+    with_patience,
 )
 from onpremvault.graph.permissions import check_permissions, is_read_only
 from onpremvault.history import Recorder
@@ -24,11 +26,17 @@ EXIT_PROBLEM = 1  # permission missing, certificate about to expire, or little f
 EXIT_CANNOT_CHECK = 2  # configuration or sign-in error, or the archive cannot be written
 
 
-def run_check(env: Mapping[str, str]) -> int:
-    """Print the state of both sides and return the worse exit code."""
+def run_check(env: Mapping[str, str], *, connection_only: bool = False) -> int:
+    """Print the state of both sides and return the worse exit code.
+
+    ``connection_only`` is for the regular check without anybody waiting: it does not touch the
+    disk, and tries again for a while if Microsoft 365 cannot be reached.
+    """
     recorder = Recorder.from_env(env)
     try:
         print("Microsoft 365")
+        if connection_only:
+            return _check_connection(env, recorder, patient=True)
         connection = _check_connection(env, recorder)
         print("\nStorage")
         return max(connection, _check_storage(env, recorder))
@@ -55,23 +63,29 @@ def _check_storage(env: Mapping[str, str], recorder: Recorder) -> int:
     return EXIT_PROBLEM if state.low_space else EXIT_OK
 
 
-def _check_connection(env: Mapping[str, str], recorder: Recorder) -> int:
+def _check_connection(env: Mapping[str, str], recorder: Recorder, *, patient: bool = False) -> int:
+    def sign_in() -> frozenset[str]:
+        tokens = CertificateTokenSource(
+            config.tenant_id, config.client_id, certificate, config.key_file
+        )
+        return token_roles(tokens.get_token())
+
     try:
         config = load_connection_config(env)
         certificate = load_certificate(config.cert_file)
         recorder.sample("check", certificate_expires=certificate.expires)
         certificate_ok = _print_certificate(certificate)
-        tokens = CertificateTokenSource(
-            config.tenant_id, config.client_id, certificate, config.key_file
-        )
-        roles = token_roles(tokens.get_token())
+        roles = with_patience(sign_in) if patient else sign_in()
     except (ConfigError, AuthError) as error:
+        if isinstance(error, AuthError):  # wrong settings say nothing about Microsoft 365
+            recorder.sign_in("check", cause_of(error))
         print(f"ERROR: {error}", file=sys.stderr)
         return EXIT_CANNOT_CHECK
 
     print("Sign-in: OK\n")
     report = check_permissions(config.features, roles)
     recorder.sample("check", permissions=report)
+    recorder.sign_in("check", PERMISSION if report.missing else None)
     for feature in config.features:
         state = "granted" if feature in report.granted else "MISSING"
         print(f"  {feature.name:<11} {feature.permission:<15} {state:<8} {feature.description}")

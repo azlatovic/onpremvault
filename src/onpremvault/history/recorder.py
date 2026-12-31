@@ -13,7 +13,13 @@ from typing import TYPE_CHECKING, NamedTuple, Self
 
 from onpremvault.config import ConfigError, state_folder
 from onpremvault.graph.permissions import PermissionReport
-from onpremvault.history.schema import SCHEMA, SCHEMA_VERSION, history_file, lacks_unhashed
+from onpremvault.history.schema import (
+    SCHEMA,
+    SCHEMA_VERSION,
+    SIGN_INS,
+    history_file,
+    missing_columns,
+)
 from onpremvault.history.texts import public_text
 from onpremvault.processes import process_identity
 from onpremvault.storage import ScopeSummary
@@ -85,13 +91,16 @@ class Recorder:
 
         self._write(write)
 
-    def finish(self, exit_code: int, outcome: str, message: str = "") -> None:
-        """Record how the attempt ended."""
+    def finish(
+        self, exit_code: int, outcome: str, message: str = "", cause: str | None = None
+    ) -> None:
+        """Record how the attempt ended; ``cause`` is the kind of problem, see ``causes``."""
         self._update(
             finished=self._now(),
             exit_code=exit_code,
             outcome=outcome,
             message=public_text(message),
+            cause=cause,
         )
 
     def message(self, level: str, text: str) -> None:
@@ -299,6 +308,14 @@ class Recorder:
             lambda db: db.execute("INSERT INTO samples VALUES (?, ?, ?, ?, ?, ?, ?)", values)
         )
 
+    def sign_in(self, source: str, cause: str | None) -> None:
+        """Record whether signing in works and all permissions are there: None, or the problem."""
+        self._write(
+            lambda db: db.execute(
+                "INSERT INTO sign_ins VALUES (?, ?, ?)", (self._now(), source, cause)
+            )
+        )
+
     def export(self, target: Path) -> bool:
         """Write a consistent copy of the whole history; return False if there is none."""
 
@@ -377,8 +394,9 @@ def _open(folder: Path) -> sqlite3.Connection:
             raise ValueError(f"{path} was written by another version of opv")
         with db:
             db.execute("BEGIN IMMEDIATE")  # another process may be adding it, too
-            if lacks_unhashed(db):
-                db.execute("ALTER TABLE results ADD COLUMN unhashed INTEGER")
+            for table, name, kind in missing_columns(db):
+                db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
+            db.execute(SIGN_INS)
     except BaseException:
         db.close()
         raise

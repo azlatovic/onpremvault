@@ -9,7 +9,13 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from onpremvault.history.schema import SCHEMA, SCHEMA_VERSION, history_file, lacks_unhashed
+from onpremvault.history.schema import (
+    SCHEMA,
+    SCHEMA_VERSION,
+    history_file,
+    lacks_sign_ins,
+    missing_columns,
+)
 from onpremvault.processes import process_identity
 
 FINISHED = ("ok", "problem")
@@ -35,6 +41,7 @@ class Attempt:
     changed: int | None
     deleted: int | None
     errors: int | None
+    cause: str | None = None  # the kind of problem, see causes.py
 
     @property
     def duration(self) -> timedelta | None:
@@ -87,6 +94,14 @@ class Permission:
     feature: str
     permission: str
     state: str  # granted, missing or not needed
+
+
+@dataclass(frozen=True)
+class SignIn:
+    """The newest check of the connection. ``cause`` is None if everything was fine."""
+
+    time: datetime
+    cause: str | None
 
 
 @dataclass(frozen=True)
@@ -179,6 +194,14 @@ class History:
             ).fetchall()
         return [_status(row, now, max_age) for row in rows]
 
+    def sign_in(self) -> SignIn | None:
+        """Return how the newest sign-in went, None if there is none yet."""
+        with self._db() as db:
+            row = db.execute(
+                "SELECT time, cause FROM sign_ins ORDER BY time DESC, rowid DESC LIMIT 1"
+            ).fetchone()
+        return SignIn(datetime.fromisoformat(row[0]), row[1]) if row else None
+
     def system(self) -> Sample:
         """Return the newest known value of each column of the samples."""
         sample = Sample()
@@ -220,11 +243,13 @@ class History:
             with closing(sqlite3.connect(uri, uri=True, timeout=5)) as db:
                 version = db.execute("PRAGMA user_version").fetchone()[0]
                 if version == SCHEMA_VERSION:
-                    if lacks_unhashed(db):  # the next backup adds it
+                    for table, name, _ in missing_columns(db):  # the next backup adds them
+                        columns = f"*, NULL AS {name}"
                         db.execute(
-                            "CREATE TEMP VIEW results AS"
-                            " SELECT *, NULL AS unhashed FROM main.results"
+                            f"CREATE TEMP VIEW {table} AS SELECT {columns} FROM main.{table}"
                         )
+                    if lacks_sign_ins(db):
+                        db.execute("CREATE TEMP TABLE sign_ins (time, source, cause)")
                     yield db
                     return
             if version != 0:  # 0: the first backup is creating the file right now
@@ -238,7 +263,7 @@ _ATTEMPT = ", ".join(
     f"a.{name}"
     for name in (
         *("id", "started", "finished", "trigger", "pid", "process", "exit_code", "outcome"),
-        *("message", "run", "items", "size", "added", "changed", "deleted", "errors"),
+        *("message", "run", "items", "size", "added", "changed", "deleted", "errors", "cause"),
     )
 )
 _PART = ", ".join(f"r.{name}" for name in Part.__dataclass_fields__)

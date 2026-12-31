@@ -18,6 +18,10 @@ class ConfigError(Exception):
     """The configuration is incomplete or invalid; the message lists every problem."""
 
 
+class MissingPermission(ConfigError):
+    """Nothing can be backed up without a Graph permission that is not granted."""
+
+
 @dataclass(frozen=True)
 class ConnectionConfig:
     """What is needed to sign in to Microsoft Graph, and the enabled features."""

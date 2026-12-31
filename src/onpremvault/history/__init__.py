@@ -11,6 +11,7 @@ from onpremvault.history.reader import (
     PartStatus,
     Permission,
     Sample,
+    SignIn,
 )
 from onpremvault.history.recorder import PartKey, Recorder
 from onpremvault.history.texts import public_text, reason
@@ -25,6 +26,7 @@ __all__ = [
     "Permission",
     "Recorder",
     "Sample",
+    "SignIn",
     "public_text",
     "reason",
 ]
