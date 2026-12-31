@@ -1,0 +1,12 @@
+#!/bin/sh
+# Runs opv with the settings of the server and as its own user, also when root calls it.
+set -a
+. /etc/onpremvault/opv.env
+set +a
+HOME=/var/lib/onpremvault
+export HOME
+cd "$HOME" || exit 2
+if [ "$(id -u)" = 0 ]; then
+    exec runuser -u opv -- /opt/onpremvault/current/venv/bin/opv "$@"
+fi
+exec /opt/onpremvault/current/venv/bin/opv "$@"

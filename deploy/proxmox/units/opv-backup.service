@@ -1,0 +1,22 @@
+[Unit]
+Description=OnPremVault backup
+Documentation=https://github.com/azlatovic/onpremvault
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=opv
+Group=opv
+UMask=0027
+EnvironmentFile=/etc/onpremvault/opv.env
+WorkingDirectory=/var/lib/onpremvault
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/data /var/lib/onpremvault
+ExecStart=/opt/onpremvault/current/venv/bin/opv backup --trigger scheduled
+# SIGTERM ends a backup properly; downloads in progress may need a moment.
+TimeoutStopSec=5min
+Nice=10

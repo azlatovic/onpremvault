@@ -1,8 +1,10 @@
 """The pages and the rules that protect them."""
 
-import re
+import logging
 import secrets
+import socket
 import sqlite3
+import threading
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -21,13 +23,22 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from onpremvault import __version__
 from onpremvault.history import Attempt, History
+from onpremvault.notify.settings import MailStore, SmtpSettings, parse_settings
+from onpremvault.notify.smtp import MailError, send
+from onpremvault.notify.state import load_state
 from onpremvault.web import launcher as launch
+from onpremvault.web.access import LOCAL, Access, host_name
 from onpremvault.web.charts import bar_chart, level_chart, number_text, size_text, slots
 from onpremvault.web.launcher import Launcher
+from onpremvault.web.login import Login, Password, Session
+
+log = logging.getLogger(__name__)
 
 PAGE = 50
 RANGES = (7, 30, 365)
 MAX_FORM = 10_000
+MAX_PASSWORD = 500
+NOTIFY_LATE = timedelta(hours=1)
 CERTIFICATE_WARNING = timedelta(days=30)
 
 HEADERS = {
@@ -48,33 +59,96 @@ NOTICES = {
     launch.STOPPING: "The backup was asked to stop. This can take a minute. Its run stays "
     "unfinished, and the next backup continues from there.",
     launch.NOT_RUNNING: "No backup is running.",
+    "saved": "Saved. Send a test mail to see whether it works.",
+    "off": "Mails are turned off, and the password is deleted.",
     launch.NOT_ALLOWED: "The backup belongs to another user and cannot be stopped from here.",
 }
 
 
-class Protection:
-    """Refuse foreign host names (DNS rebinding), and add the security headers."""
+# Browsers then use only HTTPS for this name. Not for localhost: it would also apply to every other
+# program there, such as a status page behind a forwarded port.
+HSTS = {"Strict-Transport-Security": "max-age=31536000"}
+MAX_REPORTED = 100
 
-    def __init__(self, app: ASGIApp) -> None:
+
+class Protection:
+    """Refuse foreign addresses and host names, and add the security headers."""
+
+    def __init__(self, app: ASGIApp, access: Access) -> None:
         self._app = app
+        self._access = access
+        self._reported: set[str] = set()
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
             return
 
+        host = Headers(scope=scope).get("host", "")
+        client, server = (scope.get("client") or ("",))[0], (scope.get("server") or ("",))[0]
+        headers = HEADERS
+        if scope["scheme"] == "https" and host_name(host) not in LOCAL:
+            headers = HEADERS | HSTS
+
         async def send_with_headers(message: Message) -> None:
             if message["type"] == "http.response.start":
-                MutableHeaders(scope=message).update(HEADERS)
+                MutableHeaders(scope=message).update(headers)
             await send(message)
 
         app = self._app
-        if not _LOCAL.fullmatch(Headers(scope=scope).get("host", "")):
-            app = PlainTextResponse("This page is only available as localhost.\n", 400)
+        if not self._access.is_allowed(client):
+            self._report(client)
+            app = PlainTextResponse("This page is not available from your address.\n", 403)
+        elif not self._access.is_known_host(host, server or ""):
+            text = "This name is not known here. If it is right, add it to OPV_WEB_HOSTS.\n"
+            app = PlainTextResponse(text, 400)
         await app(scope, receive, send_with_headers)
 
+    def _report(self, client: str) -> None:
+        """Log every refused address once, so that nobody can fill the log."""
+        if client not in self._reported and len(self._reported) < MAX_REPORTED:
+            self._reported.add(client)
+            log.warning("status page: refused %s, which is not in OPV_WEB_ALLOW", client)
 
-# Only names of this computer, with any port because of port forwarding.
-_LOCAL = re.compile(r"(localhost|127\.0\.0\.1|\[::1\])(:[0-9]{1,5})?")
+
+class Gate:
+    """Let nobody in without a session, except to the login page and its style sheet."""
+
+    OPEN = ("/login", "/static/style.css")
+
+    def __init__(self, app: ASGIApp, login: Login) -> None:
+        self._app = app
+        self._login = login
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        request = Request(scope)
+        secret = request.cookies.get(_cookie_name(request), "")
+        session = self._login.session(secret) if secret else None
+        scope["opv_session"] = session
+        app = self._app
+        if session is None and scope["path"] not in self.OPEN:
+            if scope["path"] == "/progress":
+                app = PlainTextResponse("Log in first.\n", 401)  # for our script
+            else:
+                app = RedirectResponse("/login", 303)
+        await app(scope, receive, send)
+
+
+def _cookie_name(request: Request) -> str:
+    """Cookies do not know ports, so two forwarded servers would overwrite each other's."""
+    return f"opv-session-{request.headers['host'].rpartition(':')[2].strip(']') or 'x'}"
+
+
+def _cookie_options(request: Request) -> dict[str, Any]:
+    # A browser would not keep a "secure" cookie of a page without HTTPS.
+    return {"httponly": True, "samesite": "strict", "secure": request.url.scheme == "https"}
+
+
+def _origin(request: Request) -> str:
+    return f"{request.url.scheme}://{request.headers['host']}"
+
+
+def _client(request: Request) -> str:
+    return request.client.host if request.client else ""
 
 
 def create_app(
@@ -82,13 +156,22 @@ def create_app(
     state: Path,
     max_age: timedelta,
     *,
+    config_dir: Path,
+    secrets_dir: Path,
+    access: Access | None = None,
     clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     launcher: Launcher | None = None,
 ) -> ASGIApp:
-    """Build the application. ``env`` is what a started backup gets."""
+    """Build the application. ``env`` is what a started backup gets.
+
+    Without ``access``, only this computer can open the page.
+    """
     history = History(state)
     launcher = launcher or Launcher(env, state, history)
-    pages = _Pages(history, launcher, state, max_age, clock)
+    login = Login(Password(secrets_dir), clock)
+    pages = _Pages(
+        history, launcher, state, max_age, clock, login, MailStore(config_dir, secrets_dir)
+    )
     app = Starlette(
         routes=[
             Route("/", pages.overview),
@@ -96,13 +179,20 @@ def create_app(
             Route("/runs/{id:int}", pages.run),
             Route("/system", pages.system),
             Route("/progress", pages.progress),
+            Route("/settings", pages.settings),
+            Route("/settings", pages.save_settings, methods=["POST"]),
+            Route("/settings/test", pages.send_test, methods=["POST"]),
+            Route("/settings/off", pages.turn_mails_off, methods=["POST"]),
+            Route("/login", pages.login),
+            Route("/login", pages.log_in, methods=["POST"]),
+            Route("/logout", pages.log_out, methods=["POST"]),
             Route("/start", pages.start, methods=["POST"]),
             Route("/stop", pages.stop, methods=["POST"]),
             Mount("/static", StaticFiles(packages=[("onpremvault.web", "static")])),
         ],
         exception_handlers={sqlite3.Error: pages.unreadable},
     )
-    return Protection(app)
+    return Protection(Gate(app, login), access or Access())
 
 
 class _Pages:
@@ -113,13 +203,17 @@ class _Pages:
         state: Path,
         max_age: timedelta,
         clock: Callable[[], datetime],
+        login: Login,
+        mail: MailStore,
     ) -> None:
         self._history = history
         self._launcher = launcher
         self._state = state
         self._max_age = max_age
         self._clock = clock
-        self._token = secrets.token_urlsafe(32)
+        self._login = login
+        self._mail = mail
+        self._sending = threading.Lock()
         self._templates = Environment(
             loader=PackageLoader("onpremvault.web"),
             autoescape=True,
@@ -149,6 +243,7 @@ class _Pages:
         first = self._history.attempts(limit=1, offset=max(0, self._history.count() - 1))
         reference = success or (first[0].started if first else None)
         return self._page(
+            request,
             "overview.html",
             statuses=self._history.statuses(now, self._max_age),
             last=attempts[0] if attempts else None,
@@ -183,6 +278,7 @@ class _Pages:
             values = [(run.started, getattr(run, name)) for run in runs]
             charts.append((title, bar_chart(title, slots(values, days, now, add=True))))
         return self._page(
+            request,
             "history.html",
             charts=charts,
             days=days,
@@ -196,8 +292,11 @@ class _Pages:
     def run(self, request: Request) -> Response:
         attempt = self._history.attempt(request.path_params["id"])
         if attempt is None:
-            return self._page("message.html", 404, title="Not found", text="There is no such run.")
+            return self._page(
+                request, "message.html", 404, title="Not found", text="There is no such run."
+            )
         return self._page(
+            request,
             "run.html",
             attempt=attempt,
             groups=self._groups(attempt),
@@ -219,6 +318,7 @@ class _Pages:
         sample = self._history.system()
         expires = sample.values.get("certificate_expires")
         return self._page(
+            request,
             "system.html",
             values=sample.values,
             times=sample.times,
@@ -228,17 +328,34 @@ class _Pages:
             days=days,
             ranges=RANGES,
             state=self._state,
+            mails=self._mails(now),
         )
+
+    def _mails(self, now: datetime) -> tuple[str, str]:
+        """Describe whether mails about problems work: a level and a text."""
+        try:
+            if self._mail.load() is None:
+                return "warning", "Off"
+        except (OSError, ValueError) as error:
+            return "critical", str(error)
+        state = load_state(self._state)
+        checked = state.time("checked")
+        if checked is None or now - checked > NOTIFY_LATE:
+            return "critical", "Nothing looks for problems: 'opv notify' has not run for an hour"
+        if state.error:
+            return "critical", f"Not sent: {state.error}"
+        return "good", f"On, {len(state.sent)} open problem{'' if len(state.sent) == 1 else 's'}"
 
     def progress(self, request: Request) -> Response:
         """Return only the part of the overview that changes during a backup."""
         activity = self._activity()
-        response = self._page("progress.html", **activity)
+        response = self._page(request, "progress.html", **activity)
         response.headers["X-Active"] = "1" if activity["active"] else "0"
         return response
 
     async def unreadable(self, request: Request, error: Exception) -> Response:
         return self._page(
+            request,
             "message.html",
             500,
             title="The history cannot be read",
@@ -254,31 +371,184 @@ class _Pages:
         return await self._press(request, self._launcher.stop)
 
     async def _press(self, request: Request, action: Callable[[], str]) -> Response:
-        if not await self._is_ours(request):
-            return self._page(
-                "message.html",
-                403,
-                title="Not accepted",
-                text="This request did not come from this page, or the page was restarted since "
-                "you opened it. Go back to the overview and try again.",
-            )
+        if await self._form(request) is None:
+            return self._refused(request)
         notice = await run_in_threadpool(action)
         return RedirectResponse(f"/?notice={notice}", 303)
 
-    async def _is_ours(self, request: Request) -> bool:
-        """Check that a form of ours was sent, not one of another website."""
-        if request.headers.get("origin") != f"http://{request.headers['host']}":
-            return False
+    def _refused(self, request: Request) -> Response:
+        return self._page(
+            request,
+            "message.html",
+            403,
+            title="Not accepted",
+            text="This request did not come from this page, or you have logged in again since you "
+            "opened it. Go back to the overview and try again.",
+        )
+
+    async def _form(self, request: Request, *, with_token: bool = True) -> dict[str, str] | None:
+        """Return what a form of ours sent, or None if it was not one of ours."""
+        if request.headers.get("origin") != _origin(request):
+            return None
         body = b""
         async for chunk in request.stream():
             body += chunk
             if len(body) > MAX_FORM:
-                return False
+                return None
         try:
-            token = parse_qs(body.decode("ascii")).get("token", [""])[0]
+            found = parse_qs(body.decode("ascii"), keep_blank_values=True, max_num_fields=50)
         except ValueError:
-            return False
-        return secrets.compare_digest(token.encode(), self._token.encode())
+            return None
+        form = {name: values[0] for name, values in found.items()}
+        if with_token:
+            session: Session | None = request.scope["opv_session"]
+            token = form.get("token", "").encode()
+            if session is None or not secrets.compare_digest(token, session.token.encode()):
+                return None
+        return form
+
+    # --- settings
+
+    def settings(self, request: Request) -> Response:
+        try:
+            saved = self._mail.load()
+        except (OSError, ValueError) as error:
+            return self._settings_page(request, {}, problems=[str(error)])
+        form = _form_of(saved) if saved else {}
+        return self._settings_page(
+            request, form, notice=NOTICES.get(request.query_params.get("notice", ""), "")
+        )
+
+    def _settings_page(
+        self,
+        request: Request,
+        form: Mapping[str, str],
+        status: int = 200,
+        *,
+        problems: list[str] | None = None,
+        notice: str = "",
+    ) -> Response:
+        """Show the form. Of the password it only says whether there is one."""
+        try:
+            saved = self._mail.load()
+            has_password = saved is not None and self._mail.password(saved) is not None
+        except (OSError, ValueError):
+            saved, has_password = None, False
+        names = ("host", "port", "tls", "user", "sender", "recipients")
+        return self._page(
+            request,
+            "settings.html",
+            status,
+            form={name: form.get(name, "587" if name == "port" else "") for name in names},
+            saved=saved is not None,
+            has_password=has_password,
+            problems=problems or [],
+            notice=notice,
+            max_age_hours=self._max_age // timedelta(hours=1),
+        )
+
+    async def save_settings(self, request: Request) -> Response:
+        form = await self._form(request)
+        if form is None:
+            return self._refused(request)
+        problems = await run_in_threadpool(self._save, form)
+        if problems:
+            return self._settings_page(request, form, 400, problems=problems)
+        return RedirectResponse("/settings?notice=saved", 303)
+
+    def _save(self, form: Mapping[str, str]) -> list[str]:
+        settings, problems = parse_settings(form)
+        password = form.get("password", "")
+        if len(password) > MAX_PASSWORD or not password.isprintable():
+            problems.append("Password: too long, or with a character that cannot be typed.")
+        if settings is None or problems:
+            return problems
+        try:
+            if settings.user and not password and self._mail.password(settings) is None:
+                return [
+                    "Password: enter it. A stored password is only used for the same server, "
+                    "port, encryption and user."
+                ]
+            self._mail.save(settings, password if settings.user else "")
+        except (OSError, ValueError) as error:
+            return [f"The files cannot be written: {error}"]
+        log.info("status page: mail settings saved")
+        return []
+
+    async def send_test(self, request: Request) -> Response:
+        if await self._form(request) is None:
+            return self._refused(request)
+        saved, problem, warning = await run_in_threadpool(self._send_test)
+        form = _form_of(saved) if saved else {}
+        if problem:
+            text = f"The test mail was not sent: {problem}."
+        else:
+            text = "The mail server accepted the test mail. Check that it arrives."
+            text += f" But {warning}." if warning else ""
+        return self._settings_page(request, form, notice=text)
+
+    def _send_test(self) -> tuple[SmtpSettings | None, str, str]:
+        """Return the settings, the problem and a warning."""
+        saved, warning = None, ""
+        try:
+            saved = self._mail.load()
+            if saved is None:
+                return None, "there are no settings", ""
+            if not self._sending.acquire(blocking=False):
+                return saved, "another one is being sent", ""
+            try:
+                name = socket.gethostname()
+                text = "This is a test. Mails about problems with backups will arrive here.\n"
+                password = self._mail.password(saved)
+                warning = send(saved, password, f"[OnPremVault] {name}: test mail", text)
+            finally:
+                self._sending.release()
+        except (OSError, ValueError, MailError) as error:
+            log.warning("status page: the test mail was not sent: %s", error)
+            return saved, str(error), ""
+        return saved, "", warning
+
+    async def turn_mails_off(self, request: Request) -> Response:
+        if await self._form(request) is None:
+            return self._refused(request)
+        await run_in_threadpool(self._mail.remove)
+        return RedirectResponse("/settings?notice=off", 303)
+
+    # --- login
+
+    def login(self, request: Request) -> Response:
+        if request.scope["opv_session"]:
+            return RedirectResponse("/", 303)
+        return self._login_page(request)
+
+    def _login_page(self, request: Request, status: int = 200, problem: str = "") -> Response:
+        ready = self._login.password.version() is not None
+        return self._page(request, "login.html", status, ready=ready, problem=problem)
+
+    async def log_in(self, request: Request) -> Response:
+        # There is no session yet, so no token; the Origin header shows that the form is ours.
+        form = await self._form(request, with_token=False)
+        if form is None:
+            return self._refused(request)
+        secret, problem = await run_in_threadpool(
+            self._login.try_password, form.get("password", ""), _client(request)
+        )
+        if secret is None:
+            log.warning("status page: login from %s refused: %s", _client(request), problem)
+            return self._login_page(request, 403, problem)
+        log.info("status page: login from %s", _client(request))
+        response = RedirectResponse("/", 303)
+        response.set_cookie(_cookie_name(request), secret, **_cookie_options(request))
+        return response
+
+    async def log_out(self, request: Request) -> Response:
+        if await self._form(request) is None:
+            return self._refused(request)
+        name = _cookie_name(request)
+        self._login.end(request.cookies.get(name, ""))
+        response = RedirectResponse("/login", 303)
+        response.delete_cookie(name, **_cookie_options(request))
+        return response
 
     # --- helpers
 
@@ -298,14 +568,33 @@ class _Pages:
         ]
         return [group for group in groups if group[1]]
 
-    def _page(self, template: str, status: int = 200, **values: Any) -> Response:  # noqa: ANN401
+    def _page(
+        self,
+        request: Request,
+        template: str,
+        status: int = 200,
+        **values: Any,  # noqa: ANN401
+    ) -> Response:
+        session: Session | None = request.scope["opv_session"]
         text = self._templates.get_template(template).render(
-            token=self._token,
+            token=session.token if session else "",
+            logged_in=session is not None,
             version=__version__,
             zone=f"{self._clock().astimezone():%Z}",
             **values,
         )
         return HTMLResponse(text, status)
+
+
+def _form_of(settings: SmtpSettings) -> dict[str, str]:
+    return {
+        "host": settings.host,
+        "port": str(settings.port),
+        "tls": settings.tls,
+        "user": settings.user,
+        "sender": settings.sender,
+        "recipients": "\n".join(settings.recipients),
+    }
 
 
 def _number(request: Request, name: str, default: int) -> int:

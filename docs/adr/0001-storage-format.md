@@ -39,6 +39,7 @@ Two problems shape the format:
     ├── lock
     ├── install.json             archive ID, format and tool version, tenant ID, client ID
     ├── config/settings.json     non-secret settings
+    ├── config/smtp.json         mail server for notifications, without the password
     ├── gc-<id>.log              files deleted by opv gc --delete
     ├── index/index-<run id>.sqlite.gz        last 7
     └── history/history-<run id>.sqlite.gz    last 7, optional
@@ -314,6 +315,10 @@ removed, and the next run continues from it. The one doubtful point is the last 
 
 - `settings.json` is built from an explicit list of allowed settings, so a new secret
   setting cannot end up there by accident. Key and certificate files are never copied.
+- `smtp.json` is optional and also built from an explicit list. The settings are changed in a
+  local file; the next backup copies them, so that the status page never writes to the archive.
+  The password stays in the local secrets folder. The file is empty (`{}`) if mails are off. It is
+  an additional file that no command reads, so the format version stays 2.
 - Index backups are made with the SQLite backup API on the local disk, then compressed to
   `/data`. They contain delta links, which are useless without the app's certificate.
 - The writer holds an exclusive `flock` on `.system/lock` for the whole run. The kernel

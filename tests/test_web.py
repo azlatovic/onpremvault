@@ -9,46 +9,28 @@ import threading
 import time
 import xml.etree.ElementTree as ElementTree
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
-import requests
-import uvicorn
 from backup_tools import Setup, command_setup, two_mailboxes
 from fake_graph import Reply, graph_error
 from fake_mailbox import FakeTenant
 from fake_sharepoint import FakeItem, FakeSharePoint
 from test_backup_pim import contact, event
 from test_sites import join, lines
+from web_tools import browser, log_in, serve, token
 
 from onpremvault.cli import main
 from onpremvault.history import History, PartKey, Recorder
 from onpremvault.storage import RunSummary, ScopeSummary
 from onpremvault.storage.lock import WriterLock
 from onpremvault.web import launcher as launch
-from onpremvault.web.app import create_app
 from onpremvault.web.charts import Slot, bar_chart, level_chart, size_text, slots
 from onpremvault.web.launcher import Launcher
 
 PAGES = ("/", "/history?days=7", "/history?days=365", "/runs/1", "/system", "/progress")
 SCRIPT = Path(__file__).with_name("backup_process.py")
-
-
-@contextmanager
-def serve(launcher: Launcher | None = None) -> Iterator[str]:
-    """Run the status page with the settings in the environment; yield its address."""
-    app = create_app(
-        os.environ, Path(os.environ["OPV_STATE_DIR"]), timedelta(hours=26), launcher=launcher
-    )
-    with socket.create_server(("127.0.0.1", 0)) as listener:
-        server = uvicorn.Server(uvicorn.Config(app, log_config=None, lifespan="off"))
-        thread = threading.Thread(target=server.run, kwargs={"sockets": [listener]}, daemon=True)
-        thread.start()
-        yield f"http://127.0.0.1:{listener.getsockname()[1]}"
-        server.should_exit = True
-        thread.join(10)
 
 
 @pytest.fixture
@@ -78,15 +60,9 @@ def launcher(setup: Setup, state: Path) -> Launcher:
     return launcher
 
 
-def token(url: str) -> str:
-    found = re.search(r'name="token" value="([^"]+)"', requests.get(url, timeout=10).text)
-    assert found
-    return found[1]
-
-
 def press(url: str, button: str) -> str:
     """Press a button like a browser does and return the text of the page after it."""
-    response = requests.post(
+    response = browser.post(
         f"{url}/{button}", data={"token": token(url)}, headers={"Origin": url}, timeout=20
     )
     assert response.status_code == 200
@@ -116,9 +92,9 @@ def snapshot(root: Path) -> dict[str, tuple[object, ...]]:
 def test_empty_history(state: Path) -> None:
     with serve() as url:
         for page in PAGES:
-            response = requests.get(url + page, timeout=10)
+            response = browser.get(url + page, timeout=10)
             assert response.status_code == (404 if page == "/runs/1" else 200)
-        assert "Nothing is recorded yet" in requests.get(url, timeout=10).text
+        assert "Nothing is recorded yet" in browser.get(url, timeout=10).text
     assert not (state / "history.sqlite").exists()
 
 
@@ -127,15 +103,15 @@ def test_history_that_is_just_being_created(state: Path) -> None:
     state.mkdir(exist_ok=True)
     (state / "history.sqlite").touch()
     with serve() as url:
-        assert "Nothing is recorded yet" in requests.get(url, timeout=10).text
-        assert requests.get(f"{url}/history", timeout=10).status_code == 200
+        assert "Nothing is recorded yet" in browser.get(url, timeout=10).text
+        assert browser.get(f"{url}/history", timeout=10).status_code == 200
 
 
 def test_pages_after_a_backup(setup: Setup, tenant: FakeTenant) -> None:
     tenant.failures[r"messages/m1/\$value"] = graph_error(403, "ErrorAccessDenied")
     assert main(["backup"]) == 1
     with serve() as url:
-        texts = {page: requests.get(url + page, timeout=10).text for page in PAGES}
+        texts = {page: browser.get(url + page, timeout=10).text for page in PAGES}
     assert "ana@example.com" in texts["/"] and "Finished with problems" in texts["/"]
     assert "biro@example.com: 1 × HTTP 403 ErrorAccessDenied" in texts["/runs/1"]
     assert "Mail.Read" in texts["/system"] and "granted" in texts["/system"]
@@ -201,7 +177,7 @@ def test_charts_have_the_numbers_of_the_summary(
         shown = {name: getattr(attempt, name) for name in summary if name != "bytes"}
         assert shown | {"bytes": attempt.size} == summary
     with serve() as url:
-        page = requests.get(f"{url}/history?days=30", timeout=10).text
+        page = browser.get(f"{url}/history?days=30", timeout=10).text
     assert chart_values(page, "Items")[-1] == summaries[-1]["items"]
     assert sum(chart_values(page, "Added")) == sum(s["added"] for s in summaries)
     assert sum(chart_values(page, "Changed")) == sum(s["changed"] for s in summaries)
@@ -216,11 +192,11 @@ def test_failed_attempts_are_shown_until_a_backup_works(
     setup.data.rename(gone)
     assert main(["backup"]) == 2
     with serve() as url:
-        text = requests.get(url, timeout=10).text
+        text = browser.get(url, timeout=10).text
         assert "Failed since the last finished backup" in text and "Is the disk mounted?" in text
         gone.rename(setup.data)
         assert main(["backup"]) == 0
-        assert "Failed since" not in requests.get(url, timeout=10).text
+        assert "Failed since" not in browser.get(url, timeout=10).text
 
 
 def test_overdue(state: Path) -> None:
@@ -229,13 +205,13 @@ def test_overdue(state: Path) -> None:
     recorder.begin("scheduled")
     recorder.finish(0, "ok")
     with serve() as url:
-        assert "No backup without problems since" not in requests.get(url, timeout=10).text
+        assert "No backup without problems since" not in browser.get(url, timeout=10).text
         (state / "history.sqlite").unlink()
         then[0] -= timedelta(hours=2)
         recorder = Recorder(state, clock=lambda: then[0])
         recorder.begin("scheduled")
         recorder.finish(0, "ok")
-        assert "No backup without problems since" in requests.get(url, timeout=10).text
+        assert "No backup without problems since" in browser.get(url, timeout=10).text
 
 
 def test_names_are_escaped(state: Path) -> None:
@@ -249,14 +225,14 @@ def test_names_are_escaped(state: Path) -> None:
     recorder.finish(1, "problem", name)
     with serve() as url:
         for page in PAGES:
-            assert "<script>alert" not in requests.get(url + page, timeout=10).text
-        assert "&lt;script&gt;alert" in requests.get(f"{url}/runs/1", timeout=10).text
+            assert "<script>alert" not in browser.get(url + page, timeout=10).text
+        assert "&lt;script&gt;alert" in browser.get(f"{url}/runs/1", timeout=10).text
 
 
 def test_damaged_history(state: Path) -> None:
     (state / "history.sqlite").write_bytes(b"not a database" * 1000)
     with serve() as url:
-        response = requests.get(url, timeout=10)
+        response = browser.get(url, timeout=10)
     assert response.status_code == 500
     assert "Backups do not need it" in response.text
 
@@ -286,7 +262,7 @@ def test_nothing_private_is_shown_or_recorded(
             monkeypatch.setenv("OPV_FREE_MIN", "9999T")
             assert main(["backup"]) == 2
             with serve() as url:
-                shown = "".join(requests.get(url + p, timeout=10).text for p in (*PAGES, "/runs/2"))
+                shown = "".join(browser.get(url + p, timeout=10).text for p in (*PAGES, "/runs/2"))
     assert "/sites/Prodaja" in shown and "HTTP 400 error" in shown
     recorded = b"".join(path.read_bytes() for path in state.rglob("*") if path.is_file())
     for private in ("Geheim", "geheim", "Tajn", "sender@example.com", "Sender"):
@@ -312,7 +288,7 @@ def test_special_columns_of_a_site(
             setup.create()
             assert main(["backup"]) == 0
             with serve() as url:
-                page = requests.get(f"{url}/runs/1", timeout=10).text
+                page = browser.get(f"{url}/runs/1", timeout=10).text
     printed = capsys.readouterr().out
     header = next(line for line in printed.splitlines() if line.startswith("Site "))
     assert re.search(r"not verified +OneNote parts +no content +errors$", header)
@@ -337,7 +313,7 @@ def test_never_writes_to_the_archive(setup: Setup, launcher: Launcher, disk: str
     before = snapshot(root)
     with serve(launcher) as url:
         for page in PAGES:
-            assert requests.get(url + page, timeout=10).status_code == 200
+            assert browser.get(url + page, timeout=10).status_code == 200
         press(url, "start")
         press(url, "stop")
     assert snapshot(root) == before
@@ -350,7 +326,7 @@ def test_run_now(setup: Setup, launcher: Launcher, state: Path) -> None:
     with serve(launcher) as url:
         assert "The backup was started" in press(url, "start")
         wait_for(lambda: not launcher.is_active())
-        assert "ana@example.com" in requests.get(url, timeout=10).text
+        assert "ana@example.com" in browser.get(url, timeout=10).text
     attempt = History(state).attempts()[0]
     assert (attempt.trigger, attempt.outcome) == ("manual", "ok")
     log = next((state / "logs").iterdir())
@@ -373,7 +349,7 @@ def test_stop_and_continue(
     with serve(launcher) as url:
         press(url, "start")
         assert downloading.wait(20)
-        page = requests.get(f"{url}/progress", timeout=10)
+        page = browser.get(f"{url}/progress", timeout=10)
         assert page.headers["X-Active"] == "1" and "running" in page.text
         assert "biro@example.com" in page.text
         assert "Nothing was started" in press(url, "start")
@@ -386,7 +362,7 @@ def test_stop_and_continue(
         assert "asked to stop" in press(url, "stop")
         go_on.set()
         wait_for(lambda: not launcher.is_active())
-        assert "Stopped" in requests.get(url, timeout=10).text
+        assert "Stopped" in browser.get(url, timeout=10).text
         assert not list(setup.data.glob("runs/*/run.json"))
         assert "No backup is running" in press(url, "stop")
 
@@ -411,7 +387,7 @@ def test_other_commands_block_the_button(setup: Setup, launcher: Launcher, state
     lock.acquire()
     try:
         with serve(launcher) as url:
-            assert "Another opv command" in requests.get(url, timeout=10).text
+            assert "Another opv command" in browser.get(url, timeout=10).text
             assert "Nothing was started" in press(url, "start")
             assert "No backup is running" in press(url, "stop")
     finally:
@@ -480,34 +456,40 @@ def test_foreign_requests(page: tuple[str, NoLauncher], button: str) -> None:
         (good, f"http://127.0.0.1:{int(port) + 1}"),
     ):
         headers = {"Origin": origin} if origin else {}
-        response = requests.post(
+        response = browser.post(
             f"{url}/{button}", data={"token": sent}, headers=headers, timeout=10
         )
         assert response.status_code == 403, (sent, origin)
-    response = requests.post(
+    response = browser.post(
         f"{url}/{button}",
         data={"token": good, "more": "x" * 20_000},
         headers={"Origin": url},
         timeout=10,
     )
     assert response.status_code == 403
-    assert requests.get(f"{url}/{button}", timeout=10).status_code == 405
+    assert browser.get(f"{url}/{button}", timeout=10).status_code == 405
     assert launcher.pressed == 0
     assert press(url, button)
     assert launcher.pressed == 1
 
 
+def token_for(url: str, host: str) -> str:
+    page = browser.get(url, headers={"Host": host}, timeout=10).text
+    return page.partition('name="token" value="')[2].partition('"')[0]
+
+
 def test_host_names(page: tuple[str, NoLauncher]) -> None:
     url, launcher = page
     for host in ("evil.example", "127.0.0.1.evil.example:80", "x@localhost", "", "localhost:x"):
-        response = requests.get(url, headers={"Host": host}, timeout=10)
+        response = browser.get(url, headers={"Host": host}, timeout=10)
         assert response.status_code == 400, host
         assert "token" not in response.text
     for host in ("localhost:12345", "127.0.0.1", "[::1]:8080"):  # port forwarding
-        assert requests.get(url, headers={"Host": host}, timeout=10).status_code == 200
-        response = requests.post(
+        assert log_in(url, Host=host, Origin=f"http://{host}").status_code == 303
+        assert browser.get(url, headers={"Host": host}, timeout=10).status_code == 200
+        response = browser.post(
             f"{url}/start",
-            data={"token": token(url)},
+            data={"token": token_for(url, host)},
             headers={"Host": host, "Origin": f"http://{host}"},
             allow_redirects=False,
             timeout=10,
@@ -518,7 +500,7 @@ def test_host_names(page: tuple[str, NoLauncher]) -> None:
 
 def test_headers(page: tuple[str, NoLauncher]) -> None:
     for path in ("/", "/static/app.js", "/static/style.css", "/missing"):
-        headers = requests.get(page[0] + path, timeout=10).headers
+        headers = browser.get(page[0] + path, timeout=10).headers
         assert "default-src 'none'" in headers["Content-Security-Policy"]
         assert "frame-ancestors 'none'" in headers["Content-Security-Policy"]
         assert headers["Cache-Control"] == "no-store"
@@ -530,10 +512,11 @@ def test_headers(page: tuple[str, NoLauncher]) -> None:
 @pytest.mark.parametrize(
     ("name", "value", "message"),
     [
-        ("OPV_WEB_HOST", "0.0.0.0", "loopback"),
-        ("OPV_WEB_HOST", "192.0.2.1", "loopback"),
-        ("OPV_WEB_HOST", "::", "loopback"),
-        ("OPV_WEB_HOST", "example.com", "loopback"),
+        ("OPV_WEB_HOST", "0.0.0.0", "only with HTTPS"),
+        ("OPV_WEB_HOST", "0.0.0.0", "OPV_WEB_ALLOW"),
+        ("OPV_WEB_HOST", "192.0.2.1", "only with HTTPS"),
+        ("OPV_WEB_HOST", "::", "only with HTTPS"),
+        ("OPV_WEB_HOST", "example.com", "must be an address"),
         ("OPV_WEB_PORT", "0", "OPV_WEB_PORT"),
         ("OPV_WEB_PORT", "x", "OPV_WEB_PORT"),
         ("OPV_STATUS_MAX_AGE_HOURS", "0", "OPV_STATUS_MAX_AGE_HOURS"),

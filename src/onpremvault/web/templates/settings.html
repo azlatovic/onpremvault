@@ -1,0 +1,40 @@
+{% extends "base.html" %}
+{% block title %}Settings{% endblock %}
+{% block main %}
+{% if notice %}<section class="notice" role="status">{{ notice }}</section>{% endif %}
+{% if problems %}
+<section class="critical" role="alert">
+<p>Nothing was saved:</p>
+<ul>{% for problem in problems %}<li>{{ problem }}</li>{% endfor %}</ul>
+</section>
+{% endif %}
+<section>
+<h2>Mail about problems</h2>
+<p class="muted">One mail when a backup fails or has errors, a mailbox or site has no successful backup for {{ max_age_hours }} hours, the disk is nearly full, or the certificate expires within 30 days, and one when it is solved. Mails name mailboxes and sites, but never subjects, files or folders.</p>
+<form class="fields" method="post" action="/settings">
+<input type="hidden" name="token" value="{{ token }}">
+<label>Mail server <input name="host" value="{{ form.host }}" required autocomplete="off" spellcheck="false"></label>
+<label>Encryption
+<select name="tls">
+<option value="starttls"{% if form.tls != "tls" %} selected{% endif %}>STARTTLS (usually port 587)</option>
+<option value="tls"{% if form.tls == "tls" %} selected{% endif %}>TLS (usually port 465)</option>
+</select></label>
+<label>Port <input name="port" value="{{ form.port }}" inputmode="numeric" required></label>
+<label>User <input name="user" value="{{ form.user }}" autocomplete="off" spellcheck="false"><span class="hint">Empty if the server needs no login.</span></label>
+<label>Password <input type="password" name="password" autocomplete="new-password"><span class="hint">{% if has_password %}A password is stored. Leave this empty to keep it. If server, port, encryption or user changes, enter it again.{% else %}No password is stored.{% endif %}</span></label>
+<label>Sender <input name="sender" value="{{ form.sender }}" required autocomplete="off" spellcheck="false"></label>
+<label>Recipients <textarea name="recipients" rows="3" required spellcheck="false">{{ form.recipients }}</textarea><span class="hint">One or more addresses, separated by commas or lines.</span></label>
+<button>Save</button>
+</form>
+</section>
+{% if saved %}
+<section>
+<h2>Test and turn off</h2>
+<p class="muted">The test uses the saved settings.</p>
+<div class="buttons">
+<form method="post" action="/settings/test"><input type="hidden" name="token" value="{{ token }}"><button>Send test mail</button></form>
+<form method="post" action="/settings/off"><input type="hidden" name="token" value="{{ token }}"><button>Turn mails off and forget the password</button></form>
+</div>
+</section>
+{% endif %}
+{% endblock %}

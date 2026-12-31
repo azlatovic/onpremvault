@@ -342,7 +342,8 @@ Razvoj ide u četiri faze. Svaka završava uvjetom koji mora biti ispunjen prije
    - quickXorHash za SharePoint, SHA-256 hash svake spremljene stavke u indeksu.
    - Kalendar i kontakti uz JSON i kao `.ics`/`.vcf`.
    - *Uvjet:* tjedan dana uspješnog rada na testnom tenantu i jednom stvarnom klijentu.
-   - Statusna stranica `opv web` (samo lokalno, bez prijave): stanje po mailboxu i siteu, povijest s grafikonima, pokretanje i zaustavljanje backupa. Starlette umjesto FastAPI-ja; za fazu 2 odlučuje se ponovno.
+   - Statusna stranica `opv web` (lokalno, ili iz dopuštenih mreža preko HTTPS-a; prijava jednim lokalnim računom): stanje po mailboxu i siteu, povijest s grafikonima, pokretanje i zaustavljanje backupa. Starlette umjesto FastAPI-ja; za fazu 2 odlučuje se ponovno.
+   - M6-lite: instalacijska skripta za Proxmox (`deploy/proxmox/`), mail obavijesti (jedan mail po problemu) i stranica s postavkama mail servera.
 2. **Faza 2: Admin sučelje**
    - Prijava s TOTP-om, postavke, generiranje certifikata.
    - Provjera pristupnih podataka, dozvola, računa i siteova pri svakom spremanju postavki, s popisom nedostupnih računa.
@@ -381,11 +382,11 @@ Ostala otvorena pitanja rješavaju se tijekom razvoja.
 Prije početka razvoja treba odlučiti o sljedećem:
 
 - [x] Open source licenca (npr. MIT, Apache 2.0 ili AGPL-3.0, ako se želi da izmjene ostanu otvorene)
-- [ ] Standardna platforma: Docker VM ili klasični LXC kao zadana instalacija
+- [ ] Standardna platforma: Docker VM ili klasični LXC kao zadana instalacija (prva instalacija za test, M6-lite, je klasični LXC)
 - [x] Pravilo zadržavanja pokretanja (manifesta) i starih verzija po defaultu (30 dnevnih, 52 tjedna, sva mjesečna; sadržaj se ne briše automatski)
 - [ ] Indeksirati li tijelo poruka za pretragu punog teksta (veća baza, bolja pretraga)
 - [x] Restore u M365 u prvoj verziji ili tek nakon testa sa skicama (draft)
 - [ ] PST izvoz: suradnja s autorom PstBuildera ili vlastita implementacija
 - [ ] Uključiti OneDrive po defaultu
-- [ ] Kanal za obavijesti: mail, Teams webhook ili oboje
+- [ ] Kanal za obavijesti: mail je napravljen (M6-lite); Teams webhook po potrebi
 - [ ] Testni M365 tenant za razvoj i automatske testove (npr. Microsoft 365 Developer Program, ako ste kvalificirani)

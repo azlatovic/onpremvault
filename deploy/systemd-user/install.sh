@@ -64,4 +64,4 @@ fi
 echo "Installed: $("$app/.venv/bin/opv" --version)"
 echo "From:      $ref, $(git -C "$repo" log -1 --format='%h %cs %s' "$commit")"
 echo "Into:      $app"
-echo "Units:     $units/opv-backup.service, opv-backup.timer, opv-web.service"
+echo "Units:     $units/opv-{backup,notify}.{service,timer}, opv-web.service"

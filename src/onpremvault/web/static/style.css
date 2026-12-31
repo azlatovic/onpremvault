@@ -75,6 +75,23 @@ button {
   color: var(--text);
   cursor: pointer;
 }
+.buttons { display: flex; flex-wrap: wrap; gap: 12px; }
+.logout { margin-left: auto; }
+.logout button { border-color: var(--line); color: var(--muted); padding: 4px 12px; }
+.fields { display: grid; gap: 14px; max-width: 460px; }
+.fields label { display: grid; gap: 4px; }
+.fields .hint { color: var(--muted); font-size: 13px; }
+.fields button { justify-self: start; }
+input, select, textarea {
+  font: inherit;
+  width: 100%;
+  padding: 7px 10px;
+  border: 1px solid var(--muted);
+  border-radius: 6px;
+  background: var(--page);
+  color: var(--text);
+}
+input:focus-visible, select:focus-visible, textarea:focus-visible { outline: 2px solid var(--series); }
 button:disabled { opacity: 0.5; cursor: default; }
 button:focus-visible, a:focus-visible { outline: 2px solid var(--series); outline-offset: 2px; }
 .ranges { display: flex; gap: 16px; margin-bottom: 16px; }

@@ -1,0 +1,7 @@
+[Unit]
+Description=OnPremVault mails about problems
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'set -a; . "@REPO@/.env"; . "%h/.config/onpremvault/schedule.env"; set +a; exec "@APP@/.venv/bin/opv" notify'
+TimeoutStartSec=5min
