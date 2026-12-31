@@ -37,7 +37,7 @@ from onpremvault.graph.auth import (
 from onpremvault.graph.client import GraphClient, GraphError
 from onpremvault.graph.permissions import PermissionReport, check_permissions
 from onpremvault.history import Recorder, reason
-from onpremvault.managed import effective_env
+from onpremvault.managed import WAITING_TEXT, effective_env, is_waiting
 from onpremvault.processes import Terminated, terminate_like_interrupt
 from onpremvault.storage import (
     Archive,
@@ -61,6 +61,9 @@ SHAREPOINT = "sharepoint"
 def run_backup(env: Mapping[str, str], trigger: str = "manual") -> int:
     """Back up everything that is configured, print a summary and record the attempt."""
     show_progress()
+    if is_waiting(env):  # not a failed backup: nothing is recorded and nobody gets a mail
+        print(WAITING_TEXT)
+        return EXIT_OK if trigger == "scheduled" else EXIT_FAILED
     recorder = Recorder.from_env(env)
     end = _End(EXIT_FAILED, "failed", "the backup ended unexpectedly")
     try:

@@ -16,7 +16,7 @@ from onpremvault.graph.auth import (
 )
 from onpremvault.graph.permissions import check_permissions, is_read_only
 from onpremvault.history import Recorder
-from onpremvault.managed import describe_sources, effective_env
+from onpremvault.managed import WAITING_TEXT, describe_sources, effective_env, is_waiting
 from onpremvault.storage import Archive, ArchiveError, describe_error
 from onpremvault.storage.guard import size_text
 
@@ -33,6 +33,9 @@ def run_check(env: Mapping[str, str], *, connection_only: bool = False) -> int:
     ``connection_only`` is for the regular check without anybody waiting: it does not touch the
     disk, and tries again for a while if Microsoft 365 cannot be reached.
     """
+    if connection_only and is_waiting(env):
+        print(WAITING_TEXT)
+        return EXIT_OK
     recorder = Recorder.from_env(env)
     try:
         print("Microsoft 365")

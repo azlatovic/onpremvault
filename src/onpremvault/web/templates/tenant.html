@@ -1,0 +1,32 @@
+{% extends "base.html" %}
+{% from "macros.html" import settings_tabs %}
+{% block title %}Add tenant{% endblock %}
+{% block main %}
+{{ settings_tabs("Add tenant", link) }}
+{% if problems %}
+<section class="critical" role="alert"><ul>{% for problem in problems %}<li>{{ problem }}</li>{% endfor %}</ul></section>
+{% endif %}
+{% if command %}
+<section>
+<h2>Run this on the Proxmox host, as root</h2>
+<pre>{{ command }}</pre>
+<ol>
+<li>It looks up the tenant ID, shows everything that it will do, and asks before it starts. The command contains no secret.</li>
+<li>It creates a new container with its own key and archive. Other tenants are not touched.</li>
+<li>At the end it shows a link for the script that prepares the app in Microsoft Entra.</li>
+<li>The new tenant then appears on this page by itself. Enter the client ID under <a href="/microsoft">Microsoft 365</a>.</li>
+</ol>
+</section>
+{% endif %}
+<section>
+<h2>New tenant</h2>
+<p class="muted">Every tenant gets a container and an archive of its own. They can only be created on the Proxmox host, so this page prepares the command for it.</p>
+<form class="fields" method="post" action="/tenants/new">
+<input type="hidden" name="token" value="{{ token }}">
+<label>Domain <input name="domain" value="{{ form.get("domain", "") }}" required autocomplete="off" spellcheck="false" placeholder="example.com"><span class="hint">Any domain of the tenant.</span></label>
+<label>Short name <input name="name" value="{{ form.get("name", "") }}" maxlength="42" autocomplete="off" spellcheck="false"><span class="hint">For the container: opv-NAME. Empty: from the domain.</span></label>
+<label>Folder for the archive <input name="folder" value="{{ form.get("folder", "") }}" autocomplete="off" spellcheck="false" placeholder="/mnt/backup/example"><span class="hint">New or empty, on the Proxmox host. Empty: the installer suggests one beside the archive that exists.</span></label>
+<button>Show command</button>
+</form>
+</section>
+{% endblock %}

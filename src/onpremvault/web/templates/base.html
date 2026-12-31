@@ -15,7 +15,7 @@
 <strong>OnPremVault</strong>
 {% if logged_in %}
 <nav>
-{% set current = self.title() %}
+{% set current = "Settings" if self.title() in ("Microsoft 365", "Add tenant") else self.title() %}
 {{ tab(link("/"), "Overview", current) }}
 {{ tab(link("/history"), "History", current) }}
 {{ tab(link("/system"), "System", current) }}

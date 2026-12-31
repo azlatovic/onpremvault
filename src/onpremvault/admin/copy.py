@@ -202,6 +202,8 @@ def _status_data(status: Status) -> dict[str, Any]:
         "disk": disk,
         "certificate_expires": _text(status.certificate_expires),
         "settings_locked": status.settings_locked,
+        "waiting": status.waiting,
+        "settings_changed": _text(status.settings_changed),
     }
 
 

@@ -23,6 +23,7 @@ from web_tools import browser, serve_page
 from worker_tools import ARCHIVE, Running, paired_worker, running_worker
 
 from onpremvault import backup_command
+from onpremvault.admin.answers import Settings
 from onpremvault.admin.client import Declined
 from onpremvault.cli import main
 from onpremvault.graph.auth import AuthError
@@ -278,8 +279,8 @@ def test_message_of_microsoft_is_only_in_the_log(
 # --- settings
 
 
-def put(worker: Running, **settings: object) -> dict[str, Any]:
-    revision = worker.client.settings()["revision"]
+def put(worker: Running, **settings: object) -> Settings:
+    revision = worker.client.settings().revision
     return worker.client.change_settings(revision, settings)
 
 
@@ -291,8 +292,8 @@ def recorded(setup: Setup) -> list[dict[str, Any]]:
 def test_change_settings(setup: Setup, tenant: FakeTenant) -> None:
     with running_worker() as worker:
         answer = put(worker, mailboxes=["ana@example.com"])
-        assert answer["settings"]["mailboxes"] == ["ana@example.com"]
-        assert worker.client.settings()["revision"] == answer["revision"]
+        assert answer.lists["mailboxes"] == ["ana@example.com"]
+        assert worker.client.settings().revision == answer.revision
     (line,) = recorded(setup)
     assert (line["by"], line["new"]) == ("127.0.0.1", {"mailboxes": ["ana@example.com"]})
     assert main(["backup"]) == 0
@@ -326,7 +327,7 @@ def test_refused_settings(setup: Setup, settings: dict[str, object], status: int
 
 def test_requests_that_are_not_valid(setup: Setup) -> None:
     with running_worker() as worker:
-        good = worker.client.settings()["revision"]
+        good = worker.client.settings().revision
         for body in (
             b"",
             b"{",
@@ -345,7 +346,7 @@ def test_requests_that_are_not_valid(setup: Setup) -> None:
 
 def test_settings_changed_in_the_meantime(setup: Setup) -> None:
     with running_worker() as worker:
-        old = worker.client.settings()["revision"]
+        old = worker.client.settings().revision
         put(worker, mailboxes=["ana@example.com"])
         with pytest.raises(Declined) as error:
             worker.client.change_settings(old, {"mailboxes": ["all"]})
@@ -358,7 +359,7 @@ def test_locked_settings(
     monkeypatch.setenv("OPV_WORKER_SETTINGS_LOCKED", "1")
     with running_worker() as worker:
         before = worker.client.settings()
-        assert before["locked"] is True and worker.client.status().settings_locked
+        assert before.locked and worker.client.status().settings_locked
         for settings in ({"mailboxes": ["ana@example.com"]}, {}, {"unknown": 1}):
             with pytest.raises(Declined) as error:
                 put(worker, **settings)
@@ -366,7 +367,7 @@ def test_locked_settings(
             assert "OPV_WORKER_SETTINGS_LOCKED" in error.value.reasons[0]
         assert worker.client.settings() == before and recorded(setup) == []
         assert main(["settings", "mailboxes=ana@example.com"]) == 0  # inside the worker
-        assert worker.client.settings()["settings"]["mailboxes"] == ["ana@example.com"]
+        assert worker.client.settings().lists["mailboxes"] == ["ana@example.com"]
     assert recorded(setup)[0]["by"] == "local"
 
 

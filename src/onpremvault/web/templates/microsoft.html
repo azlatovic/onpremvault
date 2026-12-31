@@ -1,0 +1,63 @@
+{% extends "base.html" %}
+{% from "macros.html" import settings_tabs, run_script %}
+{% block title %}Microsoft 365{% endblock %}
+{% macro lists(name, title, all, hint, example) %}
+<label class="check"><input type="checkbox" name="{{ name }}_all" value="yes"{% if form.get(name + "_all") %} checked{% endif %}{% if settings.locked %} disabled{% endif %}> {{ all }}<span class="hint">{{ hint }}</span></label>
+<label>Only these {{ title }} <textarea name="{{ name }}" rows="3" spellcheck="false" placeholder="{{ example }}"{% if settings.locked %} disabled{% endif %}>{{ form.get(name, "") }}</textarea><span class="hint">Used if the box above is not checked. Separated by commas or lines.</span></label>
+<label>Except <textarea name="{{ name }}_excluded" rows="2" spellcheck="false"{% if settings.locked %} disabled{% endif %}>{{ form.get(name + "_excluded", "") }}</textarea></label>
+{% endmacro %}
+{% block main %}
+{{ settings_tabs("Microsoft 365", link) }}
+{% if notice %}<section class="notice" role="status">{{ notice }}</section>{% endif %}
+{% if problems %}
+<section class="critical" role="alert"><ul>{% for problem in problems %}<li>{{ problem }}</li>{% endfor %}</ul></section>
+{% endif %}
+{% if view.workers|length > 1 %}
+<nav class="ranges" aria-label="Tenant">
+{% for each in view.workers %}
+<a href="/microsoft?worker={{ each.archive_id }}"{% if each == view.worker %} aria-current="true"{% endif %}>{{ each.name }}</a>
+{% endfor %}
+</nav>
+{% endif %}
+<section>
+<h2>Connection</h2>
+{% if settings and not settings.client_id %}<p class="status warning">There is no client ID yet, so no backup runs. Follow the steps below.</p>{% endif %}
+<table>
+<tr><th>Tenant ID</th><td>{{ view.worker.tenant_id }}</td></tr>
+<tr><th>Client ID</th><td>{{ (settings.client_id if settings else "") or "–" }}</td></tr>
+<tr><th>Certificate</th><td>{% if certificate %}expires on {{ certificate[0].date() }}, thumbprint {{ certificate[1] }}{% else %}–{% endif %}</td></tr>
+<tr><th>Last check</th><td>{% if sign_in %}<span class="status {{ "critical" if sign_in.cause else "good" }}">{% if sign_in.cause %}Problem: {{ sign_in.cause|cause }}{% else %}Sign-in and permissions OK{% endif %}</span> <span class="muted">{{ sign_in.time|time }}</span>{% else %}–{% endif %}</td></tr>
+</table>
+{% if settings and settings.client_id %}
+<form method="post" action="/microsoft/check"><input type="hidden" name="token" value="{{ token }}"><input type="hidden" name="worker" value="{{ worker_id }}"><button>Check connection</button></form>
+{% endif %}
+</section>
+{% if script %}
+<section>
+<h2>App in Microsoft Entra</h2>
+<p>This script creates the app for the backup in the tenant, or adds the certificate to an app that exists. It approves only the read-only permissions for what is chosen below, and contains no secret. If you choose more later, run it again with the client ID.</p>
+<form method="post" action="/microsoft/script"><input type="hidden" name="token" value="{{ token }}"><input type="hidden" name="worker" value="{{ worker_id }}"><button>Download script</button></form>
+{{ run_script(file_name, script.sha256) }}
+<p>At the end it shows the client ID. Enter it here:</p>
+</section>
+{% endif %}
+{% if settings %}
+<section>
+<h2>What is backed up</h2>
+{% if settings.locked %}<p class="status warning">The settings are locked in this worker and can be changed only there, with 'opv settings'.</p>{% endif %}
+<form class="fields" method="post" action="/microsoft">
+<input type="hidden" name="token" value="{{ token }}">
+<input type="hidden" name="worker" value="{{ worker_id }}">
+<input type="hidden" name="revision" value="{{ form.get("revision", "") }}">
+<label>Client ID <input name="client_id" value="{{ form.get("client_id", "") }}" autocomplete="off" spellcheck="false"{% if settings.locked %} disabled{% endif %}><span class="hint">A new one is saved only if signing in with it works.</span></label>
+{% for feature in features %}
+<label class="check"><input type="checkbox" name="{{ feature.name }}" value="yes"{% if form.get(feature.name) %} checked{% endif %}{% if settings.locked %} disabled{% endif %}> {{ feature.description }}</label>
+{% endfor %}
+{{ lists("mailboxes", "mailboxes", "All mailboxes", "Also new ones, and shared mailboxes.", "user@example.com") }}
+{{ lists("sites", "sites", "All SharePoint sites", "Also new ones.", "https://example.sharepoint.com/sites/team") }}
+<p class="muted">What is no longer chosen stays in the archive. Every change is recorded there.</p>
+<button{% if settings.locked %} disabled{% endif %}>Save</button>
+</form>
+</section>
+{% endif %}
+{% endblock %}

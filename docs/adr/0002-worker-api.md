@@ -97,7 +97,7 @@ All of them are below `/v1/` and use JSON.
 | Call | Purpose |
 | --- | --- |
 | `GET info` | archive ID, tenant ID, version of opv and of the API, host name |
-| `GET status` | whether a backup runs and its progress per mailbox and site, free space, size of the archive, expiry of the Graph certificate, last sign-in check |
+| `GET status` | whether a backup runs and its progress per mailbox and site, free space, size of the archive, expiry of the Graph certificate, last sign-in check, whether the worker waits for its first client ID, last change of the settings |
 | `GET history` | attempts, results and messages that are new or changed since a given point |
 | `GET settings` | the settings in the list below, and their revision |
 | `PUT settings` | change them |
@@ -137,6 +137,23 @@ do appear, as on today's status page. Subjects, senders, and names of files and 
   refuses with 409 and says why. The API cannot change this. It is off by default.
 - Inside the worker, `opv settings` shows the settings and changes them, also while they are locked,
   with the same checks and the same record.
+
+### A worker without a client ID
+
+- A new tenant often has no app in Entra ID yet. Its worker is installed with an **empty** client ID and
+  waits: scheduled backups and checks end without an error and without a record, the API declines to start
+  one, and the admin sends no mail about it. The page says what is missing.
+- Only an ID that is empty on purpose counts. If the setting is not there at all, or if the archive had a
+  complete backup before, it is a problem like any other.
+
+### The script for Entra ID
+
+- The admin builds a PowerShell script from the tenant ID, the public certificate and the enabled features.
+  It accepts from the worker only an ID, a certificate that it can read, and names of known features, so a
+  worker that was taken over cannot put commands into it.
+- Whoever has no login can get it with a **link**: it works once, for one hour, and only from the allowed
+  networks. The admin stores only its hash. The script has no secret; the limit is there because
+  administrators run it.
 
 ### Record of changes in the archive
 

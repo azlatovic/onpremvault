@@ -18,6 +18,9 @@
 </table>
 </section>
 {% endif %}
+{% if waiting %}
+<section class="notice"><span class="status warning">Waiting for Microsoft 365: enter the client ID under <a href="{{ link("/microsoft") }}">Settings &gt; Microsoft 365</a></span></section>
+{% endif %}
 {% if sign_in and sign_in.cause in connection_causes %}
 <section class="critical">
 <span class="status critical">No backup can run: {{ sign_in.cause|cause }}</span>
@@ -38,7 +41,7 @@
 {% elif running %}
 <span class="muted">This backup can be stopped only inside the worker.</span>
 {% else %}
-<form method="post" action="/start"><input type="hidden" name="token" value="{{ token }}"><input type="hidden" name="worker" value="{{ worker_id }}"><button{% if active or not view.status %} disabled{% endif %}>Run now</button></form>
+<form method="post" action="/start"><input type="hidden" name="token" value="{{ token }}"><input type="hidden" name="worker" value="{{ worker_id }}"><button{% if active or waiting or not view.status %} disabled{% endif %}>Run now</button></form>
 {% endif %}
 </div>
 <div id="progress" data-active="{{ 1 if active else 0 }}" data-worker="{{ worker_id }}">
