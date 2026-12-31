@@ -149,6 +149,11 @@ Four parts, each accepted on the test server before the next one.
 **Accept M7a:** the upgrade keeps everything; a wrong client ID causes exactly one mail, which says that
 the sign-in failed, and one when it is solved.
 
+**Accept M7b:** the upgrade keeps history, password, settings and mails; the page shows everything through
+the worker; a scheduled backup cannot be stopped from the page; with the page off, the scheduled backup
+runs; a worker that is off causes one mail, and one when it is solved; a change of settings is in
+`.system/settings-changes.jsonl`, and is refused while they are locked.
+
 ## M6 — Running it
 
 - Config: one file in `/config` + environment variables; validation with clear errors.

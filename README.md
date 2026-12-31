@@ -55,6 +55,8 @@ git clone https://github.com/azlatovic/onpremvault.git && cd onpremvault/deploy/
   warns the first time; the script shows the fingerprint to compare. To use your own, replace
   `web-cert.pem` (with its chain) and `web-key.pem` in the secrets folder, owned by `opv`, and restart
   `opv-web`. If the page is opened with another name than the host name, add it to `OPV_WEB_HOSTS`.
+- The status page gets everything from the service `opv-worker` in the same container and never sees
+  the archive. Later, both will be in containers of their own.
 - SSH is off. With `--ssh-key FILE`, one user can open a tunnel to the status page and do nothing else:
   `ssh -N -L 8443:127.0.0.1:8443 tunnel@<address>`. For a shell, use `pct enter <ID>` on the host.
 - Security updates of Debian are installed every day. OnPremVault itself changes only when you run
@@ -171,7 +173,21 @@ new file with the run and hash in its name, so the plain name is the oldest vers
 site, charts, free space, certificate and permissions. It can also start and stop a backup. It
 needs a few more packages: `pip install -e ".[web]"`.
 
-- It never writes to the archive; only the `opv backup` that it starts does.
+The page knows about backups only what a **worker** tells it. `opv worker` runs beside each archive and
+answers on https://127.0.0.1:8444/. Connect them once:
+
+```bash
+opv worker                       # in one terminal, or as a service
+opv worker-token | opv pair      # gives the page address, certificate and token of the worker
+opv workers                      # does it answer?
+```
+
+- Scheduled backups need neither the worker nor the page. If the page is off, they go on.
+- The page can stop only a backup that it has started itself, and not when a scheduled one relies on it.
+- `opv worker-token` creates a new token every time; the old one is invalid at once.
+- The rules between both, and what an attacker could do, are in [ADR 0002](docs/adr/0002-worker-api.md).
+
+- It has no access to the archive; it only asks the worker to start `opv backup`.
 - It shows names of mailboxes and sites and numbers, never subjects, senders or file names.
 - It needs a password, which is set with `opv web-password`. Only a hash is stored. A login ends after
   12 hours, with a new password and when the page restarts. After five wrong passwords, that address has
@@ -190,6 +206,23 @@ backup brings back the totals of all runs; numbers per mailbox and site are in t
 All pages count like the summary of `opv backup`: an event or contact is one item, and its `.ics` or
 `.vcf` file counts only in the size.
 
+### Changing what is backed up
+
+`opv settings` shows the client ID, features, mailboxes and sites, and changes them:
+
+```bash
+opv settings mailboxes=all mailboxes_excluded=old@example.com
+```
+
+- The new values are stored in `worker.json` in `OPV_CONFIG_DIR` and **win over `.env`**. `opv check`
+  says which ones come from there.
+- A change after which nothing would be backed up is refused, and so is a client ID that cannot sign in.
+- Every change is recorded in `.system/settings-changes.jsonl` in the archive. Without its disk, nothing
+  can be changed.
+- A mailbox or site that is no longer selected stays in the archive as it is.
+- The worker accepts the same changes from the status page (the page for it comes later). With
+  `OPV_WORKER_SETTINGS_LOCKED=1`, it refuses them, and only `opv settings` works.
+
 ### Mails about problems
 
 The mail server is set on the page "Settings", which can also send a test mail. `opv notify` has to
@@ -201,6 +234,7 @@ run, and another one when it is solved:
 - a mailbox or site has no successful backup for `OPV_STATUS_MAX_AGE_HOURS`
 - less than `OPV_FREE_WARN` is free on the data disk
 - the certificate expires within 30 days
+- a worker cannot be reached for 30 minutes
 
 A mail says what kind of problem it is, such as "the sign-in to Microsoft 365 failed" or "the disk of
 the archive is missing". It names mailboxes and sites, unless that is turned off in the settings, but
@@ -224,14 +258,19 @@ affect scheduled backups:
 ```bash
 deploy/systemd-user/install.sh          # install or update from main; or give a branch, tag, commit
 systemctl --user enable --now opv-backup.timer     # hourly
-systemctl --user enable --now opv-web.service      # the status page
+systemctl --user enable --now opv-worker.service opv-web.service   # the status page
+deploy/systemd-user/install.sh                     # once more: connects the page with its worker
 systemctl --user enable --now opv-notify.timer     # mails about problems
 systemctl --user enable --now opv-check.timer      # sign-in and permissions, every 6 hours
 sudo loginctl enable-linger "$USER"                # also run while nobody is logged in
 systemctl --user stop opv-backup.timer             # pause; "start" resumes
 ```
 
-Both read `.env` of this folder and then `~/.config/onpremvault/schedule.env`, whose settings win.
+A scheduled backup that finds another one running waits for up to `OPV_BACKUP_WAIT_MINUTES` (120). If
+that one was complete, it is not needed; otherwise it runs. After that time it gives up, which is a
+problem, except during the first full backup of an archive.
+
+All of them read `.env` of this folder and then `~/.config/onpremvault/schedule.env`, whose settings win.
 Scheduled backups include SharePoint like any other backup, so `.env` needs `OPV_SITES`.
 
 `.env` is git-ignored and must never be committed. Keep the certificate's private key

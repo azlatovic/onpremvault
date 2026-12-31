@@ -15,5 +15,6 @@ PrivateTmp=yes
 ProtectHome=yes
 ProtectSystem=strict
 ReadWritePaths=/var/lib/onpremvault
+InaccessiblePaths=-/data
 ExecStart=/opt/onpremvault/current/venv/bin/opv notify
 TimeoutStartSec=5min

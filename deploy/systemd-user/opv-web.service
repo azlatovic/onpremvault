@@ -1,12 +1,12 @@
 [Unit]
 Description=OnPremVault status page
+Wants=opv-worker.service
+After=opv-worker.service
 
 [Service]
 ExecStart=/bin/sh -c 'set -a; . "@REPO@/.env"; . "%h/.config/onpremvault/schedule.env"; set +a; exec "@APP@/.venv/bin/opv" web'
 Restart=on-failure
 RestartSec=10
-# A backup that was started from the page continues when the page is restarted.
-KillMode=process
 
 [Install]
 WantedBy=default.target

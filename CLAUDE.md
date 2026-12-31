@@ -44,7 +44,8 @@ Full concept (Croatian): `docs/concept-hr.md`. Current work plan: `docs/PHASE1.m
 ## Repository layout (target)
 
 ```
-src/onpremvault/        package (graph/, storage/, mail/, sharepoint/, cli.py, config.py)
+src/onpremvault/        package (graph/, storage/, mail/, sharepoint/, cli.py, config.py;
+                        worker/: API beside an archive; admin/ and web/: status page, no archive)
 tests/                  unit tests with a fake Graph API (no network)
 tests/integration/      opt-in tests against a real test tenant (env vars, never in CI)
 deploy/                 proxmox/, systemd-user/, entra-setup.ps1 (later docker-compose.yml)

@@ -3,8 +3,8 @@
 #
 #   deploy/systemd-user/install.sh [ref]     ref: branch, tag or commit; default: main
 #
-# Run it again to update. It needs no root, does not fetch from GitHub, does not enable or start
-# anything, and never touches the archive. It refuses while an installed backup is running.
+# Run it again to update. It needs no root, does not fetch from GitHub, does not enable anything,
+# and never touches the archive. If the status page is running, it is restarted with its worker. It refuses while an installed backup is running.
 set -euo pipefail
 
 ref=${1:-main}
@@ -60,8 +60,25 @@ if [ ! -e "$settings" ]; then
 SETTINGS
     echo "Created $settings"
 fi
+opv() { # with the same settings as the units
+    (
+        set -a
+        # shellcheck source=/dev/null
+        . "$repo/.env"
+        # shellcheck source=/dev/null
+        . "$settings"
+        set +a
+        exec "$app/.venv/bin/opv" "$@"
+    )
+}
 if systemctl --user daemon-reload 2>/dev/null; then
-    systemctl --user try-restart opv-web.service
+    if systemctl --user --quiet is-active opv-web.service; then
+        systemctl --user restart opv-worker.service opv-web.service
+        sleep 2
+        if ! opv workers >/dev/null 2>&1; then
+            opv worker-token 2>/dev/null | opv pair
+        fi
+    fi
 else
     echo "WARNING: systemd for this user cannot be reached; run: systemctl --user daemon-reload" >&2
 fi
@@ -69,4 +86,4 @@ fi
 echo "Installed: $("$app/.venv/bin/opv" --version)"
 echo "From:      $ref, $(git -C "$repo" log -1 --format='%h %cs %s' "$commit")"
 echo "Into:      $app"
-echo "Units:     $units/opv-{backup,check,notify}.{service,timer}, opv-web.service"
+echo "Units:     $units/opv-{backup,check,notify}.{service,timer}, opv-{worker,web}.service"
