@@ -4,26 +4,16 @@
 # /opt/onpremvault/repo. Settings, secrets and the archive in /data are never replaced or deleted.
 set -euo pipefail
 umask 022
-export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-export LC_ALL=C.UTF-8   # always there; the locale of the host may not be
+readonly FILES=/opt/onpremvault/repo/deploy/proxmox
+# shellcheck source-path=SCRIPTDIR source=common.sh
+. "$(dirname "$0")/common.sh"
 
 readonly OWNER=850      # fixed, because the files in /data belong to this number
 readonly TUNNEL=851
-readonly APP=/opt/onpremvault
-readonly HOME_DIR=/var/lib/onpremvault
-readonly SECRETS=$HOME_DIR/secrets
-readonly SETTINGS=/etc/onpremvault/opv.env
 readonly IMPORT=/root/opv-import
-readonly TUNNEL_KEYS=/etc/ssh/opv_tunnel_keys   # also in sshd.conf
-readonly FILES=$APP/repo/deploy/proxmox
-
-fail() {
-    echo "ERROR: $*" >&2
-    exit 2
-}
-step() { echo "--- $*"; }
 
 timezone='' tenant='' client='' mailboxes='' sites='' web_allow='' archive=''
+new_role='' admin_address='' backup_time=''
 while [ $# -gt 1 ]; do
     case $1 in
         --timezone) timezone=$2 ;;
@@ -33,6 +23,9 @@ while [ $# -gt 1 ]; do
         --sites) sites=$2 ;;
         --web-allow) web_allow=$2 ;;
         --archive) archive=$2 ;;
+        --role) new_role=$2 ;;                  # only the first time
+        --admin-address) admin_address=$2 ;;    # the only one that the worker answers
+        --backup-time) backup_time=$2 ;;
         *) fail "unknown option $1" ;;
     esac
     shift 2
@@ -41,14 +34,18 @@ done
 [ "$(id -u)" = 0 ] || fail "run this as root"
 ! command -v pveversion >/dev/null || fail "this is a Proxmox host; run install.sh instead"
 [ -d "$APP/repo/.git" ] || fail "$APP/repo is missing; run install.sh on the Proxmox host"
-[ -e "$SETTINGS" ] || [ -n "$tenant" ] || fail "there are no settings yet; run install.sh"
+role=$(read_role)
+role=${role:-$new_role}
+case $role in
+    worker | admin | admin-new | both) ;;
+    *) fail "the role of this container is not known; run install.sh on the Proxmox host" ;;
+esac
+[ -e "$SETTINGS" ] || ! has_worker || [ -n "$tenant" ] ||
+    fail "there are no settings yet; run install.sh"
 
-# Matches backups of the timer ('opv backup') and of the page ('python -m onpremvault backup').
-backup_is_running() {
-    pgrep -u opv -f "^$APP/.* (backup|reindex|gc)( |\$)" >/dev/null 2>&1
-}
 if backup_is_running; then
-    fail "opv is working on the archive; try again when it has ended"
+    echo "opv is working on the archive; try again when it has ended" >&2
+    exit $BUSY
 fi
 
 # --- system
@@ -78,13 +75,17 @@ getent passwd opv >/dev/null ||
     useradd --system --uid $OWNER --gid opv --home-dir $HOME_DIR --no-create-home \
         --shell /usr/sbin/nologin opv
 [ "$(id -u opv):$(id -g opv)" = $OWNER:$OWNER ] || fail "the user opv has the wrong number"
-install -d -o opv -g opv -m 0750 $HOME_DIR $HOME_DIR/index $HOME_DIR/state
+install -d -o opv -g opv -m 0750 $HOME_DIR $HOME_DIR/state
 install -d -o opv -g opv -m 0700 $HOME_DIR/config $SECRETS
 install -d -m 0755 /etc/onpremvault
+if has_worker; then install -d -o opv -g opv -m 0750 $HOME_DIR/index; fi
+if [ "$role" = worker ]; then forget_admin; fi
 
 # --- certificate and key; the key never leaves this folder and is never shown
 
-if [ -e $IMPORT/key.pem ]; then
+if ! has_worker; then
+    : # the admin has no access to Microsoft 365
+elif [ -e $IMPORT/key.pem ]; then
     step "Certificate: the one from --cert"
     [ "$(openssl x509 -in $IMPORT/cert.pem -noout -pubkey)" = \
         "$(openssl pkey -in $IMPORT/key.pem -pubout -passin pass:)" ] ||
@@ -105,7 +106,7 @@ fi
 
 # The certificate of the status page has nothing to do with Microsoft 365. Files that exist are kept,
 # so they can be replaced: web-cert.pem (with the chain) and web-key.pem, then restart opv-web.
-if [ ! -e $SECRETS/web-key.pem ] || [ ! -e $SECRETS/web-cert.pem ]; then
+if has_page && { [ ! -e $SECRETS/web-key.pem ] || [ ! -e $SECRETS/web-cert.pem ]; }; then
     step "Certificate of the status page: a new one for ten years"
     names="DNS:$(hostname)"
     for address in $(hostname -I); do names+=",IP:$address"; done
@@ -155,13 +156,21 @@ rm -rf $IMPORT
 
 if [ ! -e $SETTINGS ]; then
     step "Settings"
-    features=mail,calendar,contacts,users,sharepoint
-    if [ "$sites" = none ]; then
-        features=mail,calendar,contacts,users sites=''
-    fi
-    cat >$SETTINGS.new <<SETTINGS
+    write_role "$role"
+    {
+        cat <<SETTINGS
 # Settings of OnPremVault; all of them are explained in .env.example in $APP/repo.
-# After a change: systemctl restart opv-worker opv-web
+# After a change: systemctl restart $(has_worker && echo opv-worker || echo opv-web)
+OPV_STATE_DIR="$HOME_DIR/state"
+OPV_CONFIG_DIR="$HOME_DIR/config"
+OPV_SECRETS_DIR="$SECRETS"
+SETTINGS
+        if has_worker; then
+            features=mail,calendar,contacts,users,sharepoint
+            if [ "$sites" = none ]; then
+                features=mail,calendar,contacts,users sites=''
+            fi
+            cat <<SETTINGS
 OPV_TENANT_ID="$tenant"
 OPV_CLIENT_ID="$client"
 OPV_CERT_FILE="$SECRETS/cert.pem"
@@ -173,25 +182,41 @@ OPV_SITES="$sites"
 OPV_SITE_EXCLUDE=""
 OPV_DATA_DIR="/data"
 OPV_INDEX_DIR="$HOME_DIR/index"
-OPV_STATE_DIR="$HOME_DIR/state"
-OPV_CONFIG_DIR="$HOME_DIR/config"
-OPV_SECRETS_DIR="$SECRETS"
+OPV_FREE_WARN="50G"
+OPV_FREE_MIN="10G"
+SETTINGS
+        else
+            cat <<SETTINGS
 OPV_STATUS_MAX_AGE_HOURS="26"
 OPV_WEB_HOST="0.0.0.0"
 OPV_WEB_PORT="8443"
 OPV_WEB_CERT_FILE="$SECRETS/web-cert.pem"
 OPV_WEB_KEY_FILE="$SECRETS/web-key.pem"
 OPV_WEB_HOSTS=""
-OPV_FREE_WARN="50G"
-OPV_FREE_MIN="10G"
 SETTINGS
+        fi
+    } >$SETTINGS.new
     chown root:opv $SETTINGS.new
     chmod 0640 $SETTINGS.new
     mv $SETTINGS.new $SETTINGS
 fi
 
-# Who may open the status page. This is the only setting that a later run changes, if it is given.
-if [ -n "$web_allow" ]; then
+if [ -n "$admin_address" ] && [ "$role" = worker ]; then
+    step "Only $admin_address may ask this worker"
+    set_setting OPV_WORKER_HOST "0.0.0.0"
+    set_setting OPV_WORKER_ADMIN "$admin_address"
+fi
+
+if [ -n "$backup_time" ]; then
+    [[ $backup_time =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]] || fail "not a time: $backup_time"
+    step "Backup every night at $backup_time"
+    install -d -m 0755 $UNITS/opv-backup.timer.d
+    printf '# Written by install.sh --backup-time.\n[Timer]\nOnCalendar=\nOnCalendar=*-*-* %s\n' \
+        "$backup_time" >$UNITS/opv-backup.timer.d/time.conf
+fi
+
+# Who may open the status page. A later run changes it only if it is given.
+if [ -n "$web_allow" ] && has_page; then
     networks=$(python3 - "$web_allow" "$(ip -o -4 addr show scope global)" <<'PYTHON'
 import ipaddress
 import sys
@@ -213,11 +238,7 @@ PYTHON
     )
     [ -n "$networks" ] || fail "--web-allow contains no network"
     step "The status page can be opened from $networks"
-    grep -v '^OPV_WEB_ALLOW=' $SETTINGS >$SETTINGS.new
-    echo "OPV_WEB_ALLOW=\"$networks\"" >>$SETTINGS.new
-    chown root:opv $SETTINGS.new
-    chmod 0640 $SETTINGS.new
-    mv $SETTINGS.new $SETTINGS
+    set_setting OPV_WEB_ALLOW "$networks"
 fi
 
 # --- program: every version has its own folder, 'current' points to one of them
@@ -243,80 +264,56 @@ runuser -u opv -- "$new/venv/bin/opv" --version >/dev/null
 runuser -u opv -- "$new/venv/bin/python" -c 'import onpremvault.web.command, onpremvault.notify.command'
 
 switch_to() { # units and program always change together
-    if [ ! -e "$1/source/deploy/proxmox/units/opv-worker.service" ]; then # a version without it
-        systemctl disable --quiet --now opv-worker.service 2>/dev/null || true
-        rm -f /etc/systemd/system/opv-worker.service
-    fi
-    install -m 0644 "$1"/source/deploy/proxmox/units/opv-* /etc/systemd/system/
+    install_units "$1"
     install -m 0755 "$1/source/deploy/proxmox/opv" /usr/local/bin/opv
     ln -sfn "$1" $APP/current.new
     mv -T $APP/current.new $APP/current
-    systemctl daemon-reload
 }
 
-page_answers() { # from this container, so the certificate is not checked
-    local port
-    # shellcheck source=/dev/null
-    port=$(. $SETTINGS && echo "${OPV_WEB_PORT:-8443}")
-    for _ in $(seq 20); do
-        if python3 -c 'import ssl, sys, urllib.request as u
-u.urlopen(sys.argv[1], timeout=3, context=ssl._create_unverified_context())' \
-            "https://127.0.0.1:$port/login" 2>/dev/null; then return 0; fi
-        sleep 1
-    done
-    return 1
-}
-
-worker_answers() { # and accepts the token that the page has
-    local result
-    for _ in $(seq 15); do
-        result=0
-        /usr/local/bin/opv workers >/dev/null 2>&1 || result=$?
-        [ "$result" != 0 ] || return 0
-        [ "$result" != 2 ] || return 1 # the page knows no worker yet
-        sleep 1
-    done
-    return 1
-}
-
-start_worker() { # and connect the page with it, unless that was done before
+start_worker() {
     systemctl enable --quiet opv-worker.service
     systemctl restart opv-worker.service
-    worker_answers && return
+    worker_runs || return 1
+    [ "$role" = both ] || return 0 # install.sh connects the admin with it
+    workers_answer && return
     # The token goes through a pipe: it is in no file, argument or output.
-    { /usr/local/bin/opv worker-token 2>/dev/null | /usr/local/bin/opv pair; } && worker_answers
+    { /usr/local/bin/opv worker-token 2>/dev/null | /usr/local/bin/opv pair; } && workers_answer
 }
 
 start_services() {
     # Without an archive there is nothing to answer about; it is created below.
-    if has_archive; then start_worker || return 1; fi
+    if has_worker && has_archive; then start_worker || return 1; fi
+    has_page || return 0
     systemctl enable --quiet opv-web.service
     systemctl restart opv-web.service
     page_answers
 }
 
-has_archive() { grep -q '^OPV_ARCHIVE_ID=.' $SETTINGS; }
+show_log() { journalctl -u opv-worker.service -u opv-web.service -n 30 --no-pager >&2 || true; }
 
 if backup_is_running; then
-    fail "a backup has started in the meantime; try again when it has ended"
+    echo "a backup has started in the meantime; try again when it has ended" >&2
+    exit $BUSY
 fi
 step "Services"
 switch_to "$new"
 if ! start_services; then
-    journalctl -u opv-worker.service -u opv-web.service -n 30 --no-pager >&2 || true
+    show_log
     if [ -n "$old" ] && [ "$old" != "$new" ] && [ -e "$old/.complete" ]; then
         switch_to "$old"
-        if [ -e /etc/systemd/system/opv-worker.service ]; then systemctl restart opv-worker.service; fi
-        systemctl restart opv-web.service
-        page_answers || echo "The previous version does not answer either." >&2
-        fail "the status page of version $commit does not start; the previous version is back"
+        for unit in opv-worker opv-web; do
+            if [ -e $UNITS/$unit.service ]; then systemctl restart $unit.service; fi
+        done
+        if has_page; then page_answers; else worker_runs; fi ||
+            echo "The previous version does not answer either." >&2
+        fail "version $commit does not start; the previous version is back"
     fi
-    fail "the status page does not start"
+    fail "the services do not start"
 fi
 
 # --- archive
 
-if ! has_archive; then
+if has_worker && ! has_archive; then
     content=$(ls -A /data) || fail "cannot read /data"
     if [ -z "$content" ]; then
         step "New archive"
@@ -330,10 +327,19 @@ if ! has_archive; then
     else
         fail "/data is not empty; run install.sh again"
     fi
-    start_services || fail "the status page does not start; see: journalctl -u opv-worker -u opv-web"
+    if ! start_services; then
+        show_log
+        fail "the services do not start"
+    fi
 fi
-systemctl enable --quiet --now opv-backup.timer opv-gc.timer opv-notify.timer \
-    opv-check.timer
+if has_worker; then
+    systemctl enable --quiet --now opv-backup.timer opv-gc.timer opv-check.timer
+    systemctl restart opv-backup.timer # its time may have changed
+fi
+# A new admin sends no mails before it knows which ones were sent already; see split.sh.
+if [ "$role" = both ] || [ "$role" = admin ]; then
+    systemctl enable --quiet --now opv-notify.timer
+fi
 
 # The newest three versions stay, so that an older --ref is a quick way back.
 find $APP/versions -mindepth 1 -maxdepth 1 -type d -printf '%T@ %p\n' | sort -rn | tail -n +4 |

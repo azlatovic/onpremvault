@@ -154,6 +154,10 @@ the worker; a scheduled backup cannot be stopped from the page; with the page of
 runs; a worker that is off causes one mail, and one when it is solved; a change of settings is in
 `.system/settings-changes.jsonl`, and is refused while they are locked.
 
+**Accept M7c:** the upgrade makes a Proxmox backup and splits the container; history, password and mail
+settings are in the admin, and nothing in the archive has changed; the admin has no key and no archive; a
+second run upgrades both; both come back after a restart of the host; a backup runs while the admin is off.
+
 ## M6 — Running it
 
 - Config: one file in `/config` + environment variables; validation with clear errors.
