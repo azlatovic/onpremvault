@@ -1,6 +1,6 @@
 # 0002 — Worker API and trust between admin and workers
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-12-31
 - API version: 1
 
@@ -30,12 +30,16 @@ taken over by an attacker.
 - If the admin is off, unreachable or deleted, backups continue. Only the page and the mails stop.
 - **A scheduled backup cannot be stopped through the API.** `backup/stop` ends only a backup that was
   started through the API. An administrator can still stop any backup inside the worker.
-- A scheduled backup that finds another one running waits for its end. If that one was complete, the
-  scheduled one is not needed; otherwise it runs. While it waits, the API starts no new backup (409).
+- A scheduled backup that finds another one running waits for its end. If that one was complete and
+  had the settings that apply now, the scheduled one is not needed; otherwise it runs. While it waits,
+  the API starts no new backup (409).
 - It waits **two hours at most** (a setting of the worker). Then it gives up, and this is recorded as a
   failed attempt with its own kind of problem, "another backup is still running", so a mail is sent.
   The running backup continues, but from then on it can no longer be stopped through the API,
   because it now takes the place of the scheduled one.
+- If the running backup is the **first full backup** of the archive (there is no finished run yet),
+  giving up is recorded only as information. It takes long by nature, so it must not cause a mail for
+  a new tenant. It cannot be stopped through the API from then on, too.
 - So nobody can block the schedule by starting and stopping backups through the API.
 
 ### Who may do what
@@ -72,6 +76,8 @@ taken over by an attacker.
 - `opv worker-token` in the worker creates a new token; the old one is invalid at once.
 - After 10 wrong tokens within 15 minutes the worker answers 429 for one minute. This only keeps the
   log and the load small; guessing is hopeless anyway.
+- The worker compares the two hashes in constant time (`hmac.compare_digest`), so the time of an
+  answer says nothing about how much of a token was right.
 
 ### Pairing and identity
 
@@ -101,8 +107,8 @@ All of them are below `/v1/` and use JSON.
 | `GET certificate` | the public certificate for Entra ID, for the setup script |
 
 Answers: 400 or 422 for a wrong request, with reasons; 401 wrong token; 403 wrong address; 409 a
-backup is running or waiting already, this backup cannot be stopped here, or the settings have changed
-in the meantime; 429 too often; 503 the
+backup is running or waiting already, this backup cannot be stopped here, the settings are locked or
+have changed in the meantime; 429 too often; 503 the
 archive cannot be used now.
 
 **There is no call** for keys or the token, names or content of archived items, paths, free commands,
@@ -127,10 +133,16 @@ do appear, as on today's status page. Subjects, senders, and names of files and 
 - A mailbox or site that is no longer selected stays in the archive as it is. It is not recorded as
   deleted.
 
+- **Lock:** with `OPV_WORKER_SETTINGS_LOCKED=1` in the environment of the worker, `PUT settings` always
+  refuses with 409 and says why. The API cannot change this. It is off by default.
+- Inside the worker, `opv settings` shows the settings and changes them, also while they are locked,
+  with the same checks and the same record.
+
 ### Record of changes in the archive
 
-- Every change through the API is a line in **`.system/settings-changes.jsonl`** on the data disk: time
-  (UTC), address of the admin, and the old and new value of each changed setting.
+- Every change of these settings is a line in **`.system/settings-changes.jsonl`** on the data disk: time
+  (UTC), address of the admin (or `local` for `opv settings`), and the old and new value of each
+  changed setting.
 - The line is written and synced **before** the change applies. If that is not possible, for example
   because the disk is missing, the change is refused with 503. So there is no change without a record.
   After a crash in between there can be a record of a change that did not happen; saving it again
@@ -183,7 +195,8 @@ data of another.
 - see names of mailboxes and sites, numbers, IDs and settings, and get the mail password
 - start backups, and stop those started through the API, unless the schedule relies on them
 - **reduce what is backed up**, down to one mailbox or site; the record in the archive shows it, but
-  no mail can be trusted any more
+  no mail can be trusted any more. **`OPV_WORKER_SETTINGS_LOCKED=1` prevents this:** then settings can
+  be changed only inside the worker
 - suppress or fake mails and the page
 
 They could not read, change or delete anything archived, get a Graph key, stop the schedule, stop
@@ -218,8 +231,8 @@ need a new owner or a mapped mount.
   The README recommends it. Such a backup contains the mail password and the tokens, so it must be
   stored as safely as the admin itself. For workers this is different: vzdump leaves out bind mounts,
   so the archive is not in it and needs its own second copy.
-- A first backup that takes longer than the maximum wait leads to one mail about a problem, although
-  nothing is wrong. It is solved with the next complete backup.
+- A first full backup that takes longer than `OPV_STATUS_MAX_AGE_HOURS` (26) still leads to a mail that
+  there was no successful backup yet, because that is true and somebody should know it.
 - The admin needs a fixed address, or a DHCP reservation.
 - **`.system/config/smtp.json` ends with M7c.** The worker then no longer knows the mail server, and one
   admin serves several tenants, whose disks should not contain each other's settings. An existing file
@@ -232,6 +245,9 @@ need a new owner or a mapped mount.
   still finishes.
 - A scheduled backup that waits too long gives up, is recorded as a problem and does not disturb the
   running one, which can then no longer be stopped through the API.
+- A first full backup that takes longer than the maximum wait causes no mail about a problem.
+- Tokens are compared with `hmac.compare_digest`.
+- With locked settings, every `PUT settings` is refused, and nothing changes.
 - Wrong token, foreign address, wrong fingerprint and another archive or tenant ID are refused, and with
   a wrong fingerprint no token is sent.
 - No answer and no log line contains the key, the token, or the name of an archived item.

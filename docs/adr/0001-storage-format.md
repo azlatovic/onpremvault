@@ -1,7 +1,8 @@
 # 0001 — Storage format
 
 - Status: accepted
-- Date: 2026-12-22, changed on 2026-12-23 (format version 2, then the archive ID)
+- Date: 2026-12-22, changed on 2026-12-23 (format version 2, then the archive ID) and 2026-12-31
+  (`settings-changes.jsonl`)
 - Format version: 2
 
 **Version 2** makes `store/` strictly write-once. In version 1, new content took over the path of
@@ -40,10 +41,14 @@ Two problems shape the format:
     ├── install.json             archive ID, format and tool version, tenant ID, client ID
     ├── config/settings.json     non-secret settings
     ├── config/smtp.json         mail server for notifications, without the password
+    ├── settings-changes.jsonl   optional: every change of settings through opv
     ├── gc-<id>.log              files deleted by opv gc --delete
     ├── index/index-<run id>.sqlite.gz        last 7
     └── history/history-<run id>.sqlite.gz    last 7, optional
 ```
+
+`settings-changes.jsonl` is described in [ADR 0002](0002-worker-api.md). Lines are only added. No
+command needs it for reading the archive, so the format version stays 2.
 
 ### Ownership
 
