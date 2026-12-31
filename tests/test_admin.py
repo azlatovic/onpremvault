@@ -659,7 +659,40 @@ def test_first_full_backup_that_takes_long_is_no_problem(mails: FakeSmtp, state:
     assert "another backup is still running" in mail
 
 
+def test_no_mail_about_a_removed_worker(mails: FakeSmtp, tmp_path: Path, state: Path) -> None:
+    with two_workers(tmp_path):
+        assert notify(mails, NOW) == []
+    later = NOW + timedelta(minutes=10)
+    notify(mails, later)
+    assert main(["unpair", SECOND.upper()]) == 0
+    found = notify(mails, later + timedelta(minutes=40))
+    assert len(found) == 1 and "beta" not in found[0]  # only the other one, which is off as well
+    assert SECOND not in (state / "notify.json").read_text()
+
+
 # --- the commands
+
+
+def test_unpair(tmp_path: Path, state: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    with two_workers(tmp_path) as (first, second):
+        assert main(["workers"]) == 0
+        copies = state / "workers"
+        folders = [Path(os.environ[name]) for name in ("OPV_CONFIG_DIR", "OPV_SECRETS_DIR")]
+        assert main(["unpair", SECOND]) == 0
+        assert not [path for folder in folders for path in folder.rglob(f"{SECOND}*")]
+        assert (copies / SECOND).is_dir()  # in case it comes back
+        with serve_page() as page:
+            text = browser.get(f"{page}/", timeout=20).text
+            assert "second@example.com" not in text and "first@example.com" in text
+        assert main(["unpair", SECOND, "--forget-history"]) == 0  # again
+        assert "not connected" in capsys.readouterr().out
+        assert not (copies / SECOND).exists() and (copies / ARCHIVE).is_dir()
+        assert main(["workers"]) == 0
+        pair(second)
+        assert main(["workers"]) == 0
+    for wrong in ("../x", "x", ""):
+        assert main(["unpair", wrong, "--forget-history"]) == 2
+    assert (copies / ARCHIVE).is_dir()
 
 
 def test_pair_and_workers(

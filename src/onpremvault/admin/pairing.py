@@ -1,6 +1,7 @@
 """Which workers this admin knows, and how it recognises them."""
 
 import re
+import shutil
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
@@ -97,6 +98,25 @@ class WorkerStore:
         # The token first: a worker without one would be an error.
         write_private(self._tokens / f"{worker.archive_id}.json", {"token": values.pop("token")})
         write_private(path, values)
+
+    def remove(self, archive_id: str) -> bool:
+        """Forget a worker, also if its files are damaged. Returns whether it was known."""
+        if not _ID.fullmatch(archive_id):  # it becomes the name of files
+            raise ValueError("this is not the ID of an archive")
+        path, token = (each / f"{archive_id}.json" for each in (self._settings, self._tokens))
+        known = path.exists()
+        path.unlink(missing_ok=True)  # first: a worker without a token would be an error
+        token.unlink(missing_ok=True)
+        return known
+
+
+def forget_history(state: Path, archive_id: str) -> None:
+    """Delete the admin's copy of the history of a worker that was removed."""
+    if not _ID.fullmatch(archive_id):
+        raise ValueError("this is not the ID of an archive")
+    folder = state / FOLDER / archive_id
+    if folder.exists():
+        shutil.rmtree(folder)
 
 
 def _added(path: Path, data: Mapping[str, object]) -> datetime:

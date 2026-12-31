@@ -7,7 +7,7 @@ from collections.abc import Mapping
 
 from onpremvault.admin.client import NOT_REACHED, Declined, Unusable, WorkerClient
 from onpremvault.admin.fleet import Fleet
-from onpremvault.admin.pairing import WorkerStore, make_worker
+from onpremvault.admin.pairing import WorkerStore, forget_history, make_worker
 from onpremvault.config import ConfigError, state_folder
 from onpremvault.entra.links import Links
 
@@ -53,6 +53,20 @@ def _ask(client: WorkerClient) -> dict[str, str]:
             if str(error) != NOT_REACHED or time.monotonic() > end:
                 raise
         time.sleep(0.5)
+
+
+def run_unpair(env: Mapping[str, str], archive_id: str, *, history: bool = False) -> int:
+    """Forget a worker. It is not asked, so this also works when it is off."""
+    archive_id = archive_id.lower()
+    try:
+        known = WorkerStore.from_env(env).remove(archive_id)
+        if history:
+            forget_history(state_folder(env), archive_id)
+    except (ConfigError, OSError, ValueError) as error:
+        print(f"ERROR: {error}", file=sys.stderr)
+        return EXIT_FAILED
+    print("The worker is forgotten." if known else "This worker is not connected.")
+    return EXIT_OK
 
 
 def run_workers(env: Mapping[str, str]) -> int:
