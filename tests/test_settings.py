@@ -11,7 +11,6 @@ import pytest
 from backup_tools import Setup, command_setup, two_mailboxes
 from fake_mailbox import FakeTenant
 
-from onpremvault import managed
 from onpremvault.cli import main
 from onpremvault.config import ConfigError
 from onpremvault.graph.auth import AuthError, SignInUnavailable
@@ -172,10 +171,11 @@ def test_no_change_without_a_record(
     elif problem == "write":
         monkeypatch.setattr("onpremvault.storage.disk.Disk.append", fail)
     else:
-        monkeypatch.setattr(managed, "write_private", fail)
+        monkeypatch.setattr("onpremvault.local.tempfile.mkstemp", fail)  # the disk is full
     with pytest.raises(Unavailable, match="nothing was changed"):
         change(mailboxes=["ana@example.com"])
     assert current_settings(os.environ) == before
+    assert not (setup.data / ".system/settings-changes.jsonl").exists() or problem == "write"
     if problem == "missing":
         assert not setup.data.exists()  # nothing is created below a missing disk
 

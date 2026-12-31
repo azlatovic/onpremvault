@@ -46,6 +46,7 @@ def own_history(monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPa
     monkeypatch.setenv("OPV_STATE_DIR", str(tmp_path_factory.mktemp("state")))
     monkeypatch.setenv("OPV_CONFIG_DIR", str(tmp_path_factory.mktemp("config")))
     monkeypatch.setenv("OPV_SECRETS_DIR", "")
+    monkeypatch.setenv("OPV_ENV_FILE", "/nonexistent/opv.env")
 
 
 @pytest.fixture(autouse=True)

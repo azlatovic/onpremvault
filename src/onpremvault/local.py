@@ -4,7 +4,8 @@ import contextlib
 import json
 import os
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -40,6 +41,16 @@ def _outside_the_archive(name: str, value: str, env: Mapping[str, str]) -> Path:
 
 def write_private(path: Path, data: Mapping[str, Any]) -> None:
     """Replace a JSON file completely or not at all; only its owner can read it."""
+    with prepare_private(path, data) as put_in_place:
+        put_in_place()
+
+
+@contextmanager
+def prepare_private(path: Path, data: Mapping[str, Any]) -> Iterator[Callable[[], None]]:
+    """Write the new content beside the file; it replaces the file only when that is called.
+
+    So whatever can fail, such as a full disk, fails before something else relies on it.
+    """
     path.parent.mkdir(FOLDER_MODE, parents=True, exist_ok=True)
     # mkstemp creates the file with mode 0600, so it is never readable for others.
     descriptor, temporary = tempfile.mkstemp(prefix=f".{path.name}-", dir=path.parent)
@@ -48,11 +59,14 @@ def write_private(path: Path, data: Mapping[str, Any]) -> None:
             file.write(json.dumps(data, indent=2, ensure_ascii=False).encode() + b"\n")
             file.flush()
             os.fsync(file.fileno())
-        os.replace(temporary, path)
-    except BaseException:
-        with contextlib.suppress(OSError):
+        yield lambda: _replace(temporary, path)
+    finally:
+        with contextlib.suppress(OSError):  # it is gone if it was put in place
             os.unlink(temporary)
-        raise
+
+
+def _replace(temporary: str, path: Path) -> None:
+    os.replace(temporary, path)
     folder = os.open(path.parent, os.O_RDONLY)
     try:
         os.fsync(folder)

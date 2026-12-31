@@ -252,7 +252,10 @@ opv settings mailboxes=all mailboxes_excluded=old@example.com
   can be changed.
 - A mailbox or site that is no longer selected stays in the archive as it is.
 - The worker accepts the same changes from the status page (the page for it comes later). With
-  `OPV_WORKER_SETTINGS_LOCKED=1`, it refuses them, and only `opv settings` works.
+  `OPV_WORKER_SETTINGS_LOCKED=1`, it refuses them, and only `opv settings` works. In
+  `/etc/onpremvault/opv.env` of a server, the lock applies at once; to remove it, delete the line and
+  run `systemctl restart opv-worker`. With another source of the environment, such as `.env`, restart
+  `opv worker` after both.
 
 ### Mails about problems
 

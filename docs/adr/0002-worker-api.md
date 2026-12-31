@@ -135,6 +135,10 @@ do appear, as on today's status page. Subjects, senders, and names of files and 
 
 - **Lock:** with `OPV_WORKER_SETTINGS_LOCKED=1` in the environment of the worker, `PUT settings` always
   refuses with 409 and says why. The API cannot change this. It is off by default.
+  The worker reads the lock from `/etc/onpremvault/opv.env` for every change, not only from the
+  environment it was started with, so it applies as soon as it is written there. If that file cannot be
+  read, the settings count as locked. Taking the lock away needs a restart of `opv-worker`, if it was
+  started with it. A change that is refused leaves no record.
 - Inside the worker, `opv settings` shows the settings and changes them, also while they are locked,
   with the same checks and the same record.
 

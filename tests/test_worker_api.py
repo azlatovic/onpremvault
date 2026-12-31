@@ -9,6 +9,7 @@ import sys
 import time
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +20,7 @@ from fake_graph import Reply, graph_error
 from fake_mailbox import FakeTenant
 from fake_sharepoint import FakeSharePoint
 from test_sites import join
+from test_web import NoLauncher
 from web_tools import browser, serve_page
 from worker_tools import ARCHIVE, Running, paired_worker, running_worker
 
@@ -29,6 +31,7 @@ from onpremvault.cli import main
 from onpremvault.graph.auth import AuthError
 from onpremvault.history import Cursor, History, Recorder
 from onpremvault.local import secrets_folder
+from onpremvault.managed import is_locked
 from onpremvault.worker import api, identity
 from onpremvault.worker import launcher as launch
 from onpremvault.worker.launcher import Launcher
@@ -369,6 +372,64 @@ def test_locked_settings(
         assert main(["settings", "mailboxes=ana@example.com"]) == 0  # inside the worker
         assert worker.client.settings().lists["mailboxes"] == ["ana@example.com"]
     assert recorded(setup)[0]["by"] == "local"
+
+
+@pytest.fixture
+def env_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    path = tmp_path / "opv.env"
+    monkeypatch.setenv("OPV_ENV_FILE", str(path))
+    return path
+
+
+@pytest.mark.parametrize(
+    ("text", "locked"),
+    [
+        ("OPV_WORKER_SETTINGS_LOCKED=1\n", True),
+        ('A="x"\nOPV_WORKER_SETTINGS_LOCKED="1"', True),
+        ("OPV_WORKER_SETTINGS_LOCKED=0\nexport OPV_WORKER_SETTINGS_LOCKED='yes' \n", True),
+        ("OPV_WORKER_SETTINGS_LOCKED=1\nOPV_WORKER_SETTINGS_LOCKED=0\n", False),
+        ('OPV_WORKER_SETTINGS_LOCKED=""\n', False),
+        ("# OPV_WORKER_SETTINGS_LOCKED=1\n", False),
+        (None, True),  # it is there and cannot be read
+    ],
+)
+def test_lock_in_the_file_of_the_service(env_file: Path, text: str | None, locked: bool) -> None:
+    assert not is_locked(os.environ)  # there is no such file
+    if text is None:
+        env_file.mkdir()
+    else:
+        env_file.write_text(text)
+    assert is_locked(os.environ) == locked
+
+
+def test_lock_during_a_change(setup: Setup, env_file: Path) -> None:
+    def sign_in(env: Mapping[str, str]) -> None:
+        env_file.write_text("OPV_WORKER_SETTINGS_LOCKED=1\n")
+
+    with running_worker(sign_in=sign_in) as worker:
+        before = worker.client.settings()
+        with pytest.raises(Declined) as error:
+            put(worker, client_id="11111111-2222-3333-4444-555555555555")
+        assert (error.value.status, error.value.error) == (409, "locked")
+        after = worker.client.settings()
+        assert after.locked and after.client_id == before.client_id
+    assert recorded(setup) == []
+
+
+def test_no_call_changes_locked_settings(setup: Setup, state: Path, env_file: Path) -> None:
+    config = Path(os.environ["OPV_CONFIG_DIR"])
+    body = json.dumps({"revision": "x", "settings": {"mailboxes": ["ana@example.com"]}}).encode()
+    calls = ("info", "status", "history", "settings", "check", "certificate", "backup/stop")
+    launcher = NoLauncher(os.environ, state, History(state))
+    with running_worker(launcher=launcher) as worker:
+        before = worker.client.settings()
+        env_file.write_text("OPV_WORKER_SETTINGS_LOCKED=1\n")
+        for call in (*calls, "backup/start"):
+            for method in ("GET", "POST", "PUT", "PATCH", "DELETE"):
+                ask(worker, method, call, right(worker), data=body)
+        after = worker.client.settings()
+    assert after == replace(before, locked=True)
+    assert recorded(setup) == [] and not (config / "worker.json").exists()
 
 
 def test_no_change_without_the_disk(setup: Setup) -> None:
