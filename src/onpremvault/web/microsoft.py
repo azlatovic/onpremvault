@@ -16,6 +16,7 @@ from starlette.responses import RedirectResponse, Response
 
 from onpremvault.admin.answers import Settings
 from onpremvault.admin.client import Declined, Unusable, WorkerClient
+from onpremvault.admin.pairing import Worker
 from onpremvault.causes import cause_text
 from onpremvault.entra import FILE_NAME, Script, make_script
 from onpremvault.entra.links import Links
@@ -210,6 +211,11 @@ class MicrosoftPages:
     def new_tenant(self, request: Request) -> Response:
         return self._pages.page(request, "tenant.html", form={}, problems=[], command="")
 
+    def remove_tenant(self, request: Request) -> Response:
+        """Only show commands: this page cannot remove anything, and no worker is asked."""
+        commands = [(worker, remove_command(worker)) for worker in self._pages.workers()]
+        return self._pages.page(request, "remove.html", commands=commands)
+
     async def make_command(self, request: Request) -> Response:
         form = await self._pages.form(request)
         if form is None:
@@ -319,10 +325,19 @@ def install_command(form: Mapping[str, str]) -> tuple[str, list[str]]:
     if problems:
         return "", problems
     version = installed_version()
-    parts = [f"bash /root/onpremvault-install.sh --new --ref {version} --domain {domain}"]
+    parts = [f"--new --ref {version} --domain {domain}"]
     if name:
         parts.append(f"--hostname opv-{name}")
     if folder:
         parts.append(f"--data {folder}")
-    url = INSTALLER.format(version)
-    return f"wget -qO /root/onpremvault-install.sh {url} && {' '.join(parts)}", []
+    return _installer(version, *parts), []
+
+
+def remove_command(worker: Worker) -> str:
+    """Return the command that removes a worker. The ID was checked when it was loaded."""
+    return _installer(installed_version(), f"--remove-worker {worker.archive_id}")
+
+
+def _installer(version: str, *options: str) -> str:
+    file = "/root/onpremvault-install.sh"
+    return f"wget -qO {file} {INSTALLER.format(version)} && bash {file} {' '.join(options)}"

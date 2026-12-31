@@ -1,0 +1,25 @@
+{% extends "base.html" %}
+{% from "macros.html" import settings_tabs %}
+{% block title %}Remove tenant{% endblock %}
+{% block main %}
+{{ settings_tabs("Remove tenant", link) }}
+<section>
+<h2>Remove tenant</h2>
+<p>A tenant can only be removed on the Proxmox host. This page only shows the command for it, to run there as root.</p>
+<ul>
+<li>It shows everything that it will do, and asks before it starts. Add <code>--dry-run</code> to only look.</li>
+<li>It disconnects the worker from this page and deletes its container. Other tenants are not touched.</li>
+<li><strong>The archive stays on the host.</strong> With <code>--delete-archive</code> at the end of the command, it is deleted as well, after you have typed the start of its ID. There is no way back.</li>
+<li>It shows the certificate to remove from the app in Microsoft Entra, and the Proxmox backups that still contain its key.</li>
+</ul>
+</section>
+{% for worker, command in commands %}
+<section>
+<h2>{{ worker.name }}</h2>
+<p class="muted">Archive {{ worker.archive_id }}</p>
+<pre>{{ command }}</pre>
+</section>
+{% else %}
+<section><p>There is no tenant.</p></section>
+{% endfor %}
+{% endblock %}

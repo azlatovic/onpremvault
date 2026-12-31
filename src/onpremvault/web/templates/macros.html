@@ -6,7 +6,7 @@
 
 {% macro settings_tabs(current, link) %}
 <nav class="ranges" aria-label="Settings">
-{% for path, name in (("/settings", "Mail"), ("/microsoft", "Microsoft 365"), ("/tenants/new", "Add tenant")) %}
+{% for path, name in (("/settings", "Mail"), ("/microsoft", "Microsoft 365"), ("/tenants/new", "Add tenant"), ("/tenants/remove", "Remove tenant")) %}
 <a href="{{ link(path) }}"{% if name == current %} aria-current="true"{% endif %}>{{ name }}</a>
 {% endfor %}
 </nav>
