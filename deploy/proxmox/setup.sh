@@ -231,7 +231,11 @@ if [ ! -e "$new/.complete" ]; then
     mkdir -p "$new/source"
     git -C $APP/repo archive HEAD | tar -x -C "$new/source"
     python3 -m venv "$new/venv"
-    "$new/venv/bin/python" -m pip install --quiet --disable-pip-version-check "$new/source[web]"
+    # Exactly the packages of this version, checked with their hashes, and nothing built from source.
+    "$new/venv/bin/python" -m pip install --quiet --disable-pip-version-check \
+        --require-hashes --only-binary :all: -r "$new/source/requirements.lock"
+    "$new/venv/bin/python" -m pip install --quiet --disable-pip-version-check \
+        --no-index --no-deps --no-build-isolation "$new/source"
     touch "$new/.complete"
 fi
 # Does it start at all? Until here, the old version is still in use.
@@ -295,7 +299,8 @@ if ! grep -q '^OPV_ARCHIVE_ID=.' $SETTINGS; then
     systemctl restart opv-web.service
     page_answers || fail "the status page does not start; see: journalctl -u opv-web"
 fi
-systemctl enable --quiet --now opv-backup.timer opv-gc.timer opv-notify.timer
+systemctl enable --quiet --now opv-backup.timer opv-gc.timer opv-notify.timer \
+    opv-check.timer
 
 # The newest three versions stay, so that an older --ref is a quick way back.
 find $APP/versions -mindepth 1 -maxdepth 1 -type d -printf '%T@ %p\n' | sort -rn | tail -n +4 |

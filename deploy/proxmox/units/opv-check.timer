@@ -1,0 +1,10 @@
+[Unit]
+Description=OnPremVault: check sign-in and permissions every 6 hours
+
+[Timer]
+OnCalendar=*-*-* 00/6:20
+# Not every server at the same minute.
+RandomizedDelaySec=10min
+
+[Install]
+WantedBy=timers.target

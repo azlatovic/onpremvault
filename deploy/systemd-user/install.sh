@@ -22,6 +22,10 @@ if ! git -C "$repo" cat-file -e "$commit:deploy/systemd-user/install.sh" 2>/dev/
     echo "ERROR: '$ref' is older than the status page and the schedule" >&2
     exit 2
 fi
+if ! git -C "$repo" cat-file -e "$commit:requirements.lock" 2>/dev/null; then
+    echo "ERROR: '$ref' has no requirements.lock; use the install.sh of that version" >&2
+    exit 2
+fi
 if pgrep -u "$(id -u)" -f "^$app/\.venv/bin/python[0-9.]* .*backup" >/dev/null; then
     echo "ERROR: a backup is running from $app; try again when it has ended" >&2
     exit 2
@@ -39,9 +43,10 @@ else
 fi
 [ -x "$app/.venv/bin/python" ] || python3 -m venv "$app/.venv"
 # Not editable: the installed code changes only here.
-"$app/.venv/bin/python" -m pip install --quiet --disable-pip-version-check "$app[web]"
 "$app/.venv/bin/python" -m pip install --quiet --disable-pip-version-check \
-    --force-reinstall --no-deps "$app"
+    --require-hashes --only-binary :all: -r "$app/requirements.lock"
+"$app/.venv/bin/python" -m pip install --quiet --disable-pip-version-check \
+    --force-reinstall --no-index --no-deps --no-build-isolation "$app"
 
 mkdir -p "$units" "$(dirname "$settings")"
 for unit in "$app"/deploy/systemd-user/opv-*.{service,timer}; do
@@ -64,4 +69,4 @@ fi
 echo "Installed: $("$app/.venv/bin/opv" --version)"
 echo "From:      $ref, $(git -C "$repo" log -1 --format='%h %cs %s' "$commit")"
 echo "Into:      $app"
-echo "Units:     $units/opv-{backup,notify}.{service,timer}, opv-web.service"
+echo "Units:     $units/opv-{backup,check,notify}.{service,timer}, opv-web.service"
