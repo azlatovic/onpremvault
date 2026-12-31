@@ -18,7 +18,9 @@ Full concept (Croatian): `docs/concept-hr.md`. Current work plan: `docs/PHASE1.m
 5. **Never delete or modify archived content**, except opv gc --delete, which removes
    only content that no manifest and no change list references, and except
    install.sh --remove-worker --delete-archive, which removes the whole archive of one
-   worker after its ID was typed. Files in `store/` are
+   worker after its ID was typed. Only a person runs --delete-archive, on the Proxmox host.
+   Claude Code never runs it, also not in auto mode, and never against `/data` or any real
+   archive; tests use temporary folders only. Files in `store/` are
    written once (temp file + atomic rename) and then made read-only. A new version is a
    new file. Deletions in M365 are recorded in manifests, never executed on disk.
 6. **Filesystem independent.** History comes from per-run manifests, not from filesystem
