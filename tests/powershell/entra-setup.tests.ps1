@@ -89,7 +89,10 @@ function Add-App([int]$Certificates) {
 function Run([hashtable]$More = @{}) {
     $S.writes = @()
     $all = $More
-    if (-not $Filled) { $all = @{ TenantId = $Tenant; Certificate = $CertText; Permissions = $Needed } + $More }
+    if (-not $Filled) {
+        $all = @{ TenantId = $Tenant; Certificate = $CertText; Permissions = $Needed }
+        foreach ($key in $More.Keys) { $all[$key] = $More[$key] }
+    }
     try { $S.output = (& $Script @all *>&1 | Out-String -Width 500); $S.error = "" }
     catch { $S.error = "$_" }
     if ($S.connected) { throw "still signed in" }
