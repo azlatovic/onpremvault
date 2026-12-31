@@ -11,6 +11,8 @@
 # Everything else happens inside the container, in setup.sh next to this file.
 set -euo pipefail
 umask 022
+# 'pct exec' hands the locale of the host to the container, where it usually does not exist.
+export LC_ALL=C.UTF-8
 
 usage() {
     cat <<'USAGE'

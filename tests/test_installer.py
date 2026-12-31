@@ -62,7 +62,8 @@ case $1 in
             "test -s "*) [ -n "$KEYS" ] ;;
             "date +%Z") echo CET ;;
             *--version) echo "opv 1.0" ;;
-            *setup.sh*) echo "exec ${*//$'\\n'/ }" >>"$LOG"; [ -z "$SETUP_FAILS" ] || exit 1
+            *setup.sh*) echo "$LC_ALL" >"$dir/locale"
+                echo "exec ${*//$'\\n'/ }" >>"$LOG"; [ -z "$SETUP_FAILS" ] || exit 1
                 echo "ARCHIVE WEB" >"$dir/env" ;;
             *) echo "exec ${*//$'\\n'/ }" >>"$LOG" ;;
         esac ;;
@@ -232,6 +233,14 @@ def test_upgrade_starts_a_stopped_container(host: Host) -> None:
     (host.containers / "105/status").write_text("stopped")
     assert host.run("--dry-run")[1] == []
     assert host.run(answers="y\n")[1][0] == "start 105"
+
+
+def test_locale_of_the_host_stays_outside(host: Host) -> None:
+    host.env = {"LANG": "en_US.UTF-8", "LC_ALL": "en_US.UTF-8"}
+    host.install()
+    assert (host.containers / "105/locale").read_text() == "C.UTF-8\n"
+    setup = (DEPLOY / "setup.sh").read_text()
+    assert setup.index("export LC_ALL=C.UTF-8") < setup.index("apt-get")
 
 
 def test_continue_after_a_failure(host: Host) -> None:

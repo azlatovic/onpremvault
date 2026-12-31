@@ -5,6 +5,7 @@
 set -euo pipefail
 umask 022
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export LC_ALL=C.UTF-8   # always there; the locale of the host may not be
 
 readonly OWNER=850      # fixed, because the files in /data belong to this number
 readonly TUNNEL=851
