@@ -29,6 +29,8 @@ from onpremvault.causes import SETTINGS
 from onpremvault.check import EXIT_CANNOT_CHECK, check_connection
 from onpremvault.config import ConfigError, WorkerConfig, load_storage_config, state_folder
 from onpremvault.graph.auth import AuthError, load_certificate
+from onpremvault.graph.client import GraphClient
+from onpremvault.graph.connection import connect
 from onpremvault.history import Cursor, History, Recorder
 from onpremvault.managed import (
     Conflict,
@@ -38,17 +40,20 @@ from onpremvault.managed import (
     change_settings,
     changed_at,
     current_settings,
+    effective_env,
     is_locked,
     is_waiting,
     revision_of,
     try_sign_in,
 )
+from onpremvault.sharepoint.onedrive import measure
 from onpremvault.storage import ArchiveError
 from onpremvault.storage.guard import check_identity, check_mount
 from onpremvault.web.access import to_address
 from onpremvault.worker import launcher as launch
 from onpremvault.worker.identity import is_token
 from onpremvault.worker.launcher import Launcher
+from onpremvault.worker.sizes import Measurement
 
 log = logging.getLogger(__name__)
 
@@ -125,12 +130,13 @@ def create_api(
     *,
     launcher: Launcher | None = None,
     sign_in: Callable[[Mapping[str, str]], None] = try_sign_in,
+    connect: Callable[[Mapping[str, str]], GraphClient] = connect,
     clock: Callable[[], float] = time.monotonic,
 ) -> ASGIApp:
     """Build the application. ``env`` is what a started backup gets."""
     state = state_folder(env)
     history = History(state)
-    calls = _Calls(env, history, launcher or Launcher(env, state, history), sign_in, clock)
+    calls = _Calls(env, history, launcher or Launcher(env, state, history), sign_in, connect, clock)
     app = Starlette(
         routes=[
             Route("/v1/info", calls.info),
@@ -142,6 +148,7 @@ def create_api(
             Route("/v1/backup/start", calls.start, methods=["POST"]),
             Route("/v1/backup/stop", calls.stop, methods=["POST"]),
             Route("/v1/certificate", calls.certificate),
+            Route("/v1/onedrive/sizes", calls.sizes, methods=["GET", "POST"]),
         ],
         exception_handlers={
             HTTPException: calls.http_error,
@@ -159,6 +166,7 @@ class _Calls:
         history: History,
         launcher: Launcher,
         sign_in: Callable[[Mapping[str, str]], None],
+        connect: Callable[[Mapping[str, str]], GraphClient],
         clock: Callable[[], float],
     ) -> None:
         self._env = env
@@ -168,6 +176,7 @@ class _Calls:
         self._clock = clock
         self._checking = threading.Lock()
         self._checked: float | None = None
+        self._sizes = Measurement(lambda: measure(connect(effective_env(env))))
 
     def _reply(self, status: int = 200, **content: Any) -> JSONResponse:  # noqa: ANN401
         """Answer; every answer says whose it is."""
@@ -266,6 +275,14 @@ class _Calls:
             thumbprint=found.thumbprint,
             expires=found.expires.isoformat(),
         )
+
+    def sizes(self, request: Request) -> JSONResponse:
+        """Return how large the OneDrives are; POST measures them. Nothing else is changed."""
+        if request.method == "POST":
+            if is_waiting(self._env):
+                return self._error(409, "waiting", "There is no client ID yet.")
+            self._sizes.start()
+        return self._reply(**self._sizes.state())
 
     # --- what the admin does
 

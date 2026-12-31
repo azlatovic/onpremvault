@@ -14,7 +14,7 @@ MAX_LONG_TEXT = 20_000  # the list of permissions
 MAX_ROWS = 100_000
 
 OUTCOMES = ("running", "ok", "problem", "failed", "busy", "stopped", "interrupted")
-ATTEMPT_TEXTS = ("trigger", "message", "run", "mailboxes", "sites", "cause")
+ATTEMPT_TEXTS = ("trigger", "message", "run", "mailboxes", "sites", "onedrives", "cause")
 ATTEMPT_NUMBERS = ("items", "size", "added", "changed", "deleted", "errors")
 PART_TEXTS = ("kind", "key", "name", "state")
 
@@ -161,19 +161,54 @@ class Settings:
     lists: dict[str, list[str]]
     revision: str
     locked: bool
+    knows_onedrive: bool = True  # an older worker would refuse these settings
 
 
 LISTS = ("features", "mailboxes", "mailboxes_excluded", "sites", "sites_excluded")
+ONEDRIVE_LISTS = ("onedrives", "onedrives_excluded")
 
 
 def read_settings(answer: dict[str, Any]) -> Settings:
     found = record(answer.get("settings"))
     return Settings(
         text(found.get("client_id")),
-        {name: [text(entry) for entry in rows(found.get(name))] for name in LISTS},
+        {name: [text(entry) for entry in rows(found.get(name))] for name in LISTS}
+        | {name: [text(entry) for entry in rows(found.get(name, []))] for name in ONEDRIVE_LISTS},
         text(answer.get("revision")),
         flag(answer.get("locked")),
+        all(name in found for name in ONEDRIVE_LISTS),
     )
+
+
+# --- sizes of OneDrives
+
+
+@dataclass(frozen=True)
+class DriveSizes:
+    """The used space by address, the largest first."""
+
+    state: str  # none, running, done or failed
+    users: list[tuple[str, int]] = field(default_factory=list)
+    failed: int = 0
+    time: datetime | None = None
+    cause: str | None = None
+
+    @property
+    def total(self) -> int:
+        return sum(used for _, used in self.users)
+
+
+def read_sizes(answer: dict[str, Any]) -> DriveSizes:
+    state = one_of(answer.get("state"), ("none", "running", "done", "failed"))
+    if state != "done":
+        return DriveSizes(state, cause=text_or_none(answer.get("cause"), 50))
+    users = []
+    for row in rows(answer.get("users")):
+        if len(rows(row)) != 2:
+            raise BadAnswer("a size is not valid")
+        users.append((text(row[0]), number(row[1])))
+    users.sort(key=lambda user: (-user[1], user[0]))
+    return DriveSizes(state, users, number(answer.get("failed")), moment(answer.get("time")))
 
 
 def _running_part(part: dict[str, Any]) -> RunningPart:
@@ -235,7 +270,7 @@ def _attempt(row: dict[str, Any]) -> dict[str, Any]:
 
 def _part(part: dict[str, Any]) -> dict[str, Any]:
     values: dict[str, Any] = {name: text(part.get(name)) for name in PART_TEXTS}
-    values["kind"] = one_of(values["kind"], ("mailbox", "site"))
+    values["kind"] = one_of(values["kind"], ("mailbox", "site", "onedrive"))
     for name in PART_FIELDS:
         if name in ("complete", "stored", "stored_size"):
             values[name] = number(part.get(name))

@@ -31,6 +31,12 @@
 {% if settings and settings.client_id %}
 <form method="post" action="/microsoft/check"><input type="hidden" name="token" value="{{ token }}"><input type="hidden" name="worker" value="{{ worker_id }}"><button>Check connection</button></form>
 {% endif %}
+{% if missing %}
+<div class="critical">
+<ul>{% for line in missing %}<li><span class="status critical">{{ line }}</span></li>{% endfor %}</ul>
+<p>To add it, download the script below again and run it with <code>-ClientId {{ settings.client_id }}</code>. It adds and approves what is missing and removes nothing. Then press "Check connection".</p>
+</div>
+{% endif %}
 </section>
 {% if script %}
 <section>
@@ -55,9 +61,32 @@
 {% endfor %}
 {{ lists("mailboxes", "mailboxes", "All mailboxes", "Also new ones, and shared mailboxes.", "user@example.com") }}
 {{ lists("sites", "sites", "All SharePoint sites", "Also new ones.", "https://example.sharepoint.com/sites/team") }}
+{% if settings.knows_onedrive %}{{ lists("onedrives", "OneDrive users", "OneDrive of all users", "Also new ones. See the sizes below first.", "user@example.com") }}{% endif %}
 <p class="muted">What is no longer chosen stays in the archive. Every change is recorded there.</p>
 <button{% if settings.locked %} disabled{% endif %}>Save</button>
 </form>
 </section>
+{% if settings.knows_onedrive and settings.client_id %}
+<section id="sizes">
+<h2>OneDrive sizes</h2>
+<p>How much space the OneDrives use now, to judge the disk space before turning OneDrive on. Nothing is downloaded or changed.</p>
+<form method="post" action="/microsoft/sizes"><input type="hidden" name="token" value="{{ token }}"><input type="hidden" name="worker" value="{{ worker_id }}"><button{% if sizes and sizes.state == "running" %} disabled{% endif %}>Show OneDrive sizes</button></form>
+{% if sizes and sizes.state == "running" %}
+<p class="status warning">Asking for every user. Load this page again in a moment.</p>
+{% elif sizes and sizes.state == "failed" %}
+<p class="status critical">The sizes are not known: {{ sizes.cause|cause }}</p>
+{% elif sizes and sizes.state == "done" %}
+<p>{{ sizes.users|length }} OneDrives with {{ sizes.total|size }} in total. Free on the disk of the archive: {{ (view.status.free if view.status else none)|size }}. <span class="muted">Measured {{ sizes.time|time }}</span></p>
+{% if sizes.failed %}<p class="status warning">{{ sizes.failed }} OneDrives could not be read; see the log of the worker.</p>{% endif %}
+<table>
+<tr><th>User</th><th class="n">Used</th></tr>
+{% for address, used in sizes.users %}
+<tr><td>{{ address }}</td><td class="n">{{ used|size }}</td></tr>
+{% endfor %}
+</table>
+<p class="muted">This is what Microsoft counts. It can include old versions of files; the first backup copies only the current ones. Later versions are kept, so the archive grows with changes.</p>
+{% endif %}
+</section>
+{% endif %}
 {% endif %}
 {% endblock %}

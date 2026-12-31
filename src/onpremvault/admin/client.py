@@ -11,11 +11,13 @@ from requests.adapters import HTTPAdapter
 
 from onpremvault.admin.answers import (
     BadAnswer,
+    DriveSizes,
     Portion,
     Settings,
     Status,
     read_portion,
     read_settings,
+    read_sizes,
     read_status,
     record,
     text,
@@ -112,6 +114,11 @@ class WorkerClient:
         """Let the worker sign in now; return the kind of problem, or None if there is none."""
         answer = self._call("POST", "check")
         return self._read(lambda: text_or_none(answer.get("cause"), 50))
+
+    def onedrive_sizes(self, *, start: bool = False) -> DriveSizes:
+        """Return how large the OneDrives are; ``start`` measures them again."""
+        answer = self._call("POST" if start else "GET", "onedrive/sizes")
+        return self._read(lambda: read_sizes(answer))
 
     @staticmethod
     def _read[T](function: Callable[[], T]) -> T:

@@ -257,7 +257,7 @@ def test_two_tenants_are_not_mixed(setup: Setup, tmp_path: Path) -> None:
         assert CLIENT.encode() in script and TENANT.encode() not in script
         assert b'$Permissions = @("Sites.Read.All")' in script
         text = browser.get(f"{url}/microsoft?worker={second}", timeout=20).text
-        assert text.count(f'name="worker" value="{second}"') == 3
+        assert text.count(f'name="worker" value="{second}"') == 4
 
 
 # --- the script
