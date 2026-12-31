@@ -8,7 +8,7 @@ import sqlite3
 import sys
 from collections.abc import Mapping
 from contextlib import suppress
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 from onpremvault.backup import ITEM_KINDS, KINDS, BackupResult, SiteResult, back_up
@@ -38,7 +38,6 @@ from onpremvault.graph.client import GraphClient, GraphError
 from onpremvault.graph.permissions import PermissionReport, check_permissions
 from onpremvault.history import Recorder, reason
 from onpremvault.managed import effective_env
-from onpremvault.notify.settings import MailStore
 from onpremvault.processes import Terminated, terminate_like_interrupt
 from onpremvault.storage import (
     Archive,
@@ -155,7 +154,6 @@ def _back_up(env: Mapping[str, str], recorder: Recorder) -> _End:
             hardlinks=storage.hardlinks,
             retention=storage.retention,
             settings=env,
-            mail=_mail_settings(env),
         )
         recorder.sample("backup", disk=archive.check_and_log())
         recorder.sample("backup", certificate_expires=_expiry(connection))
@@ -221,16 +219,6 @@ def _back_up(env: Mapping[str, str], recorder: Recorder) -> _End:
         end = _End(EXIT_OK, "ok")
     end.archive, end.run_id = archive, result.run.run_id
     return end
-
-
-def _mail_settings(env: Mapping[str, str]) -> dict[str, object] | None:
-    """Return the mail server for the copy in the archive. It must never stop a backup."""
-    try:
-        settings = MailStore.from_env(env).load()
-    except (ConfigError, OSError, ValueError) as error:
-        log.warning("the mail settings are not copied to the archive: %s", error)
-        return None
-    return asdict(settings) if settings else {}
 
 
 def _expiry(config: ConnectionConfig) -> datetime | None:

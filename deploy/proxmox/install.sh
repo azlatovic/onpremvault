@@ -1,14 +1,19 @@
 #!/bin/bash
-# Installs OnPremVault in its own container on a Proxmox host. Run it as root on the host.
+# Installs OnPremVault on a Proxmox host. Run it as root on the host.
 #
 #   ./install.sh --dry-run --data /mnt/backup/onpremvault     show every step, change nothing
 #   ./install.sh --data /mnt/backup/onpremvault               install; it asks for the rest
-#   ./install.sh                                              run again: upgrade
+#   ./install.sh                                              run again: upgrade everything
 #
-# What it changes on the host: it downloads a Debian template, creates ONE unprivileged container,
-# and gives a new or empty data folder to the user of that container. A data folder with content
-# is never changed. An existing container is only used if this script has created it.
-# Everything else happens inside the container, in setup.sh next to this file.
+# There is one admin container (status page and mails, no access to archives) and one worker
+# container for each archive. An installation from before that, with everything in one container,
+# is split: it becomes the worker, and the page moves to a new admin container.
+#
+# What it changes on the host: it downloads a Debian template, creates unprivileged containers,
+# gives a new or empty data folder to the user of its container, and makes a Proxmox backup of an
+# older installation before it is split. A data folder with content is never changed. An existing
+# container is only used if this script has created it. Everything else happens inside the
+# containers, in setup.sh and split.sh next to this file.
 set -euo pipefail
 umask 022
 # 'pct exec' hands the locale of the host to the container, where it usually does not exist.
@@ -18,35 +23,51 @@ usage() {
     cat <<'USAGE'
 Usage: install.sh [options]
 
+  Without --data, everything that exists is upgraded: first the workers, then the admin.
   --dry-run            show the values and every command, change nothing
   --yes                do not ask before starting (values that are missing are still asked for)
+  --ref REF            branch, tag or commit to install (default: main)
+  --repo URL           where to get it from             (default: the project on GitHub)
 
-Container, only for a new one:
-  --data FOLDER        folder on the host for the archive, on its own mounted disk (required)
-  --ctid ID            container ID                     (default: the next free one)
+Worker, one for each archive:
+  --data FOLDER        folder on the host for the archive, on a mounted disk. A folder that no
+                       worker uses means a new worker
+  --ctid ID            container ID of the new worker   (default: the first free one from 101).
+                       Of a container that exists: upgrade only this one
   --hostname NAME      host name                        (default: onpremvault)
-  --storage NAME       storage of the system disk       (default: local-lvm)
   --disk GB            size of the system disk          (default: 16)
-  --template-storage NAME   storage for the template    (default: local)
-  --bridge NAME        network bridge                   (default: vmbr0)
   --ip ADDRESS         dhcp, or an address such as 192.0.2.10/24   (default: dhcp)
   --gateway ADDRESS    gateway, only with a fixed address
   --memory MB          memory                           (default: 2048)
   --cores N            processors                       (default: 2)
-
-OnPremVault:
-  --ref REF            branch, tag or commit to install (default: main)
-  --repo URL           where to get it from             (default: the project on GitHub)
   --tenant-id ID       Microsoft 365 tenant             (asked for)
   --client-id ID       app registration                 (asked for)
   --mailboxes LIST     all, or addresses with commas    (asked for)
   --sites LIST         all, none, or site addresses with commas    (asked for)
+  --cert FILE --key FILE    use this certificate and key; default: create new ones in the container
+  --backup-time HH:MM  start of the backup every night  (default: 01:30, and 30 minutes later for
+                       each further worker). Can be used again later to change it
+
+Admin, one for all workers:
+  --admin-ctid ID      container ID                     (default: 100)
+  --admin-hostname NAME     host name                   (default: opv-admin)
+  --admin-ip ADDRESS   dhcp, or an address with its network size   (default: dhcp). The workers
+                       answer only this address, so with DHCP reserve it on your router
+  --admin-gateway ADDRESS   gateway, only with a fixed address
   --web-allow LIST     networks that may open the status page, with commas, such as 192.0.2.0/24;
                        'own' is the network of the container (asked for, default: own).
                        Can be used again later to change them
   --ssh-key FILE       also allow an SSH tunnel to the status page with this public key
                        (default: no SSH at all)
-  --cert FILE --key FILE    use this certificate and key; default: create new ones in the container
+
+Both, only for new containers:
+  --storage NAME       storage of the system disk       (default: local-lvm)
+  --template-storage NAME   storage for the template    (default: local)
+  --bridge NAME        network bridge                   (default: vmbr0)
+
+Before an older installation is split:
+  --backup-storage NAME     storage for its Proxmox backup    (default: the first that can)
+  --no-backup          split it without a backup. Then there is no way back to one container
 USAGE
 }
 
@@ -61,7 +82,10 @@ dry_run='' yes='' data='' ctid='' name=onpremvault storage=local-lvm disk=16
 template_storage=local bridge=vmbr0 ip=dhcp gateway='' memory=2048 cores=2
 ref=main repo=https://github.com/azlatovic/onpremvault.git
 tenant='' client='' mailboxes='' sites='' web_allow='' ssh_key='' cert='' key=''
-only_new=() # options that make no sense for a container that exists
+admin='' admin_name=opv-admin admin_ip=dhcp admin_gateway='' backup_time=''
+backup_storage='' no_backup=''
+readonly ADMIN_DISK=8 ADMIN_MEMORY=1024 ADMIN_CORES=2
+for_worker=() for_admin=() for_new=() for_one=() # options that need a new container, or just one
 
 while [ $# -gt 0 ]; do
     option=$1
@@ -69,14 +93,18 @@ while [ $# -gt 0 ]; do
     case $option in
         --dry-run) dry_run=1; continue ;;
         --yes) yes=1; continue ;;
+        --no-backup) no_backup=1; continue ;;
         -h | --help) usage; exit 0 ;;
     esac
     [ $# -gt 0 ] || fail "$option is unknown or needs a value; see --help"
     value=$1
     shift
     case $option in
-        --hostname | --storage | --disk | --template-storage | --bridge | --ip | --gateway | \
-            --memory | --cores) only_new+=("$option") ;;
+        --hostname | --disk | --ip | --gateway | --memory | --cores | --tenant-id | --client-id | \
+            --mailboxes | --sites) for_worker+=("$option") ;;
+        --admin-hostname | --admin-ip | --admin-gateway) for_admin+=("$option") ;;
+        --storage | --template-storage | --bridge) for_new+=("$option") ;;
+        --cert | --key | --backup-time) for_one+=("$option") ;;
     esac
     case $option in
         --data) data=$value ;;
@@ -100,6 +128,12 @@ while [ $# -gt 0 ]; do
         --ssh-key) ssh_key=$value ;;
         --cert) cert=$value ;;
         --key) key=$value ;;
+        --backup-time) backup_time=$value ;;
+        --admin-ctid) admin=$value ;;
+        --admin-hostname) admin_name=$value ;;
+        --admin-ip) admin_ip=$value ;;
+        --admin-gateway) admin_gateway=$value ;;
+        --backup-storage) backup_storage=$value ;;
         *) fail "unknown option $option; see --help" ;;
     esac
 done
@@ -153,16 +187,25 @@ network_start() { # the first address of an IPv4 network
 }
 matches "$disk$memory$cores" '^[0-9]+$' || fail "--disk, --memory and --cores need numbers"
 [ -z "$ctid" ] || matches "$ctid" '^[1-9][0-9]{2,8}$' || fail "--ctid needs a number from 100"
+[ -z "$admin" ] || matches "$admin" '^[1-9][0-9]{2,8}$' || fail "--admin-ctid needs a number from 100"
 matches "$name" '^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$' || fail "--hostname is not valid"
+matches "$admin_name" '^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$' ||
+    fail "--admin-hostname is not valid"
+[ -z "$backup_time" ] || matches "$backup_time" '^([01][0-9]|2[0-3]):[0-5][0-9]$' ||
+    fail "--backup-time needs a time such as 02:30"
 matches "$ref" '^[A-Za-z0-9][A-Za-z0-9._/-]*$' || fail "--ref is not valid"
-matches "$storage,$template_storage,$bridge" '^[A-Za-z0-9._,-]+$' || fail "a name is not valid"
-if [ "$ip" = dhcp ]; then
-    [ -z "$gateway" ] || fail "--gateway needs a fixed address in --ip"
-else
-    matches "$ip" '^[0-9]{1,3}(\.[0-9]{1,3}){3}/([0-9]|[12][0-9]|3[0-2])$' ||
-        fail "--ip must be 'dhcp' or an address with its network size, such as 192.0.2.10/24"
-    matches "$gateway" '^[0-9]{1,3}(\.[0-9]{1,3}){3}$' || fail "a fixed address needs --gateway"
-fi
+matches "$storage,$template_storage,$bridge,$backup_storage" '^[A-Za-z0-9._,-]+$' || fail "a name is not valid"
+check_address() { # check_address OPTION_PREFIX ADDRESS GATEWAY
+    if [ "$2" = dhcp ]; then
+        [ -z "$3" ] || fail "--$1gateway needs a fixed address in --$1ip"
+        return
+    fi
+    matches "$2" '^[0-9]{1,3}(\.[0-9]{1,3}){3}/([0-9]|[12][0-9]|3[0-2])$' ||
+        fail "--$1ip must be 'dhcp' or an address with its network size, such as 192.0.2.10/24"
+    matches "$3" '^[0-9]{1,3}(\.[0-9]{1,3}){3}$' || fail "a fixed address needs --$1gateway"
+}
+check_address '' "$ip" "$gateway"
+check_address admin- "$admin_ip" "$admin_gateway"
 [ -z "$tenant" ] || matches "$tenant" "$GUID" || fail "--tenant-id is not an ID"
 [ -z "$client" ] || matches "$client" "$GUID" || fail "--client-id is not an ID"
 [ -z "$mailboxes" ] || matches "$mailboxes" "$LIST" || fail "--mailboxes contains strange characters"
@@ -189,14 +232,22 @@ run() {
         printf ' %q' "$@"
         printf '\n'
     else
-        "$@"
+        "$@" 9>&- # no child may keep the lock of this script
     fi
 }
 
-inside() { run pct exec "$ctid" -- "$@"; }
+inside() { # inside ID COMMAND...
+    local id=$1
+    shift
+    run pct exec "$id" -- "$@" </dev/null
+}
 
 # Only reads, so it also runs with --dry-run.
-look_inside() { pct exec "$ctid" -- "$@" </dev/null 2>/dev/null; }
+look_inside() { # look_inside ID COMMAND...
+    local id=$1
+    shift
+    pct exec "$id" -- "$@" </dev/null 2>/dev/null
+}
 
 ask() { # ask VARIABLE QUESTION PATTERN [DEFAULT]
     local answer
@@ -225,61 +276,163 @@ version=$(pveversion | sed -n 's|^pve-manager/\([0-9]*\)\..*|\1|p')
 
 is_ours() { pct config "$1" | contains -E "^tags:(.*[ ;,])?$TAG(\$|[;,])"; }
 
-exists=''
-if [ -n "$ctid" ]; then
-    if pct config "$ctid" >/dev/null 2>&1; then
-        is_ours "$ctid" || fail "container $ctid exists, but this script has not created it"
-        exists=1
-    elif command -v qm >/dev/null && qm config "$ctid" >/dev/null 2>&1; then
-        fail "$ctid is a virtual machine"
+
+mount_of() { pct config "$1" | sed -n 's/^mp0: *\([^,]*\),.*/\1/p'; }
+
+find_role() { # worker, admin, admin-new or both; a container that is not finished has no role yet
+    local role=''
+    if [ "$(pct status "$1")" = "status: running" ]; then
+        role=$(look_inside "$1" cat /etc/onpremvault/role) || true
+        if [ -z "$role" ] && look_inside "$1" test -e "$settings"; then role=both; fi
+        echo "${role:-unfinished}"
+    elif [ -n "$(mount_of "$1")" ]; then
+        echo worker
+    else
+        echo admin
     fi
-else
-    ours=()
-    for id in $(pct list | awk 'NR > 1 { print $1 }'); do
-        if is_ours "$id"; then ours+=("$id"); fi
-    done
-    case ${#ours[@]} in
-        0) ctid=$(pvesh get /cluster/nextid) ;;
-        1) ctid=${ours[0]} exists=1 ;;
-        *) fail "there are several OnPremVault containers (${ours[*]}); choose one with --ctid" ;;
-    esac
-fi
+}
 
-if [ -n "$exists" ]; then
-    [ ${#only_new[@]} -eq 0 ] ||
-        fail "container $ctid exists; ${only_new[*]} can only be used for a new one"
-    mounted=$(pct config "$ctid" | sed -n 's/^mp0: *\([^,]*\),.*/\1/p')
-    [ -n "$mounted" ] || fail "container $ctid has no data folder (mp0)"
-    [ -z "$data" ] || [ "$data" = "$mounted" ] ||
-        fail "container $ctid uses the data folder $mounted, not $data"
-    data=$mounted
-fi
+readonly settings=/etc/onpremvault/opv.env
+readonly REPO=/opt/onpremvault/repo/deploy/proxmox
 
-[ -n "$data" ] || fail "--data is missing: the folder on the host for the archive; see --help"
-matches "$data" '^/[A-Za-z0-9._/-]+$' || fail "--data must be a full path without special characters"
-[ "$(realpath -m "$data")" = "$data" ] || fail "--data must be written as $(realpath -m "$data")"
-[ -d "$data" ] || [ -d "$(dirname "$data")" ] || fail "$(dirname "$data") does not exist"
-nearest=$data
-[ -d "$data" ] || nearest=$(dirname "$data")
-[ "$(findmnt -n -o TARGET -T "$nearest")" != / ] ||
-    fail "$data is on the system disk of the host. Is the data disk mounted?"
+free_id() { # is this number free in the whole cluster?
+    ! pct config "$1" >/dev/null 2>&1 && ! { command -v qm >/dev/null && qm config "$1" >/dev/null 2>&1; } &&
+        [ "$(pvesh get /cluster/nextid --vmid "$1" 2>/dev/null)" = "$1" ]
+}
 
-# Is this the first time, or did an earlier installation stop halfway?
-settings=/etc/onpremvault/opv.env
-configured='' archive_known='' web_known=''
-if [ -n "$exists" ]; then
-    if [ "$(pct status "$ctid")" != "status: running" ]; then
+workers=() old='' found_admin='' admin_role=''
+declare -A folder_of
+for id in $(pct list | awk 'NR > 1 { print $1 }'); do
+    is_ours "$id" || continue
+    if [ "$(pct status "$id")" != "status: running" ]; then
         if [ -n "$dry_run" ]; then
-            configured=1 archive_known=1 web_known=1
-            echo "Container $ctid is not running; --dry-run assumes a complete installation."
+            echo "Container $id is not running; --dry-run assumes that its installation is complete."
         else
-            pct start "$ctid"
+            echo "Starting container $id ..."
+            run pct start "$id"
         fi
     fi
-    if look_inside test -e "$settings"; then configured=1; fi
-    if look_inside grep -q '^OPV_ARCHIVE_ID=.' "$settings"; then archive_known=1; fi
-    if look_inside grep -q '^OPV_WEB_ALLOW=.' "$settings"; then web_known=1; fi
+    role=$(find_role "$id")
+    folder_of[$id]=$(mount_of "$id")
+    if [ -z "${folder_of[$id]}" ]; then
+        [ "$role" != worker ] && [ "$role" != both ] || fail "container $id has no data folder (mp0)"
+        [ -z "$found_admin" ] || fail "there are two admin containers, $found_admin and $id"
+        found_admin=$id admin_role=$role
+        continue
+    fi
+    if [ "$role" = both ]; then
+        [ -z "$old" ] || fail "there are two older installations, $old and $id; this is not supported"
+        old=$id
+    fi
+    workers+=("$id")
+done
+
+if [ -n "$found_admin" ]; then
+    [ -z "$admin" ] || [ "$admin" = "$found_admin" ] || fail "the admin is container $found_admin already"
+    admin=$found_admin
+else
+    admin=${admin:-100}
 fi
+
+# Which worker is new, and which ones are upgraded?
+new='' targets=() upgrade_admin=''
+if [ -n "$data" ]; then
+    matches "$data" '^/[A-Za-z0-9._/-]+$' || fail "--data must be a full path without special characters"
+    [ "$(realpath -m "$data")" = "$data" ] || fail "--data must be written as $(realpath -m "$data")"
+fi
+if [ -n "$ctid" ] && pct config "$ctid" >/dev/null 2>&1; then
+    is_ours "$ctid" || fail "container $ctid exists, but this script has not created it"
+    if [ "$ctid" = "$found_admin" ]; then
+        [ -z "$data" ] || fail "container $ctid is the admin; it has no data folder"
+        upgrade_admin=1
+    else
+        [ -z "$data" ] || [ "$data" = "${folder_of[$ctid]}" ] ||
+            fail "container $ctid uses the data folder ${folder_of[$ctid]}, not $data"
+        targets=("$ctid")
+    fi
+elif [ -n "$ctid" ] || [ -n "$data" ]; then
+    for id in "${workers[@]}"; do
+        if [ -n "$data" ] && [ "${folder_of[$id]}" = "$data" ]; then
+            [ -z "$ctid" ] || fail "container $id uses the data folder $data already"
+            targets=("$id")
+        fi
+    done
+    [ ${#targets[@]} -gt 0 ] || new=1
+elif [ ${#workers[@]} -gt 0 ] || [ -n "$found_admin" ]; then
+    targets=("${workers[@]}")
+    [ -z "$found_admin" ] || upgrade_admin=1
+else
+    fail "--data is missing: the folder on the host for the archive; see --help"
+fi
+
+if [ -n "$new" ]; then
+    [ -n "$data" ] || fail "--data is missing: the folder on the host for the archive; see --help"
+    [ -z "$old" ] || fail "upgrade the older installation in container $old first: run this without --data"
+    if [ -z "$ctid" ]; then
+        for ctid in $(seq 101 999); do
+            if [ "$ctid" != "$admin" ] && free_id "$ctid"; then break; fi
+            ctid=''
+        done
+        [ -n "$ctid" ] || fail "there is no free number for the container; choose one with --ctid"
+    fi
+    [ "$ctid" != "$admin" ] && [ "$ctid" != 100 ] || fail "$ctid is reserved for the admin"
+    free_id "$ctid" || fail "the number $ctid is in use already"
+    for id in "${workers[@]}"; do
+        case $data/ in "${folder_of[$id]}"/*) fail "$data is inside the archive of container $id" ;; esac
+        case ${folder_of[$id]}/ in "$data"/*) fail "$data contains the archive of container $id" ;; esac
+    done
+fi
+
+# An archive needs an admin, also if somebody has removed it.
+new_admin=''
+if [ -z "$found_admin" ]; then
+    new_admin=1
+    free_id "$admin" ||
+        fail "container $admin is used by something else; choose a number for the admin with --admin-ctid"
+fi
+
+# A container that was created, but whose installation stopped halfway, is finished like a new one.
+fresh='' configured='' archive_known=''
+if [ -n "$new" ]; then
+    fresh=$ctid
+else
+    for id in "${targets[@]}"; do
+        if [ -n "$dry_run" ] && [ "$(pct status "$id")" != "status: running" ]; then continue; fi
+        if look_inside "$id" grep -q '^OPV_ARCHIVE_ID=.' "$settings"; then continue; fi
+        [ -z "$fresh" ] || fail "containers $fresh and $id are not finished; choose one with --ctid"
+        [ "$id" != "$old" ] ||
+            fail "container $id is not finished; finish it with the installer of its own version first"
+        fresh=$id
+        ! look_inside "$id" test -e "$settings" || configured=1
+        data=${folder_of[$id]}
+    done
+fi
+[ -n "$fresh" ] || archive_known=1
+
+[ ${#for_worker[@]} -eq 0 ] || { [ -n "$fresh" ] && [ -z "$configured" ]; } ||
+    fail "${for_worker[*]} can only be used for a new worker"
+[ ${#for_admin[@]} -eq 0 ] || [ -n "$new_admin" ] ||
+    fail "container $admin exists; ${for_admin[*]} can only be used for a new admin"
+[ ${#for_new[@]} -eq 0 ] || [ -n "$new_admin" ] || [ -n "$new" ] ||
+    fail "${for_new[*]} can only be used for new containers"
+if [ ${#for_one[@]} -gt 0 ]; then
+    if [ -n "$fresh" ]; then one=$fresh; else one=${targets[0]:-}; fi
+    if [ -z "$one" ] || { [ -z "$new" ] && [ ${#targets[@]} != 1 ]; }; then
+        fail "${for_one[*]} is for one worker; choose it with --ctid"
+    fi
+fi
+
+if [ -n "$fresh" ]; then
+    [ -d "$data" ] || [ -d "$(dirname "$data")" ] || fail "$(dirname "$data") does not exist"
+    nearest=$data
+    [ -d "$data" ] || nearest=$(dirname "$data")
+    [ "$(findmnt -n -o TARGET -T "$nearest")" != / ] ||
+        fail "$data is on the system disk of the host. Is the data disk mounted?"
+fi
+for id in "${targets[@]}"; do
+    [ "$(findmnt -n -o TARGET -T "${folder_of[$id]}")" != / ] ||
+        fail "${folder_of[$id]} is on the system disk of the host. Is the data disk mounted?"
+done
 
 prepare_folder='' archive=''
 if [ -z "$archive_known" ]; then
@@ -303,7 +456,7 @@ if [ -z "$archive_known" ]; then
             "$data/onpremvault. Nothing was changed."
     fi
 fi
-if [ -z "$exists" ]; then
+if [ -n "$new" ] || [ -n "$new_admin" ]; then
     for file in subuid subgid; do
         contains '^root:100000:65536$' "${OPV_TEST_ETC:-/etc}/$file" ||
             fail "this host maps the users of containers in an unusual way (/etc/$file)"
@@ -317,43 +470,129 @@ fi
 timezone=$(timedatectl show --property=Timezone --value)
 [ -n "$timezone" ] || fail "cannot find out the time zone of this host"
 
+splitting=''
+for id in "${targets[@]}"; do [ "$id" != "$old" ] || splitting=1; done
+[ -z "$old" ] || [ -n "$splitting" ] || [ -z "$new_admin" ] ||
+    fail "upgrade the older installation in container $old first: run this without --ctid"
+
+# The Proxmox backup of an older installation, the only way back to one container.
+readonly BACKUP_NOTE=/etc/onpremvault/backup-before-split
+backups() { pvesm list "$backup_storage" --content backup --vmid "$old" | awk 'NR > 1 { print $1 }' | sort; }
+backup='' make_backup=''
+if [ -n "$splitting" ] && [ -z "$no_backup" ]; then
+    noted=$(look_inside "$old" cat "$BACKUP_NOTE" || true)
+    if [ -n "$noted" ]; then
+        backup_storage=${noted%%:*}
+        if backups | contains -Fx -- "$noted"; then backup=$noted; fi
+    fi
+    if [ -z "$backup" ]; then
+        make_backup=1
+        able=$(pvesm status --content backup | awk 'NR > 1 && $3 == "active" { print $1 }')
+        backup_storage=${backup_storage:-${able%%$'\n'*}}
+        contains -Fx -- "$backup_storage" <<<"${able:-none}" ||
+            fail "no storage can hold the Proxmox backup of container $old (--backup-storage)." \
+                "Without a backup, only --no-backup continues"
+    fi
+fi
+
+# --- the time of the backup: the first free half hour from 01:30
+
+time_of() {
+    look_inside "$1" sed -n 's/^OnCalendar=\*-\*-\* \([0-9:]*\)$/\1/p' \
+        /etc/systemd/system/opv-backup.timer.d/time.conf | grep . || echo 01:30
+}
+if [ -n "$fresh" ] && [ -z "$backup_time" ]; then
+    taken=' '
+    for id in "${workers[@]}"; do [ "$id" = "$fresh" ] || taken+="$(time_of "$id") "; done
+    for minutes in $(seq 90 30 1410) 30 60; do
+        backup_time=$(printf '%02d:%02d' $((minutes / 60)) $((minutes % 60)))
+        [[ $taken == *" $backup_time "* ]] || break
+    done
+fi
+
 # --- what is going to happen
 
+network_text() { echo "$bridge, $1${2:+, gateway $2}"; }
 echo
-if [ -n "$exists" ]; then
-    echo "Upgrade of container $ctid"
-else
+if [ -n "$splitting" ]; then
     cat <<PLAN
-New container
+Container $old has everything in one. It is upgraded and then split:
+  Container $old   becomes the worker: archive, key for Microsoft 365, backups
+  Container $admin   the admin: status page, mails and their passwords, history. No access to the archive
+  The page moves to the address of container $admin and is off for a few minutes. Your password stays.
+  Nothing in ${folder_of[$old]} is changed.
+PLAN
+    if [ -n "$backup" ]; then
+        echo "  Proxmox backup of container $old: $backup (from an earlier try)"
+    elif [ -n "$make_backup" ]; then
+        echo "  Proxmox backup of container $old: first of all, on $backup_storage"
+    else
+        echo "  WARNING: --no-backup: there is no way back to one container"
+    fi
+fi
+for id in "${targets[@]}"; do
+    if [ "$id" != "$old" ] && [ "$id" != "$fresh" ]; then
+        echo "Upgrade of worker $id, archive in ${folder_of[$id]}"
+    fi
+done
+[ -z "$upgrade_admin" ] || echo "Upgrade of admin $admin"
+if [ -n "$new_admin" ]; then
+    cat <<PLAN
+New admin container
+  ID             $admin
+  Host name      $admin_name
+  System disk    $ADMIN_DISK GB on $storage
+  Network        $(network_text "$admin_ip" "$admin_gateway")
+  Size           $ADMIN_MEMORY MB memory, $ADMIN_CORES processors
+PLAN
+fi
+if [ -n "$new" ]; then
+    cat <<PLAN
+New worker container
   ID             $ctid
   Host name      $name
   System disk    $disk GB on $storage
-  Network        $bridge, $ip${gateway:+, gateway $gateway}
+  Network        $(network_text "$ip" "$gateway")
   Size           $memory MB memory, $cores processors
 PLAN
+elif [ -n "$fresh" ]; then
+    echo "Worker $fresh: finish its installation"
 fi
-cat <<PLAN
-  Data folder    $data, visible in the container as /data
-  Time zone      $timezone (that of this host)
-  Version        $ref from $repo
-PLAN
-[ -z "$prepare_folder" ] || echo "  Archive        new; the folder gets the owner $HOST_OWNER"
-[ -z "$archive" ] || echo "  Archive        existing one, $archive"
+if [ -n "$fresh" ]; then
+    echo "  Data folder    $data, visible in the container as /data"
+    echo "  Backup         every night at $backup_time"
+    [ -z "$prepare_folder" ] || echo "  Archive        new; the folder gets the owner $HOST_OWNER"
+    [ -z "$archive" ] || echo "  Archive        existing one, $archive"
+fi
+echo "Time zone $timezone (that of this host), version $ref from $repo"
 echo
 
-if [ -z "$configured" ]; then
+if [ -n "$fresh" ] && [ -z "$configured" ]; then
     ask tenant "Tenant ID" "$GUID"
     ask client "Client ID of the app registration" "$GUID"
     ask mailboxes "Mailboxes: all, or addresses with commas" "$LIST" all
     ask sites "SharePoint sites: all, none, or addresses with commas" "$LIST" all
 fi
+
+web_setting() { look_inside "$1" sed -n 's/^OPV_WEB_ALLOW="\(..*\)"$/\1/p' "$settings"; }
+web_change='' # whether the networks are given or asked for now
+if [ -n "$web_allow" ]; then
+    web_change=1
+elif [ -n "$splitting" ]; then
+    web_allow=$(web_setting "$old" || true)
+fi
+web_known=1
+if [ -n "$new_admin" ]; then
+    web_known=$web_allow
+elif [ -z "$web_allow" ] && [ -z "$dry_run" ]; then
+    web_known=$(web_setting "$admin" || true)
+fi
 if [ -z "$web_known" ]; then
-    given=$web_allow
+    web_change=1
     while true; do
         ask web_allow "Networks that may open the status page, such as 192.0.2.0/24; own = the \
-network of the container" '^[0-9A-Za-z:./,]+$' own
+network of the admin container" '^[0-9A-Za-z:./,]+$' own
         if check_networks "$web_allow"; then break; fi
-        [ -z "$given" ] || fail "--web-allow is not valid"
         web_allow=''
     done
 fi
@@ -377,34 +616,70 @@ warn_if_outside() { # warn_if_outside ADDRESS...
         [ "$answer" = y ] || [ "$answer" = Y ] || fail "choose other networks with --web-allow"
     fi
 }
-if [ -n "$web_allow" ] && [ -z "$exists" ] && [ "$ip" != dhcp ]; then
-    warn_if_outside "${ip%/*}"
+if [ -n "$web_allow" ] && [ -n "$new_admin" ] && [ "$admin_ip" != dhcp ]; then
+    warn_if_outside "${admin_ip%/*}"
 fi
-if [ -n "$web_allow" ]; then
-    echo "The status page can be opened from: $web_allow"
-fi
+[ -z "$web_allow" ] || echo "The status page can be opened from: $web_allow"
 if [ -n "$archive" ] && [ -z "$dry_run" ]; then
     echo "$data already contains an archive. It will be used for new backups; nothing is deleted."
     read -r -p "To confirm, type the first 8 characters of its ID ($archive): " answer || answer=''
     [ "$answer" = "${archive:0:8}" ] || fail "not confirmed; nothing was changed"
+fi
+if [ -n "$make_backup" ] && [ -z "$yes" ] && [ -z "$dry_run" ]; then
+    echo "The Proxmox backup of container $old contains its key and passwords, but not the archive."
+    read -r -p "Create it now on $backup_storage? [y/N] " answer || answer=''
+    [ "$answer" = y ] || [ "$answer" = Y ] ||
+        fail "nothing was changed. To split container $old without a backup, use --no-backup"
 fi
 if [ -z "$yes" ] && [ -z "$dry_run" ]; then
     read -r -p "Continue? [y/N] " answer || answer=''
     [ "$answer" = y ] || [ "$answer" = Y ] || fail "nothing was changed"
 fi
 
-# --- the host part
+# --- tools for the work
 
-trap '[ $? = 0 ] || echo "Not finished. You can safely run the same command again." >&2' EXIT
-
-if [ -n "$prepare_folder" ]; then
-    [ -d "$data" ] || run mkdir "$data"
-    # The folder is empty, so this never changes the owner of anybody's files.
-    run chown "$HOST_OWNER:$HOST_OWNER" "$data"
-    run chmod 0750 "$data"
+temporary='' undo='' done_all=''
+at_the_end() {
+    local code=$?
+    trap - EXIT INT TERM HUP
+    set +e
+    [ -z "$temporary" ] || rm -rf "$temporary"
+    if [ -n "$undo" ]; then
+        echo "The split did not work. Container $old gets page and mails back ..." >&2
+        if inside "$old" bash "$REPO/split.sh" undo; then
+            echo "Everything runs in container $old as before." >&2
+        else
+            echo "ERROR: that did not work either. See: pct exec $old -- journalctl -n 50" >&2
+        fi
+        run pct stop "$admin"
+    fi
+    [ -n "$done_all" ] || echo "Not finished. You can safely run the same command again." >&2
+    exit "$code"
+}
+trap at_the_end EXIT
+trap 'exit 130' INT TERM HUP
+if [ -z "$dry_run" ]; then
+    exec 9>"${OPV_TEST_RUN:-/run}/onpremvault-install.lock"
+    flock -n 9 || fail "this script is running already"
 fi
 
-if [ -z "$exists" ]; then
+# Secrets pass through the host only like this: as files of root in memory, removed right after.
+transfer() { # transfer FROM_ID FILE TO_ID FILE
+    if [ -n "$dry_run" ]; then
+        echo "  would copy $2 from container $1 to $4 in container $3"
+        return
+    fi
+    temporary=$(mktemp -d "${OPV_TEST_RUN:-/run}/onpremvault.XXXXXXXX") # only root can open it
+    local code=0
+    { pct pull "$1" "$2" "$temporary/file" --perms 0600 &&
+        pct push "$3" "$temporary/file" "$4" --perms 0600; } || code=$?
+    rm -rf "$temporary"
+    temporary=''
+    return $code
+}
+
+create_container() { # create_container ID NAME DISK MEMORY CORES IP GATEWAY [DATA]
+    local template network more=()
     run pveam update
     template=$(pveam available --section system |
         awk '$2 ~ /^debian-13-standard_.*_amd64/ { print $2 }' | sort -V | tail -n 1)
@@ -412,133 +687,316 @@ if [ -z "$exists" ]; then
     if ! pveam list "$template_storage" | contains -F "/$template "; then
         run pveam download "$template_storage" "$template"
     fi
-    network="name=eth0,bridge=$bridge,ip=$ip${gateway:+,gw=$gateway}"
-    run pct create "$ctid" "$template_storage:vztmpl/$template" \
+    network="name=eth0,bridge=$bridge,ip=$6${7:+,gw=$7}"
+    [ -z "${8:-}" ] || more=(--mp0 "$8,mp=/data")
+    run pct create "$1" "$template_storage:vztmpl/$template" \
         --unprivileged 1 --features nesting=1 --onboot 1 --tags "$TAG" \
-        --hostname "$name" --timezone host --memory "$memory" --swap 512 --cores "$cores" \
-        --rootfs "$storage:$disk" --net0 "$network" --mp0 "$data,mp=/data" \
+        --hostname "$2" --timezone host --memory "$4" --swap 512 --cores "$5" \
+        --rootfs "$storage:$3" --net0 "$network" "${more[@]}" \
         --description "OnPremVault. Created and upgraded by deploy/proxmox/install.sh."
-    run pct start "$ctid"
-fi
+    run pct start "$1"
+}
 
-if [ -z "$dry_run" ]; then
-    echo "Waiting for the network of the container ..."
+wait_for_network() {
+    [ -z "$dry_run" ] || return 0
+    local try
     for try in $(seq 60); do
-        if look_inside getent hosts deb.debian.org; then break; fi
-        [ "$try" -lt 60 ] || fail "the container has no network or no DNS; check --bridge and --ip"
+        if look_inside "$1" getent hosts deb.debian.org >/dev/null; then return 0; fi
+        [ "$try" != 2 ] || echo "Waiting for the network of container $1 ..."
         sleep 1
-    done >/dev/null
-fi
-
-# With DHCP, the address is known only now.
-if [ -n "$web_allow" ] && [ -z "$dry_run" ] && { [ -n "$exists" ] || [ "$ip" = dhcp ]; }; then
-    addresses=()
-    for each in $(look_inside hostname -I); do
-        [[ $each == *:* ]] || addresses+=("$each")
     done
-    [ ${#addresses[@]} -eq 0 ] || warn_if_outside "${addresses[@]}"
+    echo "ERROR: container $1 has no network or no DNS; check bridge and address" >&2
+    return 2
+}
+
+address_of() { # the first IPv4 address
+    local each
+    for each in $(look_inside "$1" hostname -I); do
+        if [[ $each != *:* ]]; then
+            echo "$each"
+            return
+        fi
+    done
+    [ -n "$dry_run" ] || fail "container $1 has no IPv4 address"
+    echo "ADDRESS-OF-$1"
+}
+mac_of() { pct config "$1" | sed -n 's/^net0:.*hwaddr=\([0-9A-Fa-f:]*\).*/\1/p'; }
+
+get_program() { # get_program ID: the chosen version, in a folder of the container
+    inside "$1" sh -c 'command -v git >/dev/null || { apt-get -qq update && \
+        DEBIAN_FRONTEND=noninteractive apt-get -qq -y -o Dpkg::Use-Pty=0 install --no-install-recommends git ca-certificates; }' ||
+        return
+    # shellcheck disable=SC2016  # $1 and $2 belong to the shell in the container
+    inside "$1" sh -c '
+        set -e
+        cd /
+        [ -d /opt/onpremvault/repo/.git ] || git clone --quiet --no-checkout "$1" /opt/onpremvault/repo
+        cd /opt/onpremvault/repo
+        git remote set-url origin "$1"
+        git fetch --quiet --prune --tags --force origin
+        commit=$(git rev-parse --verify --quiet "origin/$2^{commit}" ||
+            git rev-parse --verify --quiet "$2^{commit}") ||
+            { echo "ERROR: there is no branch, tag or commit $2" >&2; exit 2; }
+        git cat-file -e "$commit:deploy/proxmox/split.sh" 2>/dev/null ||
+            { echo "ERROR: $2 is from before admin and worker had their own containers." \
+                "There is no way back to it" >&2; exit 2; }
+        git checkout --quiet --force --detach "$commit"
+    ' sh "$repo" "$ref"
+}
+
+setup() { # setup ID OPTION...
+    local id=$1
+    shift
+    wait_for_network "$id" || return
+    get_program "$id" || return
+    inside "$id" bash "$REPO/setup.sh" --timezone "$timezone" "$@"
+}
+
+import_file() { # import_file ID FILE NAME
+    inside "$1" install -d -m 0700 /root/opv-import
+    run pct push "$1" "$2" "/root/opv-import/$3" --perms 0600
+}
+import_certificate() { # import_certificate ID
+    [ -n "$cert" ] || return 0
+    import_file "$1" "$cert" cert.pem
+    import_file "$1" "$key" key.pem
+}
+
+problems=()
+upgrade() { # upgrade ID KIND OPTION...
+    local id=$1 kind=$2 code=0
+    shift 2
+    echo
+    echo "=== $kind $id"
+    setup "$id" "$@" || code=$?
+    case $code in
+        0) ;;
+        3) problems+=("$kind $id was skipped, because a backup is running. Run this again later.") ;;
+        *) problems+=("$kind $id was not upgraded; see the error above.") ;;
+    esac
+    return "$code"
+}
+
+is_connected() { # is_connected WORKER: does the admin get answers from it?
+    local id
+    id=$(look_inside "$1" sed -n 's/^OPV_ARCHIVE_ID="\{0,1\}\([0-9a-f-]*\)"\{0,1\}$/\1/p' "$settings")
+    [ -n "$id" ] && { look_inside "$admin" /usr/local/bin/opv workers || true; } |
+        contains -E "archive $id  OK\$"
+}
+
+connect() { # connect WORKER: only if they are not connected
+    if [ -n "$dry_run" ]; then
+        [ "$1" = "$fresh" ] || return 0 # normally there is nothing to do
+    elif is_connected "$1"; then
+        return 0
+    fi
+    echo "Connecting admin $admin with worker $1 ..."
+    inside "$1" sh -c 'umask 077; mkdir -p /root/opv-move; /usr/local/bin/opv worker-token >/root/opv-move/pair 2>/dev/null' ||
+        return
+    inside "$admin" sh -c 'umask 077; mkdir -p /root/opv-move' || return
+    transfer "$1" /root/opv-move/pair "$admin" /root/opv-move/pair || return
+    inside "$admin" sh -c '/usr/local/bin/opv pair </root/opv-move/pair; code=$?; rm -rf /root/opv-move; exit $code' ||
+        return
+    inside "$1" rm -rf /root/opv-move
+}
+
+# --- 1. an older installation: Proxmox backup, then a normal upgrade
+
+if [ -n "$make_backup" ]; then
+    echo
+    echo "=== Proxmox backup of container $old"
+    before=$([ -n "$dry_run" ] || backups) || fail "cannot read the list of backups on $backup_storage"
+    # Protected and without pruning: other backups stay, and no schedule removes this one.
+    run vzdump "$old" --storage "$backup_storage" --mode snapshot --compress zstd --remove 0 \
+        --protected 1 --notes-template "OnPremVault before the split into admin and worker"
+    if [ -z "$dry_run" ]; then
+        backup=$(comm -13 <(echo "$before") <(backups) | tail -n 1)
+        [ -n "$backup" ] || fail "the backup is not on $backup_storage"
+        echo "Stored: $backup ($(pvesm path "$backup" 2>/dev/null || echo "see $backup_storage"))"
+        # shellcheck disable=SC2016  # $1 belongs to the shell in the container
+        inside "$old" sh -c 'echo "$1" >"$2"' sh "$backup" "$BACKUP_NOTE"
+    fi
+fi
+if [ -n "$splitting" ]; then
+    more=()
+    [ -z "$web_change" ] || more+=(--web-allow "$web_allow")
+    [ -z "$backup_time" ] || more+=(--backup-time "$backup_time")
+    import_certificate "$old"
+    upgrade "$old" "Container" "${more[@]}" || fail "${problems[0]}"
 fi
 
-# --- the container part
+# --- 2. the admin, if there is none
 
-inside sh -c 'command -v git >/dev/null || { apt-get -qq update && \
-    DEBIAN_FRONTEND=noninteractive apt-get -qq -y -o Dpkg::Use-Pty=0 install --no-install-recommends git ca-certificates; }'
-# shellcheck disable=SC2016  # $1 and $2 belong to the shell in the container
-inside sh -c '
-    set -e
-    cd /
-    [ -d /opt/onpremvault/repo/.git ] || git clone --quiet --no-checkout "$1" /opt/onpremvault/repo
-    cd /opt/onpremvault/repo
-    git remote set-url origin "$1"
-    git fetch --quiet --prune --tags --force origin
-    commit=$(git rev-parse --verify --quiet "origin/$2^{commit}" ||
-        git rev-parse --verify --quiet "$2^{commit}") ||
-        { echo "ERROR: there is no branch, tag or commit $2" >&2; exit 2; }
-    git checkout --quiet --force --detach "$commit"
-    [ -f deploy/proxmox/setup.sh ] || { echo "ERROR: $2 is older than this installer" >&2; exit 2; }
-' sh "$repo" "$ref"
+if [ -n "$splitting" ]; then admin_role="admin-new"; fi
+[ -n "$admin_role" ] && [ "$admin_role" != unfinished ] || admin_role="admin"
+prepare_admin() { # prepare_admin OPTION...
+    local more=() addresses=() each
+    if [ -n "$web_allow" ] && [ -z "$dry_run" ] && { [ -z "$new_admin" ] || [ "$admin_ip" = dhcp ]; }; then
+        for each in $(look_inside "$admin" hostname -I); do
+            [[ $each == *:* ]] || addresses+=("$each")
+        done
+        [ ${#addresses[@]} -eq 0 ] || warn_if_outside "${addresses[@]}"
+    fi
+    [ -z "$ssh_key" ] || import_file "$admin" "$ssh_key" tunnel.pub
+    [ -z "$web_allow" ] || more+=(--web-allow "$web_allow")
+    upgrade "$admin" "Admin" "${more[@]}" "$@"
+}
+if [ -n "$new_admin" ] || [ -n "$splitting" ]; then
+    if [ -n "$new_admin" ]; then
+        create_container "$admin" "$admin_name" $ADMIN_DISK $ADMIN_MEMORY $ADMIN_CORES \
+            "$admin_ip" "$admin_gateway"
+    fi
+    wait_for_network "$admin" || exit 2 # its address is needed
+    prepare_admin --role "$admin_role" || fail "${problems[0]}"
+    upgrade_admin=''
+fi
+admin_address=$(address_of "$admin")
 
-if [ -n "$cert" ]; then
-    inside install -d -m 0700 /root/opv-import
-    run pct push "$ctid" "$cert" /root/opv-import/cert.pem --perms 0600
-    run pct push "$ctid" "$key" /root/opv-import/key.pem --perms 0600
+# --- 3. the split
+
+if [ -n "$splitting" ]; then
+    echo
+    echo "=== Split: page and mails move from container $old to $admin"
+    [ -n "$dry_run" ] || undo=1
+    inside "$old" bash "$REPO/split.sh" give "$admin_address"
+    inside "$admin" install -d -m 0700 /root/opv-move
+    transfer "$old" /root/opv-move/move.tar "$admin" /root/opv-move/move.tar
+    inside "$admin" bash "$REPO/split.sh" take "$(address_of "$old")"
+    if ! inside "$old" bash "$REPO/split.sh" "done"; then
+        # Once it is a worker, the rest can only go forward; running this again does that.
+        [ "$(look_inside "$old" cat /etc/onpremvault/role)" != worker ] || undo=''
+        fail "the split could not be finished"
+    fi
+    undo=''
+    inside "$admin" bash "$REPO/split.sh" "done"
 fi
-if [ -n "$ssh_key" ]; then
-    inside install -d -m 0700 /root/opv-import
-    run pct push "$ctid" "$ssh_key" /root/opv-import/tunnel.pub --perms 0600
+
+# --- 4. workers, then the admin
+
+good=()
+for id in "${targets[@]}"; do
+    if [ "$id" = "$old" ]; then
+        good+=("$id")
+        continue
+    fi
+    [ "$id" != "$fresh" ] || continue
+    more=(--admin-address "$admin_address")
+    [ -z "$backup_time" ] || [ -n "$fresh" ] || more+=(--backup-time "$backup_time")
+    import_certificate "$id"
+    if upgrade "$id" "Worker" "${more[@]}"; then good+=("$id"); fi
+done
+if [ -z "$new_admin" ] && [ -z "$splitting" ] && [ -n "$upgrade_admin$web_change$ssh_key" ]; then
+    prepare_admin --role "$admin_role" || true
 fi
-arguments=(--timezone "$timezone")
-if [ -z "$configured" ]; then
-    arguments+=(--tenant-id "$tenant" --client-id "$client")
-    arguments+=(--mailboxes "$mailboxes" --sites "$sites")
+
+# --- 5. a new worker
+
+if [ -n "$fresh" ]; then
+    if [ -n "$prepare_folder" ]; then
+        [ -d "$data" ] || run mkdir "$data"
+        # The folder is empty, so this never changes the owner of anybody's files.
+        run chown "$HOST_OWNER:$HOST_OWNER" "$data"
+        run chmod 0750 "$data"
+    fi
+    if [ -n "$new" ]; then
+        create_container "$fresh" "$name" "$disk" "$memory" "$cores" "$ip" "$gateway" "$data"
+    fi
+    import_certificate "$fresh"
+    more=(--role worker --admin-address "$admin_address" --backup-time "$backup_time")
+    if [ -z "$configured" ]; then
+        more+=(--tenant-id "$tenant" --client-id "$client" --mailboxes "$mailboxes" --sites "$sites")
+    fi
+    [ -z "$archive" ] || more+=(--archive "$archive")
+    upgrade "$fresh" "Worker" "${more[@]}" || fail "${problems[*]}"
+    good+=("$fresh")
 fi
-[ -z "$web_allow" ] || arguments+=(--web-allow "$web_allow")
-[ -z "$archive" ] || arguments+=(--archive "$archive")
-inside bash /opt/onpremvault/repo/deploy/proxmox/setup.sh "${arguments[@]}"
+
+# --- 6. do they know each other? Also after an address has changed
+
+if [ -n "$upgrade_admin" ] && [ ${#targets[@]} -eq 0 ]; then good=("${workers[@]}"); fi
+for id in "${good[@]}"; do
+    connect "$id" || problems+=("Admin $admin cannot use worker $id. Is there a firewall between them?")
+done
+# After a split that stopped at the very end
+if [ -z "$dry_run" ] && [ "$(look_inside "$admin" cat /etc/onpremvault/role)" = admin-new ]; then
+    inside "$admin" bash "$REPO/split.sh" "done"
+fi
 
 # --- summary; no secrets here
 
 if [ -n "$dry_run" ]; then
+    done_all=1
     echo
     echo "Dry run: nothing was changed."
     exit 0
 fi
-address=$(look_inside hostname -I | awk '{ print $1 }')
-thumbprint=$(look_inside openssl x509 -in /var/lib/onpremvault/secrets/cert.pem \
-    -noout -fingerprint -sha1 | sed 's/.*=//; s/://g')
-opv="pct exec $ctid -- /usr/local/bin/opv"
 # shellcheck disable=SC2016  # for the shell in the container
-port=$(look_inside sh -c '. /etc/onpremvault/opv.env; echo "${OPV_WEB_PORT:-8443}"')
-# shellcheck disable=SC2016
-allowed=$(look_inside sh -c '. /etc/onpremvault/opv.env; echo "$OPV_WEB_ALLOW"')
-page_print=$(look_inside openssl x509 -in /var/lib/onpremvault/secrets/web-cert.pem \
+port=$(look_inside "$admin" sh -c '. /etc/onpremvault/opv.env; echo "${OPV_WEB_PORT:-8443}"')
+page_print=$(look_inside "$admin" openssl x509 -in /var/lib/onpremvault/secrets/web-cert.pem \
     -noout -fingerprint -sha256 | sed 's/.*=//')
 cat <<SUMMARY
 
 ================================================================
-$([ -n "$exists" ] && echo "Upgraded" || echo "Created"): container $ctid ($(look_inside hostname)), address ${address:-unknown}
-Version: $(look_inside /usr/local/bin/opv --version), $ref
-
-Status page: https://${address:-ADDRESS}:$port/
-  Allowed networks    $allowed
+Status page: https://$admin_address:$port/
+  Allowed networks    $(web_setting "$admin")
   Its certificate     signed by itself, so the browser warns the first time. Compare (SHA-256):
                       $page_print
 
-Where things are
-  Archive             $data on this host, /data in the container
-                      NOT part of Proxmox backups of the container
-  Settings            $settings
-  Keys, certificates  /var/lib/onpremvault/secrets
-                      cert.pem, key.pem: Microsoft 365; web-cert.pem, web-key.pem: status page
-  Index, history      /var/lib/onpremvault
-  Program             /opt/onpremvault
-
-Schedule, time zone $(look_inside date +%Z)
-  Backup              every night at 01:30
-  Report of unused content   Sundays at 12:00; deletes nothing
-  Mails about problems       checked every 10 minutes
+Admin      container $admin ($(look_inside "$admin" hostname)), $admin_address, MAC $(mac_of "$admin")
+           $(look_inside "$admin" /usr/local/bin/opv --version)
+           Passwords, history and mail settings. Set up a scheduled Proxmox backup of this
+           container: it contains everything the admin needs. Store it safely.
 SUMMARY
-if [ -z "$archive_known" ] || [ -n "$cert" ]; then
+for id in "${good[@]}"; do
+    cat <<SUMMARY
+Worker     container $id ($(look_inside "$id" hostname)), $(address_of "$id"), MAC $(mac_of "$id")
+           $(look_inside "$id" /usr/local/bin/opv --version)
+           Archive: ${folder_of[$id]:-$data} on this host. NOT part of Proxmox backups
+           Backup every night at $(time_of "$id") $(look_inside "$id" date +%Z)
+SUMMARY
+done
+echo
+echo "The addresses must stay the same: reserve them for these MAC addresses on your router, or run"
+echo "this script again after a change."
+if [ -n "$backup" ]; then
+    echo
+    echo "Proxmox backup of container $old from before the split: $backup"
+    echo "It is protected. Delete it when you are sure that you do not want to go back."
+fi
+if [ -n "$splitting" ]; then
+    echo
+    echo "The page has moved to a new address, with a new certificate. Log in with the same password."
+fi
+opv="pct exec $admin -- /usr/local/bin/opv"
+if [ -n "$fresh" ] || [ -n "$cert" ]; then
+    id=${fresh:-${good[0]:-$ctid}}
+    thumbprint=$(look_inside "$id" openssl x509 -in /var/lib/onpremvault/secrets/cert.pem \
+        -noout -fingerprint -sha1 | sed 's/.*=//; s/://g')
     cat <<SUMMARY
 
 Next steps
 1. Upload this certificate to the app registration in Entra
    (Certificates & secrets > Certificates > Upload). ADD it; keep the ones that are there.
-   Copy it from here, or: pct pull $ctid /var/lib/onpremvault/secrets/cert.pem /root/opv-cert.pem
+   Copy it from here, or: pct pull $id /var/lib/onpremvault/secrets/cert.pem /root/opv-cert.pem
    Thumbprint in Entra: $thumbprint
 
-$(look_inside cat /var/lib/onpremvault/secrets/cert.pem)
+$(look_inside "$id" cat /var/lib/onpremvault/secrets/cert.pem)
 
-2. Check the connection:           $opv check
-3. Set the password for the page:  $opv web-password
-4. Open the status page:           https://${address:-ADDRESS}:$port/
+2. Check the connection:           pct exec $id -- /usr/local/bin/opv check
+3. Set the password for the page:  $opv web-password   (once)
+4. Open the status page:           https://$admin_address:$port/
 5. On the page: Settings > mail server > Save > "Send test mail"
 6. Press "Run now" for the first backup, or wait for the night
 SUMMARY
 fi
-if look_inside test -s /etc/ssh/opv_tunnel_keys; then
+if look_inside "$admin" test -s /etc/ssh/opv_tunnel_keys; then
     echo
-    echo "SSH tunnel: ssh -N -L 8443:127.0.0.1:8443 tunnel@${address:-ADDRESS}"
+    echo "SSH tunnel: ssh -N -L 8443:127.0.0.1:8443 tunnel@$admin_address"
     echo "            and then https://localhost:8443/"
 fi
 echo "================================================================"
+done_all=1
+if [ ${#problems[@]} -gt 0 ]; then
+    printf 'WARNING: %s\n' "${problems[@]}" >&2
+    exit 1
+fi

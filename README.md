@@ -36,35 +36,50 @@ git clone https://github.com/azlatovic/onpremvault.git && cd onpremvault/deploy/
 ./install.sh --data /mnt/backup/onpremvault             # asks for the rest
 ```
 
-- It creates one unprivileged Debian 13 container with the time zone of the host. ID, storage,
-  network, address and host name are options; see `--help`.
+- It creates two unprivileged Debian 13 containers with the time zone of the host:
+  - the **admin** (100, or `--admin-ctid`) with the status page and the mails. It has no access to the
+    archive and no key for Microsoft 365.
+  - a **worker** (the first free number from 101) with the archive, the key and the nightly backup. It
+    backs up on schedule also while the admin is off.
 - The data folder must be new, empty or an existing archive of the same container user. A folder with
   content is never changed; an existing archive is used only after you confirm its ID.
-- **The data folder is not part of Proxmox backups of the container.** It needs a second copy.
-- Planned, not available yet: the status page moves to an admin container of its own
-  ([ADR 0002](docs/adr/0002-worker-api.md)). It will have no data folder, so a scheduled Proxmox backup
-  (vzdump) of it covers its settings, passwords and history. **We recommend setting one up then**, and
-  storing it safely, because it contains the passwords.
-- The key is created inside the container and stays there (`/var/lib/onpremvault/secrets`). The script
+- **Another archive** gets a worker of its own: run it again with another `--data` folder. Every further
+  worker starts its backup 30 minutes later (`--backup-time` changes it).
+- **The addresses must stay the same**, because a worker answers only the address of the admin. Use
+  `--ip` and `--admin-ip`, or reserve the addresses on your router; the script shows the MAC addresses.
+  After a change, run the script again: it repairs the connection.
+- The key is created inside the worker and stays there (`/var/lib/onpremvault/secrets`). The script
   shows the certificate, which you **add** to the app registration in Entra. For a new app, use
   `deploy/entra-setup.ps1`.
-- Backup every night at 01:30, a report of unused content on Sundays (deletes nothing), and a check
-  for problems every 10 minutes. To change a time: `systemctl edit opv-backup.timer` in the container.
-- The status page is at `https://<address>:8443/`, only for the networks in `--web-allow` (default: the
-  network of the container). Its certificate is signed by itself and valid for ten years, so the browser
-  warns the first time; the script shows the fingerprint to compare. To use your own, replace
-  `web-cert.pem` (with its chain) and `web-key.pem` in the secrets folder, owned by `opv`, and restart
-  `opv-web`. If the page is opened with another name than the host name, add it to `OPV_WEB_HOSTS`.
-- The status page gets everything from the service `opv-worker` in the same container and never sees
-  the archive. Later, both will be in containers of their own.
+- The status page is at `https://<address of the admin>:8443/`, only for the networks in `--web-allow`
+  (default: the network of the container). Its certificate is signed by itself and valid for ten years,
+  so the browser warns the first time; the script shows the fingerprint to compare. To use your own,
+  replace `web-cert.pem` (with its chain) and `web-key.pem` in the secrets folder of the admin, owned by
+  `opv`, and restart `opv-web`. If the page is opened with another name than the host name, add it to
+  `OPV_WEB_HOSTS`.
 - SSH is off. With `--ssh-key FILE`, one user can open a tunnel to the status page and do nothing else:
   `ssh -N -L 8443:127.0.0.1:8443 tunnel@<address>`. For a shell, use `pct enter <ID>` on the host.
 - Security updates of Debian are installed every day. OnPremVault itself changes only when you run
   `install.sh` again.
 
-Run `install.sh` again to upgrade, with `--ref` for another version. It refuses while a backup runs,
-and goes back to the previous version if the new status page does not start. Settings are in
-`/etc/onpremvault/opv.env`; `opv` in the container always uses them and its own user.
+**What to back up yourself:**
+
+- **Admin:** set up a scheduled Proxmox backup (vzdump) of its container. It covers everything the admin
+  has: settings, passwords and history. Store it safely, because it contains the passwords.
+- **Worker:** its archive is **not** part of Proxmox backups and needs a second copy of its own.
+
+Run `install.sh` again to upgrade everything, first the workers and then the admin, with `--ref` for
+another version. A worker with a running backup is skipped. If the new version does not start in a
+container, the previous one comes back there. Settings are in `/etc/onpremvault/opv.env` of each
+container; `opv` there always uses them and its own user.
+
+**From one container to two:** older installations have everything in one container. The next run of
+`install.sh` upgrades it, makes it the worker, and moves page, mails, passwords and history to a new
+admin container. The page gets a new address. The archive is not touched. Before that, the script makes a
+protected Proxmox backup of the container, because afterwards older versions cannot be installed any
+more. If the split fails, page and mails are back in the old container. To go back later, stop the admin
+and restore that backup: `pct stop 101 && pct restore 101 <backup> --force --storage <storage>`; the
+archive stays where it is.
 
 ## Development
 
@@ -246,9 +261,9 @@ it every 6 hours, so that a problem is known before the next backup. If Microsof
 reached, it and `opv backup` try again for almost two minutes before they give up.
 
 The connection to the mail server is always encrypted and its certificate is checked. The password is
-stored in `OPV_SECRETS_DIR` and never shown; server, user, sender and recipients are copied to
-`.system/config/smtp.json` by the next backup. Microsoft is phasing out passwords for sending through Microsoft 365, so another mail server is the better choice; it also
-works when Microsoft 365 does not. Nobody gets a mail if this whole server is down.
+stored in `OPV_SECRETS_DIR` and never shown. Microsoft is phasing out passwords for sending through
+Microsoft 365, so another mail server is the better choice; it also works when Microsoft 365 does not.
+Nobody gets a mail if this whole server is down.
 
 ### Scheduled backups
 
