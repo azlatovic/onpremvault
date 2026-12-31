@@ -25,18 +25,24 @@ class Script:
     sha256: str
 
 
-def make_script(tenant_id: str, certificate: str, features: Iterable[str]) -> Script:
+def make_script(
+    tenant_id: str, certificate: str, features: Iterable[str], refused: Iterable[str] = ()
+) -> Script:
     """Fill in the script. Raises ``ValueError``.
 
     The values come from a worker, which can be taken over: only an ID, Base64 of a certificate that
-    was read here, and names of our own permissions get into the script.
+    was read here, and names of our own permissions get into the script. ``refused`` are features
+    that also need their fallback.
     """
     if not _GUID.fullmatch(tenant_id):
         raise ValueError("the tenant ID is not an ID")
     found = x509.load_pem_x509_certificate(certificate.encode())
     encoded = base64.b64encode(found.public_bytes(Encoding.DER)).decode()
     wanted = set(features)
-    names = [feature.permission for name, feature in FEATURES.items() if name in wanted]
+    chosen = [feature for name, feature in FEATURES.items() if name in wanted]
+    names = [feature.permission for feature in chosen]
+    names += [f.fallback for f in chosen if f.name in set(refused) and f.fallback]
+    names = list(dict.fromkeys(names))  # SharePoint and OneDrive need the same one
     if not names:
         raise ValueError("no feature is enabled")
     text = files(__package__).joinpath("entra-setup.ps1").read_text("ascii")

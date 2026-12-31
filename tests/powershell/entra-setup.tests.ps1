@@ -141,6 +141,17 @@ $S.apps[0].keyCredentials[2] | Add-Member customKeyIdentifier ([Convert]::ToBase
 Run @{ ClientId = $AppId }
 Check "a repeated run changes nothing" ($S.error -eq "" -and $S.writes.Count -eq 0)
 
+# The permission for a feature that was chosen later: only this one is added and approved.
+Reset; Add-App 2; Run @{ ClientId = $AppId }
+$S.apps[0].requiredResourceAccess[1].resourceAccess = @(@{ id = "r-mail"; type = "Role" })
+$S.granted = @($S.granted | Where-Object { $_.appRoleId -ne "r-sites" })
+$more = @{ ClientId = $AppId }
+if (-not $Filled) { $more.Permissions = "Mail.Read", "Sites.Read.All", "Sites.Read.All" }
+Run $more
+$ids = @($S.apps[0].requiredResourceAccess | ForEach-Object { $_.resourceAccess } | ForEach-Object { $_.id }) -join ","
+Check "a missing permission is added once and approved" ($S.error -eq "" -and $ids -eq "o1,r-mail,r-sites" -and (@($S.granted | ForEach-Object { $_.appRoleId }) -join ",") -eq "r-mail,r-write,r-sites")
+Check "with nothing else changed" (($S.writes -join ";") -eq "PATCH applications/app;POST servicePrincipals/sp/appRoleAssignments" -and @($S.apps[0].keyCredentials).Count -eq 3)
+
 Reset; Add-App 2; $S.loses = $true; Run @{ ClientId = $AppId }
 Check "lost certificates are noticed" ($S.error -match "STOP.*old1, old2")
 
