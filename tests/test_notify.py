@@ -5,6 +5,7 @@ import logging
 import os
 import shutil
 from collections.abc import Iterator
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -139,6 +140,96 @@ def test_failure_keeps_older_errors(world: World) -> None:
 def test_problem_without_a_name(world: World) -> None:
     world.past.attempt({"ana@example.com": 0}, "problem")
     assert "ended with a problem" in world.one()
+
+
+def test_refused_sign_in_is_one_problem(world: World) -> None:
+    """The regular check and the backup both find it, in any order."""
+    world.past.attempt({"ana@example.com": 0})
+    world.past.sign_in("sign-in")
+    mail = world.one(minutes=1)
+    assert "1 new problem\n" in mail
+    assert "The sign-in to Microsoft 365 failed (checked" in mail and "Backups cannot run" in mail
+    world.past.now += timedelta(hours=1)
+    world.past.sign_in("sign-in")
+    world.past.attempt(None, "failed", cause="sign-in")
+    assert world.notify() == []
+    world.past.sign_in("network")  # not solved, and not another problem
+    assert world.notify(minutes=1) == []
+    world.past.sign_in(None)
+    assert world.notify(minutes=1) == []  # there is still no backup
+    world.past.now += timedelta(hours=1)
+    world.past.sign_in(None)
+    world.past.attempt({"ana@example.com": 0})
+    assert "1 solved" in world.one()
+
+
+def test_failed_check_without_a_failed_backup(world: World) -> None:
+    world.past.attempt({"ana@example.com": 0})
+    world.past.sign_in("network")
+    assert "could not be reached" in world.one(minutes=1)
+    world.past.now += timedelta(hours=6)
+    world.past.sign_in(None)
+    assert "1 solved" in world.one()
+
+
+@pytest.mark.parametrize(
+    ("cause", "text"),
+    [
+        ("sign-in", "the sign-in to Microsoft 365 failed"),
+        ("certificate", "the certificate or its key cannot be used"),
+        ("disk-missing", "the disk of the archive is missing"),
+        ("disk-full", "the disk of the archive is full"),
+        ("wrong-archive", "the disk does not contain the expected archive"),
+    ],
+)
+def test_mail_says_what_kind_of_problem(world: World, cause: str, text: str) -> None:
+    world.past.attempt(None, "failed", cause=cause)
+    mail = world.one()
+    assert "1 new problem\n" in mail and f"failed (exit code 0): {text}" in mail
+
+
+def test_missing_permission(world: World) -> None:
+    """It makes every mailbox incomplete, but is one problem."""
+    world.past.sign_in("permission")
+    names = {"ana@example.com": 0, "biro@example.com": 0}
+    world.past.attempt(names, "problem", skipped=True, cause="permission")
+    mail = world.one()
+    assert "1 new problem\n" in mail and "A permission in Microsoft 365 is missing" in mail
+    world.past.sign_in("sign-in")  # nobody knows the permissions now
+    assert "1 new problem\n" in world.one(minutes=1)
+    world.past.now += timedelta(hours=1)
+    world.past.sign_in(None)
+    world.past.attempt(names)
+    assert "2 solved" in world.one()
+
+
+def test_errors_beside_a_missing_permission(world: World) -> None:
+    world.past.sign_in("permission")
+    names = {"ana@example.com": 2, "biro@example.com": 0}
+    world.past.attempt(names, "problem", skipped=True, cause="permission")
+    mail = world.one()
+    assert "2 new problems" in mail and "ana@example.com, 2 errors" in mail and "biro" not in mail
+
+
+def test_label_and_no_names(world: World) -> None:
+    names = {f"user{n}@example.com": 1 for n in range(3)}
+    world.past.attempt(names, "problem")
+    settings = replace(world.settings, label="Client Čakovec")
+    world.store.save(settings, "")
+    mail = world.one()
+    assert mail.startswith("[OnPremVault] Client Čakovec: 3 new problems\n")
+    assert "\nOnPremVault: Client Čakovec\r\n" in mail and "user2@example.com, 1 errors" in mail
+
+    # Also the problems that were sent with names are solved without them.
+    world.store.save(replace(settings, names=False), "")
+    world.past.now += timedelta(hours=1)
+    world.past.attempt({name: 0 for name in names} | {"x@example.com": 1}, "problem")
+    mail = world.one()
+    assert "1 new problem, 3 solved" in mail and "example.com" not in mail
+    assert "- 1 mailbox: errors" in mail and "- 3 mailboxes: errors" in mail
+    mail = world.one(hours=27)
+    assert "- 4 mailboxes: no successful backup for too long" in mail
+    assert "example.com" not in mail
 
 
 def test_overdue(world: World) -> None:
@@ -295,6 +386,13 @@ def test_system_page(world: World) -> None:
             return page.partition("Mails about problems")[2].partition("</tr>")[0]
 
         assert "has not run for an hour" in shown()
+        assert "Sign-in and permissions OK" not in browser.get(f"{url}/system", timeout=10).text
+        world.past.sign_in("sign-in")
+        assert "Problem: the sign-in to" in browser.get(f"{url}/system", timeout=10).text
+        assert "No backup can run: the sign-in" in browser.get(url, timeout=10).text
+        world.past.sign_in(None)
+        assert "Sign-in and permissions OK" in browser.get(f"{url}/system", timeout=10).text
+        assert "No backup can run" not in browser.get(url, timeout=10).text
         world.past.attempt({"ana@example.com": 1}, "problem")
         world.notify()
         assert "On, 1 open problem<" in shown()

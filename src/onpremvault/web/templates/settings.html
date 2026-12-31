@@ -10,7 +10,7 @@
 {% endif %}
 <section>
 <h2>Mail about problems</h2>
-<p class="muted">One mail when a backup fails or has errors, a mailbox or site has no successful backup for {{ max_age_hours }} hours, the disk is nearly full, or the certificate expires within 30 days, and one when it is solved. Mails name mailboxes and sites, but never subjects, files or folders.</p>
+<p class="muted">One mail when a backup fails or has errors, signing in to Microsoft 365 is not possible, a mailbox or site has no successful backup for {{ max_age_hours }} hours, the disk is nearly full, or the certificate expires within 30 days, and one when it is solved. Mails never contain subjects, files, folders or IDs.</p>
 <form class="fields" method="post" action="/settings">
 <input type="hidden" name="token" value="{{ token }}">
 <label>Mail server <input name="host" value="{{ form.host }}" required autocomplete="off" spellcheck="false"></label>
@@ -24,6 +24,8 @@
 <label>Password <input type="password" name="password" autocomplete="new-password"><span class="hint">{% if has_password %}A password is stored. Leave this empty to keep it. If server, port, encryption or user changes, enter it again.{% else %}No password is stored.{% endif %}</span></label>
 <label>Sender <input name="sender" value="{{ form.sender }}" required autocomplete="off" spellcheck="false"></label>
 <label>Recipients <textarea name="recipients" rows="3" required spellcheck="false">{{ form.recipients }}</textarea><span class="hint">One or more addresses, separated by commas or lines.</span></label>
+<label>Tenant label <input name="label" value="{{ form.label }}" maxlength="60" autocomplete="off"><span class="hint">What the mails call this tenant. Empty: the name of the server.</span></label>
+<label class="check"><input type="checkbox" name="names" value="yes"{% if form.names %} checked{% endif %}> Name mailboxes and sites in mails<span class="hint">Otherwise the mails only say how many there are.</span></label>
 <button>Save</button>
 </form>
 </section>

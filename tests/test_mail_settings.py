@@ -90,6 +90,26 @@ def test_save_and_send_a_test(
     assert SECRET not in caplog.text
 
 
+def test_label_and_names(url: str, server: FakeSmtp, store: MailStore) -> None:
+    checked = '<input type="checkbox" name="names" value="yes" checked>'
+    assert checked in browser.get(f"{url}/settings", timeout=10).text  # the default
+    page = post(url, "/settings", **form(server, label=" Client A ", names="yes")).text
+    saved = store.load()
+    assert saved and (saved.label, saved.names) == ("Client A", True)
+    assert checked in page and 'value="Client A"' in page
+    post(url, "/settings/test")
+    assert server.mails[-1]["Subject"] == "[OnPremVault] Client A: test mail"
+    page = post(url, "/settings", **form(server)).text  # browsers leave out an empty checkbox
+    saved = store.load()
+    assert saved and (saved.label, saved.names) == ("", False) and checked not in page
+
+    path = Path(os.environ["OPV_CONFIG_DIR"], "smtp.json")
+    older = {k: v for k, v in json.loads(path.read_text()).items() if k not in ("label", "names")}
+    path.write_text(json.dumps(older))
+    saved = store.load()
+    assert saved and (saved.label, saved.names) == ("", True)
+
+
 def test_password_belongs_to_one_server(url: str, server: FakeSmtp, store: MailStore) -> None:
     post(url, "/settings", **form(server))
     kept = post(url, "/settings", **form(server, password="", sender="new@example.com"))

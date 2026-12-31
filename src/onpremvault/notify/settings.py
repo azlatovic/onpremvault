@@ -12,6 +12,7 @@ SETTINGS_FILE = "smtp.json"
 PASSWORD_FILE = "smtp-password.json"
 TLS_MODES = ("starttls", "tls")
 MAX_RECIPIENTS = 20
+MAX_LABEL = 60
 
 _LABEL = r"[A-Za-z0-9][A-Za-z0-9-]{0,62}"
 _HOST = re.compile(rf"(?=.{{1,253}}$){_LABEL}(\.{_LABEL})*")
@@ -20,7 +21,7 @@ _ADDRESS = re.compile(r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]{1,64}@[A-Za-z0-9-]+(\.[A
 
 @dataclass(frozen=True)
 class SmtpSettings:
-    """Where mails go. Nothing here is secret."""
+    """Where mails go and what they say. Nothing here is secret."""
 
     host: str
     port: int
@@ -28,6 +29,8 @@ class SmtpSettings:
     user: str
     sender: str
     recipients: tuple[str, ...]
+    label: str = ""  # what the mails call this tenant; empty: the name of the computer
+    names: bool = True  # whether mails name mailboxes and sites
 
     @property
     def connection(self) -> str:
@@ -62,9 +65,13 @@ def parse_settings(form: Mapping[str, str]) -> tuple[SmtpSettings | None, list[s
         )
     elif len(recipients) > MAX_RECIPIENTS:
         problems.append(f"Recipients: at most {MAX_RECIPIENTS} addresses.")
+    label = form.get("label", "").strip()
+    if len(label) > MAX_LABEL or not label.isprintable():
+        problems.append(f"Tenant label: at most {MAX_LABEL} characters, without line breaks.")
     if problems:
         return None, problems
-    return SmtpSettings(host, int(port), tls, user, sender, recipients), []
+    names = bool(form.get("names"))
+    return SmtpSettings(host, int(port), tls, user, sender, recipients, label, names), []
 
 
 def _is_host(text: str) -> bool:
@@ -93,6 +100,7 @@ class MailStore:
         form = {name: str(value) for name, value in data.items() if name != "recipients"}
         recipients = data.get("recipients")
         form["recipients"] = " ".join(map(str, recipients)) if isinstance(recipients, list) else ""
+        form["names"] = "yes" if data.get("names", True) else ""  # older files do not have it
         settings, problems = parse_settings(form)
         if settings is None:
             raise ValueError(f"{self._settings} is damaged: {problems[0]}")

@@ -1,16 +1,23 @@
-"""Which problems are worth a mail. They never name subjects, files, folders or IDs."""
+"""Which problems are worth a mail. They never name subjects, files, folders or IDs.
+
+They do name mailboxes and sites; ``without_names`` replaces these with numbers.
+"""
 
 import logging
 import shutil
 import sqlite3
+from collections import Counter
 from collections.abc import Container, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
 
+from onpremvault.causes import CONNECTION as CONNECTION_CAUSES
+from onpremvault.causes import PERMISSION as MISSING_PERMISSION
+from onpremvault.causes import cause_text
 from onpremvault.config import ConfigError, load_max_age, load_storage_config, state_folder
 from onpremvault.graph.auth import AuthError, load_certificate
-from onpremvault.history.reader import FINISHED, Attempt, History
+from onpremvault.history.reader import FINISHED, Attempt, History, SignIn
 from onpremvault.storage import ArchiveError
 from onpremvault.storage.guard import check_identity, check_mount, size_text
 
@@ -21,8 +28,9 @@ EXPIRY_WARNING = timedelta(days=30)
 ENOUGH_AGAIN = 1.1
 
 # The beginnings of the keys. A key stands for one problem, for as long as it exists.
-FAILED, ERRORS, OVERDUE, SPACE, CERTIFICATE, HISTORY = (
+FAILED, ERRORS, OVERDUE, SPACE, CERTIFICATE, HISTORY, CONNECTION, PERMISSION = (
     *("failed", "errors", "overdue", "space", "certificate", "history"),
+    *("connection", "permission"),
 )
 
 
@@ -51,7 +59,7 @@ def find_problems(
         _check_history(found, History(state_folder(env)), now, max_age, watching_since)
     except sqlite3.Error as error:
         log.error("the history of backups cannot be read: %s", error)
-        found.unknown |= {FAILED, ERRORS, OVERDUE}
+        found.unknown |= {FAILED, ERRORS, OVERDUE, CONNECTION, PERMISSION}
         found.problems[HISTORY] = (
             "The history of backups cannot be read, so failed backups are not noticed."
         )
@@ -66,8 +74,9 @@ def _check_history(
     attempts = history.attempts(limit=200)
     # Somebody stopped it, or it did not start because of another one: no problem.
     ended = [a for a in attempts if a.outcome not in ("running", "stopped", "busy")]
-    if ended and ended[0].outcome not in FINISHED:
-        found.problems[FAILED] = _failure(ended[0])
+    failed = ended[0] if ended and ended[0].outcome not in FINISHED else None
+    if not _check_sign_in(found, history.sign_in(), failed) and failed:
+        found.problems[FAILED] = _failure(failed)
     if finished := next((a for a in ended if a.outcome in FINISHED), None):
         _check_errors(found, history, finished)
 
@@ -86,18 +95,46 @@ def _check_history(
             found.problems[OVERDUE] = f"There was no successful backup for more than {hours} hours."
 
 
+def _check_sign_in(found: Findings, last: SignIn | None, failed: Attempt | None) -> bool:
+    """Look at the connection; return whether this also covers the failed backup.
+
+    A regular check and a backup find the same problem, and that is one mail, not two. After a
+    failed backup it is solved by the next one that works: a sign-in alone is not a backup.
+    """
+    cause = last.cause if last else None
+    if cause in CONNECTION_CAUSES:
+        found.unknown.add(PERMISSION)  # nobody can tell without signing in
+    for key, causes in ((CONNECTION, CONNECTION_CAUSES), (PERMISSION, {MISSING_PERMISSION})):
+        if failed and failed.cause in causes:
+            found.problems[key] = _failure(failed)
+        elif last and cause in causes:
+            effect = "Backups cannot run" if key == CONNECTION else "Backups are not complete"
+            found.problems[key] = (
+                f"{_sentence(cause)} (checked {_time(last.time)}). {effect} until this is solved."
+            )
+    return failed is not None and failed.cause in CONNECTION_CAUSES | {MISSING_PERMISSION}
+
+
+def _sentence(cause: str | None) -> str:
+    text = cause_text(cause)
+    return text[0].upper() + text[1:]
+
+
 def _failure(attempt: Attempt) -> str:
     # Without the message of the attempt: it can contain paths and IDs.
     if attempt.outcome == "interrupted":
         return f"The backup of {_time(attempt.started)} was interrupted before its end."
     code = "" if attempt.exit_code is None else f" (exit code {attempt.exit_code})"
-    return f"The backup of {_time(attempt.started)} failed{code}."
+    reason = f": {cause_text(attempt.cause)}" if attempt.cause else ""
+    return f"The backup of {_time(attempt.started)} failed{code}{reason}."
 
 
 def _check_errors(found: Findings, history: History, attempt: Attempt) -> None:
-    named = False
+    # A missing permission makes every mailbox incomplete; it is one problem with its own mail.
+    permission = attempt.cause == MISSING_PERMISSION
+    named = permission
     for part in history.parts(attempt.id):
-        if part.errors or not part.complete:
+        if part.errors or not (part.complete or permission):
             named = True
             what = f"{part.errors} errors" if part.errors else "not complete"
             found.problems[f"{ERRORS}:{part.kind}:{part.key}"] = (
@@ -106,7 +143,7 @@ def _check_errors(found: Findings, history: History, attempt: Attempt) -> None:
     if attempt.outcome == "problem" and not named:
         found.problems[ERRORS] = (
             f"The backup of {_time(attempt.started)} ended with a problem, for example a missing "
-            "permission or mailbox."
+            "mailbox."
         )
 
 
@@ -144,6 +181,26 @@ def _check_certificate(found: Findings, env: Mapping[str, str], now: datetime) -
             f"The certificate for Microsoft 365 {verb} on {expires.date()}. "
             "Without a valid one there are no backups."
         )
+
+
+def without_names(problems: Mapping[str, str]) -> list[str]:
+    """Return the texts with numbers instead of the names of mailboxes and sites.
+
+    Built from the keys only, so a text with a name from before the setting cannot slip through.
+    """
+    parts = Counter(tuple(key.split(":")[:2]) for key in problems if ":" in key)
+    lines = [text for key, text in problems.items() if ":" not in key]
+    for (problem, kind), count in parts.items():
+        what = f"{count} {kind if count == 1 else PLURALS.get(kind, kind)}"
+        lines.append(f"{what}: {_NAMELESS.get(problem, 'a problem')}.")
+    return lines
+
+
+PLURALS = {"mailbox": "mailboxes", "site": "sites"}
+_NAMELESS = {
+    ERRORS: "errors in the last backup, or not complete",
+    OVERDUE: "no successful backup for too long",
+}
 
 
 def _time(when: datetime | None) -> str:
