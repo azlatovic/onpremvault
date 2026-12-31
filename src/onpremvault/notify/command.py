@@ -7,8 +7,8 @@ from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 
 from onpremvault.config import ConfigError, state_folder
-from onpremvault.notify.problems import find_problems
-from onpremvault.notify.settings import MailStore
+from onpremvault.notify.problems import find_problems, without_names
+from onpremvault.notify.settings import MailStore, SmtpSettings
 from onpremvault.notify.smtp import MailError, send
 from onpremvault.notify.state import load_state, only_one, save_state
 
@@ -57,7 +57,9 @@ def _notify(env: Mapping[str, str], now: datetime) -> int:
         print(f"Nothing new. Open problems: {len(state.sent)}.")
         return 0
     try:
-        warning = send(settings, store.password(settings), *_mail(new, solved, len(state.sent)))
+        warning = send(
+            settings, store.password(settings), *_mail(settings, new, solved, len(state.sent))
+        )
     except MailError as error:
         state.error = str(error)
         save_state(folder, state)
@@ -72,22 +74,30 @@ def _notify(env: Mapping[str, str], now: datetime) -> int:
     return 0
 
 
-def _mail(new: Mapping[str, str], solved: Mapping[str, str], known: int) -> tuple[str, str]:
+def sender_name(settings: SmtpSettings) -> str:
+    """Return what the mails call this installation."""
+    return settings.label or socket.gethostname()
+
+
+def _mail(
+    settings: SmtpSettings, new: Mapping[str, str], solved: Mapping[str, str], known: int
+) -> tuple[str, str]:
     """Return subject and text."""
-    host = socket.gethostname()
+    name = sender_name(settings)
     counts = []
     if new:
         counts.append(f"{len(new)} new problem{'s' if len(new) > 1 else ''}")
     if solved:
         counts.append(f"{len(solved)} solved")
-    lines = [f"OnPremVault on {host}", ""]
+    lines = [f"OnPremVault: {name}", ""]
     for title, texts in (("New problems:", new), ("Solved:", solved)):
         if texts:
-            lines += [title, *(f"- {text}" for text in list(texts.values())[:MAX_LINES])]
-            if len(texts) > MAX_LINES:
-                lines.append(f"- and {len(texts) - MAX_LINES} more")
+            shown = list(texts.values()) if settings.names else without_names(texts)
+            lines += [title, *(f"- {text}" for text in shown[:MAX_LINES])]
+            if len(shown) > MAX_LINES:
+                lines.append(f"- and {len(shown) - MAX_LINES} more")
             lines.append("")
     if still := known - len(solved):
         lines += [f"Reported earlier and still open: {still}", ""]
     lines.append("Details are on the status page. You get one mail per problem, not one per run.")
-    return f"[OnPremVault] {host}: {', '.join(counts)}", "\n".join(lines) + "\n"
+    return f"[OnPremVault] {name}: {', '.join(counts)}", "\n".join(lines) + "\n"

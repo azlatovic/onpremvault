@@ -132,9 +132,22 @@ the page never writes to the archive.
 **Accept (on a test server):** dry run, installation, first backup, test mail, one provoked failure
 with exactly one mail, upgrade by running the installer again, restart of the host.
 
-**Open, before the first real customer:** `pip` installs the dependencies from version ranges. Use a
-locked requirements file with hashes instead, so that every installation gets the same, checked
-packages.
+The packages of an installation are locked with hashes since M7a.
+
+## M7 — Separate admin and workers, several tenants
+
+Four parts, each accepted on the test server before the next one.
+
+- **M7a, groundwork:** `requirements.lock` with versions and hashes, written by
+  `tools/lock_requirements.py`; the kind of problem for every failed backup; a regular check of
+  sign-in and permissions; mails that say what kind of problem it is, with a label for the tenant and
+  optionally without the names of mailboxes and sites
+- **M7b:** an API of the worker (ADR 0002), which the admin uses for everything it shows and does
+- **M7c:** the installer creates admin and worker in two containers, and splits an existing one
+- **M7d:** adding tenants: lookup of the tenant ID, a PowerShell script per tenant, settings per tenant
+
+**Accept M7a:** the upgrade keeps everything; a wrong client ID causes exactly one mail, which says that
+the sign-in failed, and one when it is solved.
 
 ## M6 — Running it
 

@@ -7,6 +7,12 @@
 {% endblock %}
 {% block main %}
 {% if notice %}<section class="notice" role="status">{{ notice }}</section>{% endif %}
+{% if sign_in and sign_in.cause in connection_causes %}
+<section class="critical">
+<span class="status critical">No backup can run: {{ sign_in.cause|cause }}</span>
+<span class="muted">(checked {{ sign_in.time|time }})</span>
+</section>
+{% endif %}
 {% if overdue %}
 <section class="critical">
 <span class="status critical">{% if last_success %}No backup without problems since {{ last_success|time }}{% else %}No backup has ended without problems yet{% endif %}</span>

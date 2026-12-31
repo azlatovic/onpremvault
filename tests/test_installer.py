@@ -474,6 +474,9 @@ def test_units() -> None:
     for path in UNITS.glob("*.service"):
         text = path.read_text()
         assert "User=opv\n" in text and "ProtectSystem=strict\n" in text, path.name
-        assert ("/data" in text) == (path.name != "opv-notify.service")
+        assert ("/data" in text) == (path.name not in ("opv-notify.service", "opv-check.service"))
     timers = {path.stem for path in UNITS.glob("*.timer")}
-    assert timers == {"opv-backup", "opv-gc", "opv-notify"}
+    assert timers == {"opv-backup", "opv-check", "opv-gc", "opv-notify"}
+    enabled = (DEPLOY / "setup.sh").read_text().rpartition("systemctl enable")[2]
+    assert all(f"{timer}.timer" in enabled for timer in timers)
+    assert "/opv check --connection\n" in (UNITS / "opv-check.service").read_text()

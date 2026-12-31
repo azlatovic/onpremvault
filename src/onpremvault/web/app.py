@@ -2,7 +2,6 @@
 
 import logging
 import secrets
-import socket
 import sqlite3
 import threading
 from collections.abc import Callable, Mapping
@@ -22,7 +21,9 @@ from starlette.staticfiles import StaticFiles
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from onpremvault import __version__
+from onpremvault.causes import CONNECTION, cause_text
 from onpremvault.history import Attempt, History
+from onpremvault.notify.command import sender_name
 from onpremvault.notify.settings import MailStore, SmtpSettings, parse_settings
 from onpremvault.notify.smtp import MailError, send
 from onpremvault.notify.state import load_state
@@ -226,6 +227,7 @@ class _Pages:
             "duration": _duration_text,
             "size": size_text,
             "number": number_text,
+            "cause": cause_text,
         }
 
     # --- pages
@@ -249,6 +251,8 @@ class _Pages:
             last=attempts[0] if attempts else None,
             failed=failed,
             last_success=success,
+            sign_in=self._history.sign_in(),
+            connection_causes=CONNECTION,
             overdue=reference is not None and now - reference > self._max_age,
             max_age_hours=self._max_age // timedelta(hours=1),
             notice=NOTICES.get(request.query_params.get("notice", "")),
@@ -320,6 +324,7 @@ class _Pages:
         return self._page(
             request,
             "system.html",
+            sign_in=self._history.sign_in(),
             values=sample.values,
             times=sample.times,
             certificate_days=(expires - now).days if expires else None,
@@ -413,8 +418,8 @@ class _Pages:
         try:
             saved = self._mail.load()
         except (OSError, ValueError) as error:
-            return self._settings_page(request, {}, problems=[str(error)])
-        form = _form_of(saved) if saved else {}
+            return self._settings_page(request, {"names": "yes"}, problems=[str(error)])
+        form = _form_of(saved) if saved else {"names": "yes"}
         return self._settings_page(
             request, form, notice=NOTICES.get(request.query_params.get("notice", ""), "")
         )
@@ -434,7 +439,7 @@ class _Pages:
             has_password = saved is not None and self._mail.password(saved) is not None
         except (OSError, ValueError):
             saved, has_password = None, False
-        names = ("host", "port", "tls", "user", "sender", "recipients")
+        names = ("host", "port", "tls", "user", "sender", "recipients", "label", "names")
         return self._page(
             request,
             "settings.html",
@@ -479,7 +484,7 @@ class _Pages:
         if await self._form(request) is None:
             return self._refused(request)
         saved, problem, warning = await run_in_threadpool(self._send_test)
-        form = _form_of(saved) if saved else {}
+        form = _form_of(saved) if saved else {"names": "yes"}
         if problem:
             text = f"The test mail was not sent: {problem}."
         else:
@@ -497,7 +502,7 @@ class _Pages:
             if not self._sending.acquire(blocking=False):
                 return saved, "another one is being sent", ""
             try:
-                name = socket.gethostname()
+                name = sender_name(saved)
                 text = "This is a test. Mails about problems with backups will arrive here.\n"
                 password = self._mail.password(saved)
                 warning = send(saved, password, f"[OnPremVault] {name}: test mail", text)
@@ -594,6 +599,8 @@ def _form_of(settings: SmtpSettings) -> dict[str, str]:
         "user": settings.user,
         "sender": settings.sender,
         "recipients": "\n".join(settings.recipients),
+        "label": settings.label,
+        "names": "yes" if settings.names else "",
     }
 
 

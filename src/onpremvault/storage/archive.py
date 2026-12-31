@@ -10,7 +10,14 @@ from pathlib import Path
 from typing import Literal, Self
 
 from onpremvault.storage.disk import Disk
-from onpremvault.storage.errors import ArchiveError, DamagedFile, describe_error
+from onpremvault.storage.errors import (
+    ArchiveError,
+    DamagedFile,
+    DiskFull,
+    DiskMissing,
+    WrongArchive,
+    describe_error,
+)
 from onpremvault.storage.format import (
     MANIFEST,
     RunInfo,
@@ -108,7 +115,7 @@ class Archive:
         and ``mail``, the settings of the mail server, too.
         """
         if not data.is_dir():
-            raise ArchiveError(f"the data folder {data} does not exist. Is the disk mounted?")
+            raise DiskMissing(f"the data folder {data} does not exist. Is the disk mounted?")
         check_format(data)
         return cls(
             data,
@@ -166,7 +173,7 @@ class Archive:
 
     def _check_space(self) -> None:
         if problem := space_problem(self._disk, self._data, self._guard):
-            raise ArchiveError(problem)
+            raise DiskFull(problem)
 
     def _check_archive(self, *, tenant: bool) -> None:
         """Refuse any other archive; with ``tenant`` also one of another tenant."""
@@ -174,7 +181,7 @@ class Archive:
         check_identity(self._data, self._guard)
         problem = tenant_problem(self._data, read_marker(self._data) or {}, self._guard.tenant_id)
         if problem and tenant:
-            raise ArchiveError(problem)
+            raise WrongArchive(problem)
         if problem:
             self._warn(problem)
 

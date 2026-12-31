@@ -356,6 +356,38 @@ def test_file_from_before_a_column(setup: Setup, state: Path) -> None:
     assert [(part.items, part.unhashed) for part in history.parts(2)] == [(1, 0)] * 2
 
 
+# What the version before M7 writes; it must still work after a rollback.
+OLD_WRITES = """
+INSERT INTO attempts (started, trigger, pid, process)
+    VALUES ('2099-01-01T00:00:00+00:00', 'x', 1, 'y');
+UPDATE attempts SET finished = '2099-01-01T00:01:00+00:00', exit_code = 0, outcome = 'ok',
+    message = '' WHERE trigger = 'x';
+INSERT INTO messages VALUES (1, 'note', 'old');
+INSERT INTO samples VALUES ('2099-01-01T00:00:00+00:00', 'backup', 5, 5, 'd', NULL, NULL);
+"""
+
+
+def test_file_works_with_the_version_before_and_after(setup: Setup, state: Path) -> None:
+    assert main(["backup"]) == 0
+    with sqlite3.connect(state / "history.sqlite") as db:
+        assert db.execute("PRAGMA user_version").fetchone() == (1,)
+        db.executescript(OLD_WRITES)
+    history = History(state)
+    assert (last(state).trigger, last(state).cause, history.system().values["free"]) == (
+        "x",
+        None,
+        5,
+    )
+
+    with sqlite3.connect(state / "history.sqlite") as db:  # a file of that version
+        db.execute("ALTER TABLE attempts DROP COLUMN cause")
+        db.execute("DROP TABLE sign_ins")
+    assert last(state).cause is None and history.sign_in() is None
+    assert main(["backup"]) == 0
+    sign_in = history.sign_in()
+    assert sign_in and sign_in.cause is None
+
+
 # --- the system
 
 
@@ -428,7 +460,12 @@ class Past:
                     {part: (part.key, ScopeSummary(1, 5), errors[part.key]) for part in parts},
                     {"mailbox"} if options.get("skipped") else set(),
                 )
-        recorder.finish(0, outcome)
+        recorder.finish(0, outcome, cause=options.get("cause"))
+        recorder.close()
+
+    def sign_in(self, cause: str | None) -> None:
+        recorder = Recorder(self.state, clock=lambda: self.now)
+        recorder.sign_in("check", cause)
         recorder.close()
 
     def levels(self, **later: float) -> dict[str, tuple[str, str]]:

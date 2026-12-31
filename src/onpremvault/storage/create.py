@@ -10,7 +10,7 @@ from typing import Any
 
 from onpremvault import __version__
 from onpremvault.storage.disk import Disk
-from onpremvault.storage.errors import ArchiveError, DamagedFile
+from onpremvault.storage.errors import ArchiveError, DamagedFile, DiskMissing
 from onpremvault.storage.format import (
     FORMAT,
     RUN_FILE,
@@ -55,7 +55,7 @@ def create_archive(
     disk = disk or Disk()
     tenant_id = guard.tenant_id
     if not data.is_dir():
-        raise ArchiveError(f"the data folder {data} does not exist. Is the disk mounted?")
+        raise DiskMissing(f"the data folder {data} does not exist. Is the disk mounted?")
     check_mount(data, guard)
     check_format(data)
     _check_folder(data, tenant_id, existing)

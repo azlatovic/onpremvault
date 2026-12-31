@@ -1,0 +1,7 @@
+[Unit]
+Description=OnPremVault check of sign-in and permissions
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'set -a; . "@REPO@/.env"; . "%h/.config/onpremvault/schedule.env"; set +a; exec "@APP@/.venv/bin/opv" check --connection'
+TimeoutStartSec=15min

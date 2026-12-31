@@ -3,9 +3,12 @@
 import base64
 import binascii
 import json
+import logging
 import threading
+import time
+from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -21,10 +24,17 @@ USER_AGENT = f"OnPremVault/{__version__}"
 AUTHORITY = "https://login.microsoftonline.com"
 SCOPES = ["https://graph.microsoft.com/.default"]
 SIGN_IN_TIMEOUT = (10.0, 60.0)
+PAUSES = (10, 30, 60)
+
+log = logging.getLogger(__name__)
 
 
 class AuthError(Exception):
     """Sign-in is impossible: unusable certificate or key, or refused by Entra ID."""
+
+
+class CertificateProblem(AuthError):
+    """The certificate or its private key is missing, damaged or expired."""
 
 
 class SignInUnavailable(AuthError):
@@ -62,7 +72,7 @@ def load_certificate(path: Path) -> Certificate:
         pem = path.read_text(encoding="utf-8")
         cert = x509.load_pem_x509_certificate(pem.encode())
     except (OSError, ValueError) as error:
-        raise AuthError(f"Cannot read a PEM certificate from {path}") from error
+        raise CertificateProblem(f"Cannot read a PEM certificate from {path}") from error
     return Certificate(
         pem=pem,
         thumbprint=cert.fingerprint(hashes.SHA256()).hex().upper(),
@@ -77,10 +87,11 @@ class CertificateTokenSource:
         self, tenant_id: str, client_id: str, certificate: Certificate, key_file: Path
     ) -> None:
         self._lock = threading.Lock()
+        self._expires = certificate.expires
         try:
             private_key = key_file.read_text(encoding="utf-8")
         except (OSError, ValueError) as error:
-            raise AuthError(f"Cannot read the private key {key_file}") from error
+            raise CertificateProblem(f"Cannot read the private key {key_file}") from error
         try:
             self._app = msal.ConfidentialClientApplication(
                 client_id,
@@ -110,9 +121,10 @@ class CertificateTokenSource:
             raise SignInUnavailable(f"Cannot reach {AUTHORITY}: {type(error).__name__}") from error
         token = result.get("access_token")
         if not token:
-            raise AuthError(
-                f"Sign-in failed: {result.get('error')}: {result.get('error_description')}"
-            )
+            text = f"Sign-in failed: {result.get('error')}: {result.get('error_description')}"
+            # Entra ID says so only in its text.
+            expired = self._expires <= datetime.now(UTC)
+            raise CertificateProblem(text) if expired else AuthError(text)
         return token
 
     def discard_token(self) -> None:
@@ -132,6 +144,20 @@ class _SignInSession(requests.Session):
     def request(self, *args: Any, **kwargs: Any) -> requests.Response:  # noqa: ANN401
         kwargs.setdefault("timeout", SIGN_IN_TIMEOUT)
         return super().request(*args, **kwargs)
+
+
+def with_patience[T](sign_in: Callable[[], T], sleep: Callable[[float], object] = time.sleep) -> T:
+    """Sign in, and try again after a while if Entra ID cannot be reached.
+
+    A short interruption at night should not cost a whole backup, or cause a mail.
+    """
+    for pause in PAUSES:
+        try:
+            return sign_in()
+        except SignInUnavailable as error:
+            log.warning("%s; trying again in %d s", error, pause)
+            sleep(pause)
+    return sign_in()
 
 
 def token_roles(token: str) -> frozenset[str]:

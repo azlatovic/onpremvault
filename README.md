@@ -81,6 +81,10 @@ ruff format --check
 pytest
 ```
 
+Installations and CI use exactly the packages in `requirements.lock`, each checked with its hash. After
+changing the dependencies in `pyproject.toml`, or to get newer versions, write it again with
+`python tools/lock_requirements.py`, read the difference and commit it.
+
 Local settings for a test tenant go in `.env`:
 
 ```bash
@@ -188,15 +192,24 @@ The mail server is set on the page "Settings", which can also send a test mail. 
 run every few minutes; the schedules below do that. It sends **one mail per problem**, not one per
 run, and another one when it is solved:
 
+- signing in to Microsoft 365 is not possible, or a permission is missing
 - the last backup failed or was interrupted, or a mailbox or site had errors
 - a mailbox or site has no successful backup for `OPV_STATUS_MAX_AGE_HOURS`
 - less than `OPV_FREE_WARN` is free on the data disk
 - the certificate expires within 30 days
 
-Mails name mailboxes and sites, but no subjects, files or folders. The connection is always encrypted
-and the certificate of the mail server is checked. The password is stored in `OPV_SECRETS_DIR` and never
-shown; the other values are copied to `.system/config/smtp.json` by the next backup. Microsoft is phasing
-out passwords for sending through Microsoft 365, so another mail server is the better choice; it also
+A mail says what kind of problem it is, such as "the sign-in to Microsoft 365 failed" or "the disk of
+the archive is missing". It names mailboxes and sites, unless that is turned off in the settings, but
+never subjects, files, folders or IDs. The settings also have a label for the tenant, which appears in
+the subject; without one, it is the name of the server.
+
+`opv check --connection` checks only the sign-in and the permissions, not the disk. The schedules run
+it every 6 hours, so that a problem is known before the next backup. If Microsoft 365 cannot be
+reached, it and `opv backup` try again for almost two minutes before they give up.
+
+The connection to the mail server is always encrypted and its certificate is checked. The password is
+stored in `OPV_SECRETS_DIR` and never shown; server, user, sender and recipients are copied to
+`.system/config/smtp.json` by the next backup. Microsoft is phasing out passwords for sending through Microsoft 365, so another mail server is the better choice; it also
 works when Microsoft 365 does not. Nobody gets a mail if this whole server is down.
 
 ### Scheduled backups
@@ -209,6 +222,7 @@ deploy/systemd-user/install.sh          # install or update from main; or give a
 systemctl --user enable --now opv-backup.timer     # hourly
 systemctl --user enable --now opv-web.service      # the status page
 systemctl --user enable --now opv-notify.timer     # mails about problems
+systemctl --user enable --now opv-check.timer      # sign-in and permissions, every 6 hours
 sudo loginctl enable-linger "$USER"                # also run while nobody is logged in
 systemctl --user stop opv-backup.timer             # pause; "start" resumes
 ```

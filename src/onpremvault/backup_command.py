@@ -12,10 +12,12 @@ from dataclasses import asdict, dataclass
 from datetime import datetime
 
 from onpremvault.backup import ITEM_KINDS, KINDS, BackupResult, SiteResult, back_up
+from onpremvault.causes import PERMISSION, cause_of
 from onpremvault.commands import show_progress
 from onpremvault.config import (
     ConfigError,
     ConnectionConfig,
+    MissingPermission,
     load_connection_config,
     load_mailbox_config,
     load_site_config,
@@ -28,9 +30,10 @@ from onpremvault.graph.auth import (
     TokenSource,
     load_certificate,
     token_roles,
+    with_patience,
 )
 from onpremvault.graph.client import GraphClient, GraphError
-from onpremvault.graph.permissions import check_permissions
+from onpremvault.graph.permissions import PermissionReport, check_permissions
 from onpremvault.history import Recorder, reason
 from onpremvault.notify.settings import MailStore
 from onpremvault.processes import Terminated, terminate_like_interrupt
@@ -62,10 +65,10 @@ def run_backup(env: Mapping[str, str], trigger: str = "manual") -> int:
             recorder.begin(trigger)
             end = _back_up(env, recorder)
     except Exception as error:
-        end = _End(EXIT_FAILED, "failed", describe_unexpected(error))
+        end = _End(EXIT_FAILED, "failed", describe_unexpected(error), cause_of(error))
         raise
     finally:
-        recorder.finish(end.code, end.outcome, end.message)
+        recorder.finish(end.code, end.outcome, end.message, end.cause)
         if end.archive and end.run_id:
             _save_history(recorder, end.archive, end.run_id)
         recorder.close()
@@ -79,6 +82,7 @@ class _End:
     code: int
     outcome: str
     message: str = ""
+    cause: str | None = None
     archive: Archive | None = None
     run_id: str = ""
 
@@ -102,9 +106,7 @@ def _back_up(env: Mapping[str, str], recorder: Recorder) -> _End:
         )
         recorder.sample("backup", disk=archive.check_and_log())
         recorder.sample("backup", certificate_expires=_expiry(connection))
-        tokens = sign_in(connection)
-        report = check_permissions(connection.features, token_roles(tokens.get_token()))
-        recorder.sample("backup", permissions=report)
+        tokens, report = _sign_in(connection, recorder)
         recorder.coverage(
             mailboxes="off" if mailboxes is None else "skipped",
             sites="off" if sites is None else "skipped",
@@ -118,7 +120,8 @@ def _back_up(env: Mapping[str, str], recorder: Recorder) -> _End:
                 f"{FEATURES['users'].permission}"
             )
             if SHAREPOINT not in granted:
-                raise ConfigError(problem)
+                missing = FEATURES["users"] in report.missing
+                raise MissingPermission(problem) if missing else ConfigError(problem)
             print(f"WARNING: mailboxes are skipped: {problem}")
             recorder.message("warning", f"mailboxes are skipped: {problem}")
         wanted = {*KINDS, SHAREPOINT}
@@ -132,7 +135,8 @@ def _back_up(env: Mapping[str, str], recorder: Recorder) -> _End:
         if SHAREPOINT not in granted:
             sites = None
         if not mailboxes and not sites:
-            raise ConfigError("nothing to back up: check OPV_FEATURES and run 'opv check'")
+            problem = "nothing to back up: check OPV_FEATURES and run 'opv check'"
+            raise MissingPermission(problem) if skipped else ConfigError(problem)
         started = True
         with archive:
             incomplete = {"mailbox" for feature in skipped if feature.name in KINDS}
@@ -146,7 +150,8 @@ def _back_up(env: Mapping[str, str], recorder: Recorder) -> _End:
             print("The backup stopped. The next backup continues from here.", file=sys.stderr)
         outcome = "busy" if isinstance(error, ArchiveLocked) else "failed"
         text = reason(error) if isinstance(error, GraphError) else describe_error(error)
-        return _End(EXIT_FAILED, outcome, "; ".join(text.splitlines()))
+        cause = None if outcome == "busy" else cause_of(error)
+        return _End(EXIT_FAILED, outcome, "; ".join(text.splitlines()), cause)
     except KeyboardInterrupt as error:
         print("Interrupted. The next run continues from here.", file=sys.stderr)
         by = "SIGTERM" if isinstance(error, Terminated) else "Ctrl+C"
@@ -158,7 +163,9 @@ def _back_up(env: Mapping[str, str], recorder: Recorder) -> _End:
     problems += ["mailboxes skipped"] if no_users else []
     problems += ["the work after the run failed"] if result.run.problem else []
     if problems:
-        end = _End(EXIT_PROBLEM, "problem", ", ".join(problems))
+        lacks_users = no_users and FEATURES["users"] in report.missing
+        cause = PERMISSION if skipped or lacks_users else None
+        end = _End(EXIT_PROBLEM, "problem", ", ".join(problems), cause)
     else:
         end = _End(EXIT_OK, "ok")
     end.archive, end.run_id = archive, result.run.run_id
@@ -221,6 +228,25 @@ def _save_history(recorder: Recorder, archive: Archive, run_id: str) -> None:
     finally:
         with suppress(OSError):
             copy.unlink(missing_ok=True)
+
+
+def _sign_in(
+    connection: ConnectionConfig, recorder: Recorder
+) -> tuple[TokenSource, PermissionReport]:
+    """Sign in, trying again if Microsoft 365 cannot be reached, and record how it went."""
+
+    def attempt() -> tuple[TokenSource, PermissionReport]:
+        tokens = sign_in(connection)
+        return tokens, check_permissions(connection.features, token_roles(tokens.get_token()))
+
+    try:
+        tokens, report = with_patience(attempt)
+    except AuthError as error:
+        recorder.sign_in("backup", cause_of(error))
+        raise
+    recorder.sign_in("backup", PERMISSION if report.missing else None)
+    recorder.sample("backup", permissions=report)
+    return tokens, report
 
 
 def sign_in(config: ConnectionConfig) -> TokenSource:
