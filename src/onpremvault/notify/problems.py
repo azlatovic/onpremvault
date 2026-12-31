@@ -205,7 +205,7 @@ def without_names(problems: Mapping[str, str]) -> list[str]:
     return lines
 
 
-PLURALS = {"mailbox": "mailboxes", "site": "sites"}
+PLURALS = {"mailbox": "mailboxes", "site": "sites", "onedrive": "onedrives"}
 _NAMELESS = {
     ERRORS: "errors in the last backup, or not complete",
     OVERDUE: "no successful backup for too long",

@@ -11,8 +11,9 @@ SCHEMA_VERSION = 1
 #           outcome: NULL while running, ok, problem, failed, busy (another one was running)
 #                    or stopped
 #           cause: the kind of problem, see causes.py; NULL if there was none
-#           mailboxes, sites: off, skipped, incomplete (some were not found) or complete
-# results   one mailbox or site in one attempt; the numbers of the archive are NULL until the end
+#           mailboxes, sites, onedrives: off, skipped, incomplete (some were not found) or complete
+# results   one mailbox, site or OneDrive in one attempt; numbers of the archive are NULL until
+#           the end
 # messages  what the run detail shows
 # sign_ins  every sign-in of 'opv backup' and 'opv check'; cause: NULL if everything was fine,
 #           "permission" if the sign-in worked but a permission is missing
@@ -49,14 +50,19 @@ CHANGES = (
         )
     ),
 )
-LATER_COLUMNS = (("results", "unhashed", "INTEGER"), ("attempts", "cause", "TEXT"))
+LATER_COLUMNS = (
+    ("results", "unhashed", "INTEGER"),
+    ("attempts", "cause", "TEXT"),
+    ("attempts", "onedrives", "TEXT"),
+)
 
 SCHEMA = f"""
 CREATE TABLE attempts (
     id INTEGER PRIMARY KEY, started TEXT NOT NULL, finished TEXT, trigger TEXT NOT NULL,
     pid INTEGER, process TEXT, exit_code INTEGER, outcome TEXT, message TEXT, run TEXT,
     mailboxes TEXT, sites TEXT, items INTEGER, size INTEGER,
-    added INTEGER, changed INTEGER, deleted INTEGER, errors INTEGER, cause TEXT);
+    added INTEGER, changed INTEGER, deleted INTEGER, errors INTEGER, cause TEXT,
+    onedrives TEXT);
 CREATE INDEX attempts_started ON attempts (started);
 CREATE INDEX attempts_run ON attempts (run);
 CREATE TABLE results (

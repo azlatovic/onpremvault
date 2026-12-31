@@ -136,7 +136,7 @@ def test_second_backup_at_the_same_time(setup: Setup, state: Path) -> None:
 
 
 def test_ctrl_c(setup: Setup, state: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    def interrupt(*args: object) -> None:
+    def interrupt(*args: object, **more: object) -> None:
         raise KeyboardInterrupt
 
     monkeypatch.setattr(_Backup, "run", interrupt)

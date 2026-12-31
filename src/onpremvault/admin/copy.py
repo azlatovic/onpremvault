@@ -29,7 +29,18 @@ LOCK_SECONDS = 10.0
 
 _ATTEMPT = (
     *("id", "started", "finished", "trigger", "exit_code", "outcome", "message", "run"),
-    *("mailboxes", "sites", "items", "size", "added", "changed", "deleted", "errors", "cause"),
+    *(
+        "mailboxes",
+        "sites",
+        "onedrives",
+        "items",
+        "size",
+        "added",
+        "changed",
+        "deleted",
+        "errors",
+        "cause",
+    ),
 )
 
 

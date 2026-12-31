@@ -187,12 +187,12 @@ class History:
             db.execute("BEGIN")  # one state for all queries
             identity = db.execute("SELECT id FROM identity").fetchone()
             rows = db.execute(
-                f"SELECT c.number, a.mailboxes, a.sites, {_ATTEMPT} FROM changes c"
+                f"SELECT c.number, a.mailboxes, a.sites, a.onedrives, {_ATTEMPT} FROM changes c"
                 " JOIN attempts a ON a.id = c.attempt WHERE c.number > ? ORDER BY c.number LIMIT ?",
                 (cursor.change, PORTION + 1),
             )
             attempts, count, more = [], 0, False
-            for number, mailboxes, sites, *row in rows:
+            for number, mailboxes, sites, onedrives, *row in rows:
                 if len(attempts) == PORTION or count > PORTION_PARTS:
                     more = True
                     break
@@ -212,6 +212,7 @@ class History:
                     "finished": _text(attempt.finished) if attempt.finished else None,
                     "mailboxes": mailboxes,
                     "sites": sites,
+                    "onedrives": onedrives,
                     "parts": [dict(zip(PART_FIELDS, part, strict=True)) for part in parts],
                     "messages": [list(message) for message in messages],
                 }
@@ -302,7 +303,10 @@ class History:
                     SELECT 'mailbox' AS kind, max(started) AS time FROM attempts
                         WHERE mailboxes IN ('off', 'complete')
                     UNION ALL
-                    SELECT 'site', max(started) FROM attempts WHERE sites IN ('off', 'complete'))
+                    SELECT 'site', max(started) FROM attempts WHERE sites IN ('off', 'complete')
+                    UNION ALL
+                    SELECT 'onedrive', max(started) FROM attempts
+                        WHERE onedrives IN ('off', 'complete'))
                 SELECT p.first, p.success, covered.time > p.last AS off, {_PART}, {_ATTEMPT}
                 FROM parts p JOIN covered ON covered.kind = p.kind
                 JOIN results r ON r.kind = p.kind AND r.key = p.key
@@ -361,8 +365,11 @@ class History:
             with closing(sqlite3.connect(uri, uri=True, timeout=5)) as db:
                 version = db.execute("PRAGMA user_version").fetchone()[0]
                 if version == SCHEMA_VERSION:
+                    missing: dict[str, list[str]] = {}
                     for table, name, _ in missing_columns(db):  # the next backup adds them
-                        columns = f"*, NULL AS {name}"
+                        missing.setdefault(table, []).append(f"NULL AS {name}")
+                    for table, names in missing.items():
+                        columns = ", ".join(["*", *names])
                         db.execute(
                             f"CREATE TEMP VIEW {table} AS SELECT {columns} FROM main.{table}"
                         )

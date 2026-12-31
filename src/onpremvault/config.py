@@ -146,6 +146,15 @@ class MailboxConfig:
 
 def load_mailbox_config(env: Mapping[str, str]) -> MailboxConfig:
     """Read the mailbox selection from ``env``, reporting all problems at once."""
+    return _load_users(env, "OPV_MAILBOXES", "OPV_MAILBOX_EXCLUDE")
+
+
+def load_onedrive_config(env: Mapping[str, str]) -> MailboxConfig:
+    """Read whose OneDrive to back up, by the same rules as for mailboxes."""
+    return _load_users(env, "OPV_ONEDRIVES", "OPV_ONEDRIVE_EXCLUDE")
+
+
+def _load_users(env: Mapping[str, str], chosen: str, except_for: str) -> MailboxConfig:
     problems: list[str] = []
 
     def check(name: str, values: tuple[str, ...]) -> None:
@@ -153,12 +162,12 @@ def load_mailbox_config(env: Mapping[str, str]) -> MailboxConfig:
         if wrong:
             problems.append(f"{name}: not an address or user ID: {', '.join(wrong)}")
 
-    wanted, excluded = _entries(env, "OPV_MAILBOXES"), _entries(env, "OPV_MAILBOX_EXCLUDE")
+    wanted, excluded = _entries(env, chosen), _entries(env, except_for)
     if not wanted:
-        problems.append("OPV_MAILBOXES is not set: use 'all' or a comma list of addresses")
+        problems.append(f"{chosen} is not set: use 'all' or a comma list of addresses")
     elif wanted != ("all",):
-        check("OPV_MAILBOXES", wanted)
-    check("OPV_MAILBOX_EXCLUDE", excluded)
+        check(chosen, wanted)
+    check(except_for, excluded)
 
     if problems:
         raise ConfigError("\n".join(problems))
