@@ -5,9 +5,11 @@ import re
 import shutil
 import stat
 import subprocess
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+from certs import write_certificate
 
 DEPLOY = Path(__file__).parents[1] / "deploy/proxmox"
 UNITS = DEPLOY / "units"
@@ -17,6 +19,13 @@ TEMPLATE = "debian-13-standard_13.1-2_amd64.tar.zst"
 
 # Every fake command writes its arguments to the log if it would change something.
 FAKES = {
+    "curl": """echo "curl $*" >>"$HOST/../asked"
+case $* in
+    *//login.microsoftonline.com/example.com/*)
+        base=https://login.microsoftonline.com id=99999999-8888-7777-6666-555555555555
+        printf '{"token_endpoint":"%s/%s/oauth2/v2.0/token"}' $base $id ;;
+    *) echo '{"error":"invalid_tenant","error_description":"Not found"}'; exit "${OFFLINE:-0}" ;;
+esac""",
     "id": "echo 0",
     "uname": "echo x86_64",
     "pveversion": "echo pve-manager/${PVE:-9.1.4}/abc",
@@ -72,12 +81,13 @@ case $1 in
             getent*) ;;
             "sed -n s/^OPV_WEB_ALLOW"*) cat "$dir/allow" ;;
             "sed -n s/^OPV_ARCHIVE_ID"*) echo "$(basename "$dir")-1" ;;
+            "sed -n s/^OPV_TENANT_ID"*) cat "$dir/tenant" ;;
             "sed -n s/^OnCalendar"*) cat "$dir/time" ;;
             "hostname -I") echo "192.0.2.7 2001:db8::1" ;;
             *OPV_WEB_PORT*) echo 8443 ;;
             hostname) echo onpremvault ;;
             *fingerprint*) echo "sha1 Fingerprint=AA:BB:CC" ;;
-            "cat "*cert.pem) echo "-----BEGIN CERTIFICATE-----" ;;
+            "cat "*cert.pem) cat "$dir/cert" 2>/dev/null || echo "-----BEGIN CERTIFICATE-----" ;;
             "test -s "*) [ -n "$KEYS" ] ;;
             "date +%Z") echo CET ;;
             *--version) echo "opv 1.0" ;;
@@ -91,6 +101,7 @@ case $1 in
                 while [ $# -gt 0 ]; do case $1 in
                     --role) [ -e "$dir/role" ] || [ -e "$dir/page" ] || echo "$2" >"$dir/role" ;;
                     --web-allow) echo "$2" >"$dir/allow" ;;
+                    --tenant-id) echo "$2" >"$dir/tenant" ;;
                     --backup-time) echo "$2" >"$dir/time" ;;
                 esac; shift; done ;;
             *"split.sh give"*) echo "exec $*" >>"$LOG"; echo off >"$dir/page" ;;
@@ -100,6 +111,7 @@ case $1 in
             *"split.sh done"*) echo "exec $*" >>"$LOG"
                 if [ -e "$dir/page" ]; then rm "$dir/page"; echo worker >"$dir/role"
                 else echo admin >"$dir/role"; fi ;;
+            *script-link*) echo "/script/LINK-$(sed 's/.* //' <<<"$*")" ;;
             *"opv pair"*) echo "exec pair" >>"$LOG"
                 from=$(sed -n 's/^pull pull \\([0-9]*\\) .*/\\1/p' "$LOG" | tail -n 1)
                 echo "x  archive $from-1  OK" >>"$dir/workers" ;;
@@ -168,8 +180,8 @@ class Host:
         (self.data / "store").mkdir()
 
 
-ANSWERS = f"{ID}\n{ID}\n\n\n\ny\n"
-GIVEN = f"{ID}\n{ID}\n\n\n"  # the answers if the networks of the page are known
+ANSWERS = f"\n{ID}\n{ID}\n\n\n\ny\n"
+GIVEN = f"\n{ID}\n{ID}\n\n\n"  # the answers if the networks of the page are known
 
 
 @pytest.fixture
@@ -568,6 +580,103 @@ def test_lost_admin_is_replaced(host: Host) -> None:
     text, log = host.run(answers="\ny\n")
     assert any(line.startswith("create 100 ") for line in log) and "exec pair" in log
     assert list(setups(log)) == ["100", "101"]
+
+
+# --- another tenant
+
+FOUND = "99999999-8888-7777-6666-555555555555"
+
+
+def test_new_tenant(host: Host) -> None:
+    host.install()
+    answers = "example.com\n\n\n\n\n\ny\n"  # folder, tenant, no app yet, mailboxes, sites
+    text, log = host.run("--new", answers=answers)
+    folder = host.data.parent / "example"
+    assert folder.is_dir()
+    created = [line for line in log if line.startswith("create")]
+    assert len(created) == 1 and "--hostname opv-example " in created[0]
+    assert f"--mp0 {folder},mp=/data" in created[0]
+    assert f"--tenant-id {FOUND} --client-id  --mailboxes all" in setups(log)["102"]
+    asked = (host.log.parent / "asked").read_text().splitlines()
+    assert len(asked) == 1 and "login.microsoftonline.com/example.com/v2.0" in asked[0]
+    assert "https://192.0.2.7:8443/script/LINK-" in text and "one hour" in text
+    assert "is inside" not in text and "SECRET" not in text
+
+
+def test_same_tenant_again(host: Host) -> None:
+    host.install("--domain", "example.com", answers="\n\n\n\n\ny\n")
+    folder = str(host.data.parent / "b")
+    arguments = ("--new", "--domain", "example.com", "--data", folder)
+    text, log = host.run(*arguments, answers="\n\n\n\ny\n")
+    assert "worker 101 backs up this tenant already" in text
+    assert "--hostname opv-example-102 " in "".join(log)
+    folder = str(host.data.parent / "c")
+    arguments = ("--new", "--tenant-id", ID, "--hostname", "opv-example", "--data", folder)
+    text, log = host.run(*arguments, exit_code=2)
+    assert "has the host name opv-example already" in text and log == []
+
+
+def test_command_from_the_page(host: Host) -> None:
+    host.install()
+    folder = str(host.data.parent / "x")
+    text, log = host.run(
+        *("--new", "--ref", "a" * 40, "--domain", "Example.com", "--hostname", "opv-acme"),
+        *("--data", folder),
+        answers=f"\n{ID}\n\n\ny\n",
+    )
+    assert "--hostname opv-acme " in "".join(log) and f"--client-id {ID}" in setups(log)["102"]
+
+
+@pytest.mark.parametrize("offline", ["0", "6"])
+def test_unknown_domain(host: Host, offline: str) -> None:
+    host.env = {"OFFLINE": offline}
+    text, log = host.install("--domain", "unknown.example", answers=f"{ID}\n\n\n\n\ny\n")
+    assert "does not know unknown.example, or cannot be reached" in text
+    assert f"--tenant-id {ID} --client-id  " in setups(log)["101"]
+
+
+def test_found_tenant_can_be_corrected(host: Host) -> None:
+    text, log = host.install("--domain", "example.com", answers=f"{ID}\n\n\n\n\ny\n")
+    assert FOUND in text and f"--tenant-id {ID}" in setups(log)["101"]
+
+
+def test_archive_knows_its_tenant(host: Host) -> None:
+    host.archive()
+    marker = host.data / ".system/install.json"
+    marker.write_text(f'{{"archive_id": "{ID}", "tenant_id": "{ID}"}}')
+    for arguments in (["--tenant-id", FOUND], ["--domain", "example.com"]):
+        text, log = host.install(*arguments, exit_code=2)
+        assert "belongs to another tenant" in text and log == []
+    text, log = host.install(answers=f"\n\n\n\n{ID[:8]}\ny\n")
+    assert f"--tenant-id {ID}" in setups(log)["101"]
+    assert not (host.log.parent / "asked").read_text().count("\n") > 1
+
+
+def test_certificate_of_another_worker(host: Host, tmp_path: Path) -> None:
+    host.install()
+    cert, key = write_certificate(tmp_path, datetime.now(UTC) + timedelta(days=9))
+    arguments = ("--new", "--data", str(host.data.parent / "b"), "--tenant-id", ID)
+    arguments += ("--cert", str(cert), "--key", str(key))
+    shutil.copy(cert, host.containers / "101/cert")
+    text, log = host.run(*arguments, exit_code=2)
+    assert "worker 101 uses this certificate" in text and log == []
+    (host.containers / "101/cert").write_text("other")
+    text, log = host.run(*arguments, answers="\n\n\ny\n")
+    assert "WARNING: with --cert, the key exists in more than one place" in text
+    assert "PRIVATE KEY" not in text
+
+
+def test_new_needs_something_new(host: Host) -> None:
+    host.install()
+    for arguments, problem in (
+        (["--ctid", "101"], "only for a new container"),
+        (["--data", str(host.data)], "uses the data folder"),
+        (["--domain", "a b"], "not a domain"),
+    ):
+        text, log = host.run("--new", *arguments, exit_code=2)
+        assert problem in text and log == []
+    host.env = {"TARGET": "/"}  # nothing beside the archive to suggest
+    assert "no answer to: Folder" in host.run("--new", answers="example.com\n", exit_code=2)[0]
 
 
 # --- the split of an older installation

@@ -10,6 +10,7 @@ from pathlib import Path
 
 from onpremvault.causes import BUSY
 from onpremvault.history import Attempt, History
+from onpremvault.managed import is_waiting
 from onpremvault.processes import is_locked, terminate
 
 LOGS = 10
@@ -18,6 +19,7 @@ START_SECONDS = 5.0
 STARTED = "started"
 ACTIVE = "active"
 NOT_STARTED = "not-started"
+WAITING = "waiting"  # there is no client ID yet
 STOPPING = "stopping"
 NOT_RUNNING = "not-running"
 NOT_ALLOWED = "not-allowed"
@@ -52,6 +54,8 @@ class Launcher:
     def start(self) -> str:
         """Start a backup that continues when this service ends."""
         with self._lock:
+            if is_waiting(self._env):
+                return WAITING
             if self.is_active():
                 return ACTIVE
             try:

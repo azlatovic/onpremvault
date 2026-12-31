@@ -118,6 +118,8 @@ class Status:
     free_min: int = 0
     certificate_expires: datetime | None = None
     settings_locked: bool = False
+    waiting: bool = False  # for the client ID of a new tenant
+    settings_changed: datetime | None = None
 
 
 def read_status(answer: dict[str, Any]) -> Status:
@@ -143,6 +145,34 @@ def read_status(answer: dict[str, Any]) -> Status:
         number(limits.get("min")) if limits else 0,
         expires,
         flag(answer.get("settings_locked")),
+        flag(answer.get("waiting", False)),  # these two are newer than the first version
+        moment(changed) if (changed := answer.get("settings_changed")) is not None else None,
+    )
+
+
+# --- settings
+
+
+@dataclass(frozen=True)
+class Settings:
+    """What a worker backs up. Everything but the client ID is a list."""
+
+    client_id: str
+    lists: dict[str, list[str]]
+    revision: str
+    locked: bool
+
+
+LISTS = ("features", "mailboxes", "mailboxes_excluded", "sites", "sites_excluded")
+
+
+def read_settings(answer: dict[str, Any]) -> Settings:
+    found = record(answer.get("settings"))
+    return Settings(
+        text(found.get("client_id")),
+        {name: [text(entry) for entry in rows(found.get(name))] for name in LISTS},
+        text(answer.get("revision")),
+        flag(answer.get("locked")),
     )
 
 

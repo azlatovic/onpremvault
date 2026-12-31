@@ -28,6 +28,7 @@ from onpremvault.admin.copy import Contact
 from onpremvault.admin.fleet import Fleet
 from onpremvault.admin.pairing import Worker
 from onpremvault.causes import CONNECTION, cause_text
+from onpremvault.entra.links import Links
 from onpremvault.history import Attempt, History
 from onpremvault.notify.command import sender_name
 from onpremvault.notify.settings import MailStore, SmtpSettings, parse_settings
@@ -36,6 +37,7 @@ from onpremvault.notify.state import load_state
 from onpremvault.web.access import LOCAL, Access, host_name
 from onpremvault.web.charts import bar_chart, level_chart, number_text, size_text, slots
 from onpremvault.web.login import Login, Password, Session
+from onpremvault.web.microsoft import MicrosoftPages
 from onpremvault.worker import launcher as launch
 
 log = logging.getLogger(__name__)
@@ -70,6 +72,8 @@ NOTICES = {
     launch.STOPPING: "The backup was asked to stop. This can take a minute. Its run stays "
     "unfinished, and the next backup continues from there.",
     launch.NOT_RUNNING: "No backup is running.",
+    launch.WAITING: "Nothing was started: first enter the client ID under Settings > "
+    "Microsoft 365.",
     "saved": "Saved. Send a test mail to see whether it works.",
     "off": "Mails are turned off, and the password is deleted.",
     launch.PROTECTED: "Nothing was stopped: this backup was not started here, or a scheduled one "
@@ -125,9 +129,13 @@ class Protection:
 
 
 class Gate:
-    """Let nobody in without a session, except to the login page and its style sheet."""
+    """Let nobody in without a session, except to the login page and its style sheet.
+
+    A link for the script has its own secret and is checked by its page.
+    """
 
     OPEN = ("/login", "/static/style.css")
+    LINKS = "/script/"
 
     def __init__(self, app: ASGIApp, login: Login) -> None:
         self._app = app
@@ -139,8 +147,9 @@ class Gate:
         session = self._login.session(secret) if secret else None
         scope["opv_session"] = session
         app = self._app
-        if session is None and scope["path"] not in self.OPEN:
-            if scope["path"] == "/progress":
+        path = scope["path"]
+        if session is None and path not in self.OPEN and not path.startswith(self.LINKS):
+            if path == "/progress":
                 app = PlainTextResponse("Log in first.\n", 401)  # for our script
             else:
                 app = RedirectResponse("/login", 303)
@@ -180,7 +189,8 @@ def create_app(
     Without ``access``, only this computer can open the page.
     """
     login = Login(Password(secrets_dir), clock)
-    pages = _Pages(fleet, state, max_age, clock, login, MailStore(config_dir, secrets_dir))
+    pages = Pages(fleet, state, max_age, clock, login, MailStore(config_dir, secrets_dir))
+    microsoft = MicrosoftPages(pages, Links(state, clock))
     app = Starlette(
         routes=[
             Route("/", pages.overview),
@@ -192,6 +202,14 @@ def create_app(
             Route("/settings", pages.save_settings, methods=["POST"]),
             Route("/settings/test", pages.send_test, methods=["POST"]),
             Route("/settings/off", pages.turn_mails_off, methods=["POST"]),
+            Route("/microsoft", microsoft.show),
+            Route("/microsoft", microsoft.save, methods=["POST"]),
+            Route("/microsoft/check", microsoft.check, methods=["POST"]),
+            Route("/microsoft/script", microsoft.download, methods=["POST"]),
+            Route("/script/{token}", microsoft.linked),
+            Route("/script/{token}", microsoft.use_link, methods=["POST"]),
+            Route("/tenants/new", microsoft.new_tenant),
+            Route("/tenants/new", microsoft.make_command, methods=["POST"]),
             Route("/login", pages.login),
             Route("/login", pages.log_in, methods=["POST"]),
             Route("/logout", pages.log_out, methods=["POST"]),
@@ -222,7 +240,7 @@ class View:
     status: Status | None  # None if it cannot be used now
 
 
-class _Pages:
+class Pages:
     def __init__(
         self,
         fleet: Fleet,
@@ -256,10 +274,10 @@ class _Pages:
 
     # --- the worker of a page
 
-    def _view(self, request: Request) -> View:
+    def view(self, request: Request, archive_id: str = "") -> View:
         """Bring the copies up to date, as far as the workers answer, and choose one worker."""
-        workers = self._workers()
-        worker = _choose(workers, request.query_params.get("worker", ""))
+        workers = self.workers()
+        worker = _choose(workers, archive_id or request.query_params.get("worker", ""))
         self._fleet.refresh([w for w in workers if w != worker], wait=0.0, older_than=OTHERS_AGE)
         self._fleet.refresh([worker], wait=WAIT_SECONDS)
         fleet = self._fleet
@@ -267,7 +285,20 @@ class _Pages:
             *(worker, workers, fleet.history(worker), fleet.contact(worker), fleet.status(worker))
         )
 
-    def _workers(self) -> list[Worker]:
+    def client(self, worker: Worker) -> WorkerClient:
+        return self._fleet.client(worker)
+
+    def forget_age(self, worker: Worker) -> None:
+        self._fleet.forget_age(worker)
+
+    @staticmethod
+    def link(view: View, path: str, **parameters: str) -> str:
+        """Name the worker in the address, if there are several."""
+        if len(view.workers) > 1:
+            parameters["worker"] = view.worker.archive_id
+        return f"{path}?{urlencode(parameters)}" if parameters else path
+
+    def workers(self) -> list[Worker]:
         try:
             workers = self._fleet.workers()
         except (OSError, ValueError) as error:
@@ -279,7 +310,7 @@ class _Pages:
         return workers
 
     async def no_worker(self, request: Request, error: Exception) -> Response:
-        return self._page(request, "message.html", 503, title="No worker", text=str(error))
+        return self.page(request, "message.html", 503, title="No worker", text=str(error))
 
     def _others(self, view: View) -> list[dict[str, Any]]:
         """Describe all workers in one line each, if there are several."""
@@ -289,6 +320,8 @@ class _Pages:
             success = self._fleet.history(worker).last_success()
             late = success is None or self._clock() - success > self._max_age
             level, text = ("critical", "Overdue") if late else ("good", "OK")
+            if status and status.waiting and success is None:
+                level, text = "warning", "Waiting for its client ID"
             if contact.problem:
                 level, text = "critical", f"Not usable: {contact.problem}"
             elif status and status.running:
@@ -299,7 +332,7 @@ class _Pages:
     # --- pages
 
     def overview(self, request: Request) -> Response:
-        view = self._view(request)
+        view = self.view(request)
         history = view.history
         now = self._clock()
         attempts = history.attempts(limit=1)
@@ -312,7 +345,7 @@ class _Pages:
                 failed.append(attempt)
         first = history.attempts(limit=1, offset=max(0, history.count() - 1))
         reference = success or (first[0].started if first else None)
-        return self._page(
+        return self.page(
             request,
             "overview.html",
             view=view,
@@ -323,6 +356,7 @@ class _Pages:
             last_success=success,
             sign_in=history.sign_in(),
             connection_causes=CONNECTION,
+            waiting=view.status is not None and view.status.waiting,
             overdue=reference is not None and now - reference > self._max_age,
             max_age_hours=self._max_age // timedelta(hours=1),
             notice=NOTICES.get(request.query_params.get("notice", "")),
@@ -330,7 +364,7 @@ class _Pages:
         )
 
     def history(self, request: Request) -> Response:
-        view = self._view(request)
+        view = self.view(request)
         history = view.history
         days = _number(request, "days", 30)
         days = days if days in RANGES else 30
@@ -353,7 +387,7 @@ class _Pages:
             title = name.capitalize()
             values = [(run.started, getattr(run, name)) for run in runs]
             charts.append((title, bar_chart(title, slots(values, days, now, add=True))))
-        return self._page(
+        return self.page(
             request,
             "history.html",
             view=view,
@@ -367,13 +401,13 @@ class _Pages:
         )
 
     def run(self, request: Request) -> Response:
-        view = self._view(request)
+        view = self.view(request)
         attempt = view.history.attempt(request.path_params["id"])
         if attempt is None:
-            return self._page(
+            return self.page(
                 request, "message.html", 404, title="Not found", text="There is no such run."
             )
-        return self._page(
+        return self.page(
             request,
             "run.html",
             view=view,
@@ -383,7 +417,7 @@ class _Pages:
         )
 
     def system(self, request: Request) -> Response:
-        view = self._view(request)
+        view = self.view(request)
         history = view.history
         now = self._clock().astimezone()
         days = _number(request, "days", 30)
@@ -398,7 +432,7 @@ class _Pages:
         ]
         sample = history.system()
         expires = sample.values.get("certificate_expires")
-        return self._page(
+        return self.page(
             request,
             "system.html",
             view=view,
@@ -430,14 +464,14 @@ class _Pages:
 
     def progress(self, request: Request) -> Response:
         """Return only the part of the overview that changes during a backup."""
-        view = self._view(request)
+        view = self.view(request)
         activity = _activity(view.status)
-        response = self._page(request, "progress.html", view=view, **activity)
+        response = self.page(request, "progress.html", view=view, **activity)
         response.headers["X-Active"] = "1" if activity["active"] else "0"
         return response
 
     async def unreadable(self, request: Request, error: Exception) -> Response:
-        return self._page(
+        return self.page(
             request,
             "message.html",
             500,
@@ -457,12 +491,12 @@ class _Pages:
     async def _press(
         self, request: Request, action: Callable[[WorkerClient], None], good: str
     ) -> Response:
-        form = await self._form(request)
+        form = await self.form(request)
         if form is None:
-            return self._refused(request)
+            return self.refused(request)
 
         def call() -> tuple[str, str]:
-            workers = self._workers()
+            workers = self.workers()
             worker = _choose(workers, form.get("worker", ""))
             try:
                 action(self._fleet.client(worker))
@@ -478,8 +512,8 @@ class _Pages:
         notice, which = await run_in_threadpool(call)
         return RedirectResponse(f"/?notice={notice}{which}", 303)
 
-    def _refused(self, request: Request) -> Response:
-        return self._page(
+    def refused(self, request: Request) -> Response:
+        return self.page(
             request,
             "message.html",
             403,
@@ -488,14 +522,16 @@ class _Pages:
             "opened it. Go back to the overview and try again.",
         )
 
-    async def _form(self, request: Request, *, with_token: bool = True) -> dict[str, str] | None:
+    async def form(
+        self, request: Request, *, with_token: bool = True, longest: int = MAX_FORM
+    ) -> dict[str, str] | None:
         """Return what a form of ours sent, or None if it was not one of ours."""
         if request.headers.get("origin") != _origin(request):
             return None
         body = b""
         async for chunk in request.stream():
             body += chunk
-            if len(body) > MAX_FORM:
+            if len(body) > longest:
                 return None
         try:
             found = parse_qs(body.decode("ascii"), keep_blank_values=True, max_num_fields=50)
@@ -537,7 +573,7 @@ class _Pages:
         except (OSError, ValueError):
             saved, has_password = None, False
         names = ("host", "port", "tls", "user", "sender", "recipients", "label", "names")
-        return self._page(
+        return self.page(
             request,
             "settings.html",
             status,
@@ -550,9 +586,9 @@ class _Pages:
         )
 
     async def save_settings(self, request: Request) -> Response:
-        form = await self._form(request)
+        form = await self.form(request)
         if form is None:
-            return self._refused(request)
+            return self.refused(request)
         problems = await run_in_threadpool(self._save, form)
         if problems:
             return self._settings_page(request, form, 400, problems=problems)
@@ -578,8 +614,8 @@ class _Pages:
         return []
 
     async def send_test(self, request: Request) -> Response:
-        if await self._form(request) is None:
-            return self._refused(request)
+        if await self.form(request) is None:
+            return self.refused(request)
         saved, problem, warning = await run_in_threadpool(self._send_test)
         form = _form_of(saved) if saved else {"names": "yes"}
         if problem:
@@ -611,8 +647,8 @@ class _Pages:
         return saved, "", warning
 
     async def turn_mails_off(self, request: Request) -> Response:
-        if await self._form(request) is None:
-            return self._refused(request)
+        if await self.form(request) is None:
+            return self.refused(request)
         await run_in_threadpool(self._mail.remove)
         return RedirectResponse("/settings?notice=off", 303)
 
@@ -625,13 +661,13 @@ class _Pages:
 
     def _login_page(self, request: Request, status: int = 200, problem: str = "") -> Response:
         ready = self._login.password.version() is not None
-        return self._page(request, "login.html", status, ready=ready, problem=problem)
+        return self.page(request, "login.html", status, ready=ready, problem=problem)
 
     async def log_in(self, request: Request) -> Response:
         # There is no session yet, so no token; the Origin header shows that the form is ours.
-        form = await self._form(request, with_token=False)
+        form = await self.form(request, with_token=False)
         if form is None:
-            return self._refused(request)
+            return self.refused(request)
         secret, problem = await run_in_threadpool(
             self._login.try_password, form.get("password", ""), _client(request)
         )
@@ -644,8 +680,8 @@ class _Pages:
         return response
 
     async def log_out(self, request: Request) -> Response:
-        if await self._form(request) is None:
-            return self._refused(request)
+        if await self.form(request) is None:
+            return self.refused(request)
         name = _cookie_name(request)
         self._login.end(request.cookies.get(name, ""))
         response = RedirectResponse("/login", 303)
@@ -654,7 +690,7 @@ class _Pages:
 
     # --- helpers
 
-    def _page(
+    def page(
         self,
         request: Request,
         template: str,

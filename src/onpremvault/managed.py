@@ -114,6 +114,26 @@ def current_settings(env: Mapping[str, str]) -> dict[str, Value]:
     return found
 
 
+WAITING_TEXT = (
+    "This worker is waiting for Microsoft 365: enter the client ID on the status page, under "
+    "Settings > Microsoft 365, or with 'opv settings client_id=...'."
+)
+
+
+def is_waiting(env: Mapping[str, str]) -> bool:
+    """Tell whether this is a new worker whose app in Microsoft 365 does not exist yet.
+
+    Only an ID that is empty on purpose counts. One that is not set at all is an error, so that a
+    lost setting does not silently stop the backups.
+    """
+    if "OPV_CLIENT_ID" not in env:
+        return False
+    try:
+        return not effective_env(env)["OPV_CLIENT_ID"].strip()
+    except ConfigError:
+        return False  # the backup itself reports it
+
+
 def revision_of(settings: Mapping[str, Value]) -> str:
     """Name the settings by their content, so that a change in the environment counts, too."""
     text = json.dumps(settings, sort_keys=True)

@@ -102,6 +102,14 @@ def build_parser() -> argparse.ArgumentParser:
         description="Ask every worker and show the result. Exit codes: 0 = all answered, 1 = one "
         "did not, 2 = there is none.",
     )
+    link = commands.add_parser(
+        "script-link",
+        help="create a link for the script that prepares a tenant",
+        description="Create a link to the PowerShell script that creates the app in Microsoft "
+        "Entra or adds the certificate to one, and print its path on the status page. It needs no "
+        "login, works once and for one hour.",
+    )
+    link.add_argument("archive_id", nargs="?", help="which worker; not needed if there is only one")
     commands.add_parser(
         "notify",
         help="send a mail about new and solved problems",
@@ -167,6 +175,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         from onpremvault.admin.command import run_workers
 
         return run_workers(os.environ)
+    if args.command == "script-link":
+        from onpremvault.admin.command import run_script_link
+
+        return run_script_link(os.environ, args.archive_id)
     if args.command == "web":
         from onpremvault.web.command import run_web  # needs the optional extra "web"
 

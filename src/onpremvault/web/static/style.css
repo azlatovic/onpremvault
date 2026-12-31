@@ -64,6 +64,7 @@ tr:last-child > td { border-bottom: 0; }
 .status.off::before { content: "–"; color: var(--muted); }
 .status.critical { font-weight: 600; }
 .notice { border-left: 4px solid var(--series); }
+pre { white-space: pre-wrap; overflow-wrap: anywhere; padding: 10px 12px; border: 1px solid var(--line); border-radius: 6px; background: var(--page); font-size: 13px; }
 .top { display: flex; flex-wrap: wrap; gap: 12px 24px; align-items: center; justify-content: space-between; }
 .top p { margin: 0; }
 button {

@@ -45,10 +45,11 @@ Full concept (Croatian): `docs/concept-hr.md`. Current work plan: `docs/PHASE1.m
 
 ```
 src/onpremvault/        package (graph/, storage/, mail/, sharepoint/, cli.py, config.py;
-                        worker/: API beside an archive; admin/ and web/: status page, no archive)
+                        worker/: API beside an archive; admin/ and web/: status page, no archive;
+                        entra/: PowerShell script that prepares a tenant)
 tests/                  unit tests with a fake Graph API (no network)
 tests/integration/      opt-in tests against a real test tenant (env vars, never in CI)
-deploy/                 proxmox/, systemd-user/, entra-setup.ps1 (later docker-compose.yml)
+deploy/                 proxmox/, systemd-user/ (later docker-compose.yml)
 tools/                  lock_requirements.py (writes requirements*.lock), bench_storage.py
 docs/                   concept-hr.md, PHASE1.md, adr/
 reference/              old prototype, for reading only — do not import from it

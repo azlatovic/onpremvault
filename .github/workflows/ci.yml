@@ -34,3 +34,19 @@ jobs:
         run: ruff format --check
       - name: Pytest
         run: pytest
+
+  # Administrators run the script for Entra ID on Windows, usually with PowerShell 5.1.
+  powershell:
+    name: Script for Entra ID on Windows
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Windows PowerShell 5.1
+        shell: powershell
+        run: ./tests/powershell/entra-setup.tests.ps1
+      - name: PowerShell 7
+        shell: pwsh
+        run: ./tests/powershell/entra-setup.tests.ps1
