@@ -371,6 +371,23 @@ def test_restored_and_damaged_history(past: Past, state: Path, copy: Copy, tmp_p
         assert content(copy.folder) == content(state)
 
 
+def test_history_restored_from_a_plain_copy(past: Past, state: Path, copy: Copy) -> None:
+    """Such as the backup of a whole container: the same ID, but older than what was sent."""
+    file = state / "history.sqlite"
+    with closing(sqlite3.connect(file)) as db:
+        db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    old = file.read_bytes()
+    for name in ("lost-1", "lost-2", "lost-3"):
+        past.attempt({f"{name}@example.com": 0})
+    with running_worker() as running:
+        assert update(running.worker, copy, NOW)
+        for ending in ("-wal", "-shm"):
+            (state / f"history.sqlite{ending}").unlink(missing_ok=True)
+        file.write_bytes(old)
+        assert update(running.worker, copy, NOW)
+    assert content(copy.folder) == content(state)
+
+
 def test_running_backup_in_the_copy(state: Path, copy: Copy) -> None:
     """What runs is what the worker says: process IDs mean nothing here."""
     recorder = Recorder(state)

@@ -308,6 +308,7 @@ if ! start_services; then
         switch_to "$old"
         if [ -e /etc/systemd/system/opv-worker.service ]; then systemctl restart opv-worker.service; fi
         systemctl restart opv-web.service
+        page_answers || echo "The previous version does not answer either." >&2
         fail "the status page of version $commit does not start; the previous version is back"
     fi
     fail "the status page does not start"
