@@ -521,6 +521,17 @@ def test_backups_work_without_any_admin(setup: Setup, state: Path) -> None:
     assert not list(Path(os.environ["OPV_CONFIG_DIR"]).rglob("*"))
 
 
+def test_log_of_a_started_backup(launcher: Launcher, state: Path) -> None:
+    """It can contain the full text of an error, so it is private. Only the last ten stay."""
+    launcher.command = [sys.executable, "-c", "print('text')"]
+    for _ in range(12):
+        launcher._launch().wait(20)
+    logs = sorted((state / "logs").iterdir())
+    assert len(logs) == 10
+    assert all(log.read_text() == "text\n" for log in logs)
+    assert {log.stat().st_mode & 0o777 for log in logs} == {0o600}
+
+
 def test_history_call(setup: Setup, state: Path) -> None:
     assert main(["backup"]) == 0
     with running_worker() as worker:

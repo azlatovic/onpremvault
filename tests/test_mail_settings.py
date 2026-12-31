@@ -273,29 +273,16 @@ def setup(tmp_path: Path, tenant: FakeTenant, monkeypatch: pytest.MonkeyPatch) -
         yield setup
 
 
-def test_backup_copies_the_settings(
-    setup: Setup, store: MailStore, caplog: pytest.LogCaptureFixture
-) -> None:
+def test_mail_settings_never_reach_the_archive(setup: Setup, store: MailStore) -> None:
+    """One admin sends the mails for several archives. An older copy stays as it is."""
     copy = setup.data / ".system/config/smtp.json"
-    assert main(["backup"]) == 0
-    assert not copy.exists()
-
+    copy.parent.mkdir(exist_ok=True)
+    copy.write_text("older")
     found, _ = parse_settings(form())
     assert found
     store.save(found, SECRET)
-    assert not copy.exists()  # only a backup writes to the archive
     assert main(["backup"]) == 0
-    assert json.loads(copy.read_text()) == {
-        **{"host": "127.0.0.1", "port": 587, "tls": "starttls", "user": FakeSmtp.USER},
-        "sender": "opv@example.com",
-        "recipients": ["ana@example.com", "biro@example.com"],
-    }
-    everything = b"".join(path.read_bytes() for path in setup.data.rglob("*") if path.is_file())
-    assert SECRET.encode() not in everything and b"smtp-password" not in everything
-
-    Path(os.environ["OPV_CONFIG_DIR"], "smtp.json").write_text("{")  # damaged: no harm
-    assert main(["backup"]) == 0
-    assert "mail settings are not copied" in caplog.text and json.loads(copy.read_text())["host"]
-    store.remove()
-    assert main(["backup"]) == 0
-    assert json.loads(copy.read_text()) == {}
+    assert copy.read_text() == "older"
+    files = [path for path in setup.data.rglob("*") if path.is_file() and path != copy]
+    everything = b"".join(path.read_bytes() for path in files)
+    assert SECRET.encode() not in everything and b"opv@example.com" not in everything

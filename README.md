@@ -246,9 +246,9 @@ it every 6 hours, so that a problem is known before the next backup. If Microsof
 reached, it and `opv backup` try again for almost two minutes before they give up.
 
 The connection to the mail server is always encrypted and its certificate is checked. The password is
-stored in `OPV_SECRETS_DIR` and never shown; server, user, sender and recipients are copied to
-`.system/config/smtp.json` by the next backup. Microsoft is phasing out passwords for sending through Microsoft 365, so another mail server is the better choice; it also
-works when Microsoft 365 does not. Nobody gets a mail if this whole server is down.
+stored in `OPV_SECRETS_DIR` and never shown. Microsoft is phasing out passwords for sending through
+Microsoft 365, so another mail server is the better choice; it also works when Microsoft 365 does not.
+Nobody gets a mail if this whole server is down.
 
 ### Scheduled backups
 
