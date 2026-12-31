@@ -5,10 +5,11 @@ import secrets
 import sqlite3
 import threading
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, urlencode
 
 from jinja2 import Environment, PackageLoader, StrictUndefined
 from starlette.applications import Starlette
@@ -21,17 +22,21 @@ from starlette.staticfiles import StaticFiles
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from onpremvault import __version__
+from onpremvault.admin.answers import Status
+from onpremvault.admin.client import Declined, Unusable, WorkerClient
+from onpremvault.admin.copy import Contact
+from onpremvault.admin.fleet import Fleet
+from onpremvault.admin.pairing import Worker
 from onpremvault.causes import CONNECTION, cause_text
 from onpremvault.history import Attempt, History
 from onpremvault.notify.command import sender_name
 from onpremvault.notify.settings import MailStore, SmtpSettings, parse_settings
 from onpremvault.notify.smtp import MailError, send
 from onpremvault.notify.state import load_state
-from onpremvault.web import launcher as launch
 from onpremvault.web.access import LOCAL, Access, host_name
 from onpremvault.web.charts import bar_chart, level_chart, number_text, size_text, slots
-from onpremvault.web.launcher import Launcher
 from onpremvault.web.login import Login, Password, Session
+from onpremvault.worker import launcher as launch
 
 log = logging.getLogger(__name__)
 
@@ -52,16 +57,24 @@ HEADERS = {
     "Referrer-Policy": "same-origin",
 }
 
+UNUSABLE = "unusable"
+# How long a page waits for workers that do not answer; meanwhile it shows what is known.
+WAIT_SECONDS = 4.0
+OTHERS_AGE = 30.0  # seconds; for the workers that a page is not about
+
 NOTICES = {
     launch.STARTED: "The backup was started.",
     launch.ACTIVE: "Nothing was started: a backup or another opv command is running already.",
-    launch.NOT_STARTED: "The backup could not be started. The reason is in the newest file in the "
-    "log folder, which the System page shows.",
+    launch.NOT_STARTED: "The backup could not be started. The reason is on the worker, in the "
+    "newest file in the folder 'logs' beside its history.",
     launch.STOPPING: "The backup was asked to stop. This can take a minute. Its run stays "
     "unfinished, and the next backup continues from there.",
     launch.NOT_RUNNING: "No backup is running.",
     "saved": "Saved. Send a test mail to see whether it works.",
     "off": "Mails are turned off, and the password is deleted.",
+    launch.PROTECTED: "Nothing was stopped: this backup was not started here, or a scheduled one "
+    "relies on it. It can be stopped only inside the worker.",
+    UNUSABLE: "Nothing was done: the worker cannot be used now.",
     launch.NOT_ALLOWED: "The backup belongs to another user and cannot be stopped from here.",
 }
 
@@ -153,7 +166,7 @@ def _client(request: Request) -> str:
 
 
 def create_app(
-    env: Mapping[str, str],
+    fleet: Fleet,
     state: Path,
     max_age: timedelta,
     *,
@@ -161,18 +174,13 @@ def create_app(
     secrets_dir: Path,
     access: Access | None = None,
     clock: Callable[[], datetime] = lambda: datetime.now(UTC),
-    launcher: Launcher | None = None,
 ) -> ASGIApp:
-    """Build the application. ``env`` is what a started backup gets.
+    """Build the application. Everything about backups comes from the workers in ``fleet``.
 
     Without ``access``, only this computer can open the page.
     """
-    history = History(state)
-    launcher = launcher or Launcher(env, state, history)
     login = Login(Password(secrets_dir), clock)
-    pages = _Pages(
-        history, launcher, state, max_age, clock, login, MailStore(config_dir, secrets_dir)
-    )
+    pages = _Pages(fleet, state, max_age, clock, login, MailStore(config_dir, secrets_dir))
     app = Starlette(
         routes=[
             Route("/", pages.overview),
@@ -191,24 +199,40 @@ def create_app(
             Route("/stop", pages.stop, methods=["POST"]),
             Mount("/static", StaticFiles(packages=[("onpremvault.web", "static")])),
         ],
-        exception_handlers={sqlite3.Error: pages.unreadable},
+        exception_handlers={
+            sqlite3.Error: pages.unreadable,
+            NoWorker: pages.no_worker,
+        },
     )
     return Protection(Gate(app, login), access or Access())
+
+
+class NoWorker(Exception):
+    """There is no worker to show, or their files are damaged. The text says what to do."""
+
+
+@dataclass(frozen=True)
+class View:
+    """The worker that a page is about, and what is known about it."""
+
+    worker: Worker
+    workers: list[Worker]
+    history: History
+    contact: Contact
+    status: Status | None  # None if it cannot be used now
 
 
 class _Pages:
     def __init__(
         self,
-        history: History,
-        launcher: Launcher,
+        fleet: Fleet,
         state: Path,
         max_age: timedelta,
         clock: Callable[[], datetime],
         login: Login,
         mail: MailStore,
     ) -> None:
-        self._history = history
-        self._launcher = launcher
+        self._fleet = fleet
         self._state = state
         self._max_age = max_age
         self._clock = clock
@@ -230,51 +254,99 @@ class _Pages:
             "cause": cause_text,
         }
 
+    # --- the worker of a page
+
+    def _view(self, request: Request) -> View:
+        """Bring the copies up to date, as far as the workers answer, and choose one worker."""
+        workers = self._workers()
+        worker = _choose(workers, request.query_params.get("worker", ""))
+        self._fleet.refresh([w for w in workers if w != worker], wait=0.0, older_than=OTHERS_AGE)
+        self._fleet.refresh([worker], wait=WAIT_SECONDS)
+        fleet = self._fleet
+        return View(
+            *(worker, workers, fleet.history(worker), fleet.contact(worker), fleet.status(worker))
+        )
+
+    def _workers(self) -> list[Worker]:
+        try:
+            workers = self._fleet.workers()
+        except (OSError, ValueError) as error:
+            raise NoWorker(f"The list of workers cannot be read: {error}") from error
+        if not workers:
+            raise NoWorker(
+                "No worker is connected yet. On the server, run: opv worker-token | opv pair"
+            )
+        return workers
+
+    async def no_worker(self, request: Request, error: Exception) -> Response:
+        return self._page(request, "message.html", 503, title="No worker", text=str(error))
+
+    def _others(self, view: View) -> list[dict[str, Any]]:
+        """Describe all workers in one line each, if there are several."""
+        found = []
+        for worker in view.workers if len(view.workers) > 1 else []:
+            contact, status = self._fleet.contact(worker), self._fleet.status(worker)
+            success = self._fleet.history(worker).last_success()
+            late = success is None or self._clock() - success > self._max_age
+            level, text = ("critical", "Overdue") if late else ("good", "OK")
+            if contact.problem:
+                level, text = "critical", f"Not usable: {contact.problem}"
+            elif status and status.running:
+                text += ", running"
+            found.append({"worker": worker, "level": level, "text": text, "success": success})
+        return found
+
     # --- pages
 
     def overview(self, request: Request) -> Response:
+        view = self._view(request)
+        history = view.history
         now = self._clock()
-        attempts = self._history.attempts(limit=1)
-        success = self._history.last_success()
+        attempts = history.attempts(limit=1)
+        success = history.last_success()
         failed = []
-        for attempt in self._history.attempts(limit=20, since=now - timedelta(days=7)):
+        for attempt in history.attempts(limit=20, since=now - timedelta(days=7)):
             if attempt.outcome in ("ok", "problem"):
                 break
             if attempt.outcome not in ("running", "busy"):
                 failed.append(attempt)
-        first = self._history.attempts(limit=1, offset=max(0, self._history.count() - 1))
+        first = history.attempts(limit=1, offset=max(0, history.count() - 1))
         reference = success or (first[0].started if first else None)
         return self._page(
             request,
             "overview.html",
-            statuses=self._history.statuses(now, self._max_age),
+            view=view,
+            others=self._others(view),
+            statuses=history.statuses(now, self._max_age),
             last=attempts[0] if attempts else None,
             failed=failed,
             last_success=success,
-            sign_in=self._history.sign_in(),
+            sign_in=history.sign_in(),
             connection_causes=CONNECTION,
             overdue=reference is not None and now - reference > self._max_age,
             max_age_hours=self._max_age // timedelta(hours=1),
             notice=NOTICES.get(request.query_params.get("notice", "")),
-            **self._activity(),
+            **_activity(view.status),
         )
 
     def history(self, request: Request) -> Response:
+        view = self._view(request)
+        history = view.history
         days = _number(request, "days", 30)
         days = days if days in RANGES else 30
         now = self._clock().astimezone()
-        count = self._history.count()
+        count = history.count()
         last_page = max(1, -(-count // PAGE))
         page = min(_number(request, "page", 1), last_page)
         runs = [
             attempt
-            for attempt in reversed(self._history.attempts(since=now - timedelta(days=days)))
+            for attempt in reversed(history.attempts(since=now - timedelta(days=days)))
             if attempt.outcome in ("ok", "problem")
         ]
 
         since = now - timedelta(days=days)
         charts = [
-            (title, level_chart(title, self._history.series(name, since), days, now, in_bytes=b))
+            (title, level_chart(title, history.series(name, since), days, now, in_bytes=b))
             for title, name, b in (("Items", "items", False), ("Bytes", "size", True))
         ]
         for name in ("added", "changed", "deleted", "errors"):
@@ -284,17 +356,19 @@ class _Pages:
         return self._page(
             request,
             "history.html",
+            view=view,
             charts=charts,
             days=days,
             ranges=RANGES,
             period="hour" if days <= 7 else "day",
-            attempts=self._history.attempts(limit=PAGE, offset=(page - 1) * PAGE),
+            attempts=history.attempts(limit=PAGE, offset=(page - 1) * PAGE),
             page=page,
             last_page=last_page,
         )
 
     def run(self, request: Request) -> Response:
-        attempt = self._history.attempt(request.path_params["id"])
+        view = self._view(request)
+        attempt = view.history.attempt(request.path_params["id"])
         if attempt is None:
             return self._page(
                 request, "message.html", 404, title="Not found", text="There is no such run."
@@ -302,12 +376,15 @@ class _Pages:
         return self._page(
             request,
             "run.html",
+            view=view,
             attempt=attempt,
-            groups=self._groups(attempt),
-            messages=self._history.messages(attempt.id),
+            groups=_groups(view.history, attempt),
+            messages=view.history.messages(attempt.id),
         )
 
     def system(self, request: Request) -> Response:
+        view = self._view(request)
+        history = view.history
         now = self._clock().astimezone()
         days = _number(request, "days", 30)
         days = days if days in RANGES else 30
@@ -315,16 +392,17 @@ class _Pages:
         charts = [
             (title, level_chart(title, values, days, now, in_bytes=True))
             for title, values in (
-                ("Free space", self._history.series("free", since)),
-                ("Archive size", self._history.series("archive_size", since)),
+                ("Free space", history.series("free", since)),
+                ("Archive size", history.series("archive_size", since)),
             )
         ]
-        sample = self._history.system()
+        sample = history.system()
         expires = sample.values.get("certificate_expires")
         return self._page(
             request,
             "system.html",
-            sign_in=self._history.sign_in(),
+            view=view,
+            sign_in=history.sign_in(),
             values=sample.values,
             times=sample.times,
             certificate_days=(expires - now).days if expires else None,
@@ -332,7 +410,6 @@ class _Pages:
             charts=charts,
             days=days,
             ranges=RANGES,
-            state=self._state,
             mails=self._mails(now),
         )
 
@@ -353,8 +430,9 @@ class _Pages:
 
     def progress(self, request: Request) -> Response:
         """Return only the part of the overview that changes during a backup."""
-        activity = self._activity()
-        response = self._page(request, "progress.html", **activity)
+        view = self._view(request)
+        activity = _activity(view.status)
+        response = self._page(request, "progress.html", view=view, **activity)
         response.headers["X-Active"] = "1" if activity["active"] else "0"
         return response
 
@@ -364,22 +442,41 @@ class _Pages:
             "message.html",
             500,
             title="The history cannot be read",
-            text=f"{self._state}: {error}. Backups do not need it and continue to work.",
+            text=f"{error}. Backups do not need it and continue to work. It is copied from the "
+            "worker again with the next visit.",
         )
 
     # --- buttons
 
     async def start(self, request: Request) -> Response:
-        return await self._press(request, self._launcher.start)
+        return await self._press(request, WorkerClient.start, launch.STARTED)
 
     async def stop(self, request: Request) -> Response:
-        return await self._press(request, self._launcher.stop)
+        return await self._press(request, WorkerClient.stop, launch.STOPPING)
 
-    async def _press(self, request: Request, action: Callable[[], str]) -> Response:
-        if await self._form(request) is None:
+    async def _press(
+        self, request: Request, action: Callable[[WorkerClient], None], good: str
+    ) -> Response:
+        form = await self._form(request)
+        if form is None:
             return self._refused(request)
-        notice = await run_in_threadpool(action)
-        return RedirectResponse(f"/?notice={notice}", 303)
+
+        def call() -> tuple[str, str]:
+            workers = self._workers()
+            worker = _choose(workers, form.get("worker", ""))
+            try:
+                action(self._fleet.client(worker))
+                notice = good
+            except Declined as error:
+                notice = error.error if error.error in NOTICES else UNUSABLE
+            except Unusable as error:
+                log.warning("status page: worker %s: %s", worker.name, error)
+                notice = UNUSABLE
+            self._fleet.forget_age(worker)
+            return notice, f"&worker={worker.archive_id}" if len(workers) > 1 else ""
+
+        notice, which = await run_in_threadpool(call)
+        return RedirectResponse(f"/?notice={notice}{which}", 303)
 
     def _refused(self, request: Request) -> Response:
         return self._page(
@@ -557,38 +654,55 @@ class _Pages:
 
     # --- helpers
 
-    def _activity(self) -> dict[str, Any]:
-        running = self._history.running()
-        return {
-            "running": running,
-            "active": running is not None or self._launcher.is_active(),
-            "parts": self._history.parts(running.id) if running else [],
-        }
-
-    def _groups(self, attempt: Attempt) -> list[tuple[str, list[Any]]]:
-        parts = self._history.parts(attempt.id)
-        groups = [
-            ("Mailboxes", [part for part in parts if part.kind == "mailbox"]),
-            ("Sites", [part for part in parts if part.kind == "site"]),
-        ]
-        return [group for group in groups if group[1]]
-
     def _page(
         self,
         request: Request,
         template: str,
         status: int = 200,
+        view: View | None = None,
         **values: Any,  # noqa: ANN401
     ) -> Response:
+        # Attempts have numbers of their own in every worker, so links must say which one.
+        which = {"worker": view.worker.archive_id} if view and len(view.workers) > 1 else {}
+
+        def link(path: str, **parameters: object) -> str:
+            query = urlencode(parameters | which)
+            return f"{path}?{query}" if query else path
+
         session: Session | None = request.scope["opv_session"]
         text = self._templates.get_template(template).render(
             token=session.token if session else "",
             logged_in=session is not None,
             version=__version__,
             zone=f"{self._clock().astimezone():%Z}",
+            link=link,
+            view=view,
+            worker_id=which.get("worker", ""),
             **values,
         )
         return HTMLResponse(text, status)
+
+
+def _choose(workers: list[Worker], archive_id: str) -> Worker:
+    return next((worker for worker in workers if worker.archive_id == archive_id), workers[0])
+
+
+def _activity(status: Status | None) -> dict[str, Any]:
+    running = status.running if status else None
+    return {
+        "running": running,
+        "active": status is not None and status.active,
+        "parts": running.parts if running else [],
+    }
+
+
+def _groups(history: History, attempt: Attempt) -> list[tuple[str, list[Any]]]:
+    parts = history.parts(attempt.id)
+    groups = [
+        ("Mailboxes", [part for part in parts if part.kind == "mailbox"]),
+        ("Sites", [part for part in parts if part.kind == "site"]),
+    ]
+    return [group for group in groups if group[1]]
 
 
 def _form_of(settings: SmtpSettings) -> dict[str, str]:

@@ -93,11 +93,11 @@ def test_failures_before_a_run(
     setup: Setup, state: Path, monkeypatch: pytest.MonkeyPatch, problem: str
 ) -> None:
     expected = {
-        "disk": "does not exist. Is the disk mounted?",
-        "archive ID": "OPV_ARCHIVE_ID",
-        "setting": "OPV_MAILBOXES is not set",
-        "sign-in": "Sign-in failed",
-        "crash": "unexpected KeyError in",
+        "disk": "the disk of the archive is missing",
+        "archive ID": "the disk does not contain the expected archive",
+        "setting": "the settings are not complete or not valid",
+        "sign-in": "the sign-in to Microsoft 365 failed",
+        "crash": "the reason is in the log on the server",
     }[problem]
 
     def fail(config: object) -> None:
@@ -118,8 +118,7 @@ def test_failures_before_a_run(
         assert main(["backup"]) == 2
     attempt = last(state)
     assert (attempt.outcome, attempt.exit_code, attempt.run) == ("failed", 2, None)
-    assert expected in attempt.message
-    assert "Tajna" not in attempt.message
+    assert attempt.message == expected
 
 
 def test_second_backup_at_the_same_time(setup: Setup, state: Path) -> None:

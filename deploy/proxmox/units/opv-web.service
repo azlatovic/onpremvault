@@ -1,5 +1,6 @@
 [Unit]
 Description=OnPremVault status page
+After=opv-worker.service
 
 [Service]
 User=opv
@@ -11,13 +12,12 @@ NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectHome=yes
 ProtectSystem=strict
-# The page itself only reads the archive, but "Run now" starts a backup from here.
-ReadWritePaths=/data /var/lib/onpremvault
+ReadWritePaths=/var/lib/onpremvault
+# The page gets everything from the worker and never sees the archive.
+InaccessiblePaths=-/data
 ExecStart=/opt/onpremvault/current/venv/bin/opv web
 Restart=on-failure
 RestartSec=10
-# A backup that was started from the page continues when the page is restarted.
-KillMode=process
 
 [Install]
 WantedBy=multi-user.target

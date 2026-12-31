@@ -4,6 +4,7 @@ It comes from the type of an error, never from its text, which can contain paths
 """
 
 import errno
+import re
 import sqlite3
 
 from onpremvault.config import ConfigError, MissingPermission
@@ -30,6 +31,7 @@ WRONG_ARCHIVE = "wrong-archive"
 ARCHIVE = "archive"
 INDEX = "index"
 SETTINGS = "settings"
+BUSY = "busy"
 OTHER = "other"
 
 # The problems of the connection to Microsoft 365 that 'opv check --connection' can find, too.
@@ -47,13 +49,27 @@ _TEXTS = {
     ARCHIVE: "the archive could not be used",
     INDEX: "the local index could not be used",
     SETTINGS: "the settings are not complete or not valid",
-    OTHER: "the reason is on the status page",
+    BUSY: "another backup is still running",
+    OTHER: "the reason is in the log on the server",
 }
 
 
 def cause_text(cause: str | None) -> str:
     """Describe a kind of problem. A newer version may have recorded one that is unknown here."""
     return _TEXTS.get(cause or OTHER, _TEXTS[OTHER])
+
+
+# The number that Microsoft documents for a refused sign-in. The rest of its text has IDs.
+_ENTRA_CODE = re.compile(r"\bAADSTS\d{1,9}\b")
+
+
+def failure_text(cause: str | None, text: str) -> str:
+    """Describe a failed backup for the history: the fixed text, and the code of Entra ID if any.
+
+    ``text`` is the full error, or the result of this function.
+    """
+    code = _ENTRA_CODE.search(text)
+    return cause_text(cause) + (f" ({code[0]})" if code else "")
 
 
 def cause_of(error: BaseException) -> str:

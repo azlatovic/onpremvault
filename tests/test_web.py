@@ -25,9 +25,9 @@ from onpremvault.cli import main
 from onpremvault.history import History, PartKey, Recorder
 from onpremvault.storage import RunSummary, ScopeSummary
 from onpremvault.storage.lock import WriterLock
-from onpremvault.web import launcher as launch
 from onpremvault.web.charts import Slot, bar_chart, level_chart, size_text, slots
-from onpremvault.web.launcher import Launcher
+from onpremvault.worker import launcher as launch
+from onpremvault.worker.launcher import Launcher
 
 PAGES = ("/", "/history?days=7", "/history?days=365", "/runs/1", "/system", "/progress")
 SCRIPT = Path(__file__).with_name("backup_process.py")
@@ -56,7 +56,7 @@ def setup(tmp_path: Path, tenant: FakeTenant, monkeypatch: pytest.MonkeyPatch) -
 def launcher(setup: Setup, state: Path) -> Launcher:
     """Starts real processes that back up the fake tenant."""
     launcher = Launcher(os.environ, state, History(state))
-    launcher.command = [sys.executable, str(SCRIPT), "backup"]
+    launcher.command = [sys.executable, str(SCRIPT), "backup", "--trigger", launch.TRIGGER]
     return launcher
 
 
@@ -193,7 +193,10 @@ def test_failed_attempts_are_shown_until_a_backup_works(
     assert main(["backup"]) == 2
     with serve() as url:
         text = browser.get(url, timeout=10).text
-        assert "Failed since the last finished backup" in text and "Is the disk mounted?" in text
+        assert (
+            "Failed since the last finished backup" in text
+            and "disk of the archive is missing" in text
+        )
         gone.rename(setup.data)
         assert main(["backup"]) == 0
         assert "Failed since" not in browser.get(url, timeout=10).text
@@ -230,11 +233,21 @@ def test_names_are_escaped(state: Path) -> None:
 
 
 def test_damaged_history(state: Path) -> None:
-    (state / "history.sqlite").write_bytes(b"not a database" * 1000)
+    """The last copy stays, and the page says so. A damaged copy is simply made again."""
+    recorder = Recorder(state)
+    recorder.begin("scheduled")
+    recorder.finish(0, "ok")
+    recorder.close()
     with serve() as url:
-        response = browser.get(url, timeout=10)
-    assert response.status_code == 500
-    assert "Backups do not need it" in response.text
+        assert "/runs/1" in browser.get(url, timeout=10).text
+        (copy,) = (state / "workers").glob("*/history.sqlite")
+        copy.write_bytes(b"not a database" * 1000)
+        page = browser.get(url, timeout=10)
+        assert page.status_code == 200 and "/runs/1" in page.text
+        (state / "history.sqlite").write_bytes(b"not a database" * 1000)
+        page = browser.get(url, timeout=10)
+        assert page.status_code == 200 and "/runs/1" in page.text
+        assert "cannot be read on the worker" in page.text
 
 
 def test_nothing_private_is_shown_or_recorded(
@@ -328,7 +341,7 @@ def test_run_now(setup: Setup, launcher: Launcher, state: Path) -> None:
         wait_for(lambda: not launcher.is_active())
         assert "ana@example.com" in browser.get(url, timeout=10).text
     attempt = History(state).attempts()[0]
-    assert (attempt.trigger, attempt.outcome) == ("manual", "ok")
+    assert (attempt.trigger, attempt.outcome) == ("admin", "ok")
     log = next((state / "logs").iterdir())
     assert log.stat().st_mode & 0o777 == 0o600
     assert "biro@example.com" in log.read_text()

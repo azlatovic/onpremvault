@@ -1,0 +1,76 @@
+"""``opv pair`` connects the admin with a worker; ``opv workers`` shows all of them."""
+
+import json
+import sys
+import time
+from collections.abc import Mapping
+
+from onpremvault.admin.client import NOT_REACHED, Declined, Unusable, WorkerClient
+from onpremvault.admin.fleet import Fleet
+from onpremvault.admin.pairing import WorkerStore, make_worker
+from onpremvault.config import ConfigError
+
+EXIT_OK = 0
+EXIT_PROBLEM = 1
+EXIT_FAILED = 2
+MAX_INPUT = 10_000
+PATIENCE = 20.0  # a worker that was just started may need a moment
+
+
+def run_pair(env: Mapping[str, str], address: str | None = None) -> int:
+    """Read what ``opv worker-token`` printed, try it, and store it only if it works."""
+    try:
+        store = WorkerStore.from_env(env)
+        try:
+            data = json.loads(sys.stdin.read(MAX_INPUT))
+        except ValueError:
+            data = None
+        if not isinstance(data, dict):
+            raise ValueError("the input is not the output of 'opv worker-token'")
+        if address:
+            data["address"] = address
+        data.pop("name", None)
+        worker = make_worker(data, data.get("token"))
+        info = _ask(WorkerClient(worker))
+        store.save(make_worker(data | {"name": info["host"]}, data["token"]))
+    except Unusable as error:
+        print(f"ERROR: the worker was not added: {error}", file=sys.stderr)
+        return EXIT_FAILED
+    except (ConfigError, Declined, OSError, ValueError) as error:
+        print(f"ERROR: {error}", file=sys.stderr)
+        return EXIT_FAILED
+    print(f"Connected with {info['host']}, opv {info['version']}.")
+    return EXIT_OK
+
+
+def _ask(client: WorkerClient) -> dict[str, str]:
+    end = time.monotonic() + PATIENCE
+    while True:
+        try:
+            return client.info()
+        except Unusable as error:
+            if str(error) != NOT_REACHED or time.monotonic() > end:
+                raise
+        time.sleep(0.5)
+
+
+def run_workers(env: Mapping[str, str]) -> int:
+    """Ask every worker and print one line for each."""
+    try:
+        fleet = Fleet(env)
+        workers = fleet.workers()
+    except (ConfigError, OSError, ValueError) as error:
+        print(f"ERROR: {error}", file=sys.stderr)
+        return EXIT_FAILED
+    if not workers:
+        print("There is no worker yet. Connect one: opv worker-token | opv pair", file=sys.stderr)
+        return EXIT_FAILED
+    fleet.refresh(workers, wait=60.0)
+    code = EXIT_OK
+    for worker in workers:
+        contact = fleet.contact(worker)
+        good = fleet.status(worker) is not None and not contact.problem
+        text = "OK" if good else contact.problem or "it did not answer in time"
+        code = code if good else EXIT_PROBLEM
+        print(f"{worker.name}  {worker.address}:{worker.port}  archive {worker.archive_id}  {text}")
+    return code

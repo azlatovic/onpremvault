@@ -11,14 +11,17 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple, Self
 
+from onpremvault.causes import failure_text
 from onpremvault.config import ConfigError, state_folder
 from onpremvault.graph.permissions import PermissionReport
 from onpremvault.history.schema import (
     SCHEMA,
     SCHEMA_VERSION,
     SIGN_INS,
+    add_changes,
     history_file,
     missing_columns,
+    set_identity,
 )
 from onpremvault.history.texts import public_text
 from onpremvault.processes import process_identity
@@ -58,7 +61,7 @@ class Recorder:
         if folder is None:
             return
         try:
-            self._db = _open(folder)
+            self._db = open_history(folder)
         except (OSError, sqlite3.Error, ValueError) as error:
             self._warn(error)
 
@@ -77,12 +80,22 @@ class Recorder:
                 self._db.close()
                 self._db = None
 
+    @property
+    def attempt(self) -> int | None:
+        """The ID of the attempt that ``begin`` recorded."""
+        return self._attempt
+
     # --- an attempt
 
     def begin(self, trigger: str) -> None:
         """Record that a backup starts, before anything else can fail."""
 
         def write(db: sqlite3.Connection) -> None:
+            for old, pid, process in db.execute(
+                "SELECT id, pid, process FROM attempts WHERE outcome IS NULL"
+            ).fetchall():
+                if process is None or process_identity(pid) != process:
+                    db.execute("UPDATE attempts SET outcome = 'interrupted' WHERE id = ?", (old,))
             pid = os.getpid()
             self._attempt = db.execute(
                 "INSERT INTO attempts (started, trigger, pid, process) VALUES (?, ?, ?, ?)",
@@ -94,7 +107,12 @@ class Recorder:
     def finish(
         self, exit_code: int, outcome: str, message: str = "", cause: str | None = None
     ) -> None:
-        """Record how the attempt ended; ``cause`` is the kind of problem, see ``causes``."""
+        """Record how the attempt ended; ``cause`` is the kind of problem, see ``causes``.
+
+        Of a failure, only a fixed text is kept. The full one is in the log.
+        """
+        if outcome == "failed":
+            message = failure_text(cause, message)
         self._update(
             finished=self._now(),
             exit_code=exit_code,
@@ -324,6 +342,8 @@ class Recorder:
             with closing(sqlite3.connect(target)) as copy:
                 db.backup(copy)
                 copy.execute("PRAGMA journal_mode = DELETE")
+                with copy:  # its numbers will be behind if it is ever put back
+                    set_identity(copy)
 
         return self._write(write)
 
@@ -374,7 +394,7 @@ class Recorder:
         return _text(self._clock())
 
 
-def _open(folder: Path) -> sqlite3.Connection:
+def open_history(folder: Path) -> sqlite3.Connection:
     folder.mkdir(0o700, parents=True, exist_ok=True)
     path = history_file(folder)
     path.touch(0o600)
@@ -397,6 +417,7 @@ def _open(folder: Path) -> sqlite3.Connection:
             for table, name, kind in missing_columns(db):
                 db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
             db.execute(SIGN_INS)
+            add_changes(db)
     except BaseException:
         db.close()
         raise

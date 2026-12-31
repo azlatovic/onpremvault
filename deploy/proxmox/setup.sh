@@ -161,7 +161,7 @@ if [ ! -e $SETTINGS ]; then
     fi
     cat >$SETTINGS.new <<SETTINGS
 # Settings of OnPremVault; all of them are explained in .env.example in $APP/repo.
-# After a change: systemctl restart opv-web
+# After a change: systemctl restart opv-worker opv-web
 OPV_TENANT_ID="$tenant"
 OPV_CLIENT_ID="$client"
 OPV_CERT_FILE="$SECRETS/cert.pem"
@@ -243,6 +243,10 @@ runuser -u opv -- "$new/venv/bin/opv" --version >/dev/null
 runuser -u opv -- "$new/venv/bin/python" -c 'import onpremvault.web.command, onpremvault.notify.command'
 
 switch_to() { # units and program always change together
+    if [ ! -e "$1/source/deploy/proxmox/units/opv-worker.service" ]; then # a version without it
+        systemctl disable --quiet --now opv-worker.service 2>/dev/null || true
+        rm -f /etc/systemd/system/opv-worker.service
+    fi
     install -m 0644 "$1"/source/deploy/proxmox/units/opv-* /etc/systemd/system/
     install -m 0755 "$1/source/deploy/proxmox/opv" /usr/local/bin/opv
     ln -sfn "$1" $APP/current.new
@@ -263,18 +267,48 @@ u.urlopen(sys.argv[1], timeout=3, context=ssl._create_unverified_context())' \
     return 1
 }
 
+worker_answers() { # and accepts the token that the page has
+    local result
+    for _ in $(seq 15); do
+        result=0
+        /usr/local/bin/opv workers >/dev/null 2>&1 || result=$?
+        [ "$result" != 0 ] || return 0
+        [ "$result" != 2 ] || return 1 # the page knows no worker yet
+        sleep 1
+    done
+    return 1
+}
+
+start_worker() { # and connect the page with it, unless that was done before
+    systemctl enable --quiet opv-worker.service
+    systemctl restart opv-worker.service
+    worker_answers && return
+    # The token goes through a pipe: it is in no file, argument or output.
+    { /usr/local/bin/opv worker-token 2>/dev/null | /usr/local/bin/opv pair; } && worker_answers
+}
+
+start_services() {
+    # Without an archive there is nothing to answer about; it is created below.
+    if has_archive; then start_worker || return 1; fi
+    systemctl enable --quiet opv-web.service
+    systemctl restart opv-web.service
+    page_answers
+}
+
+has_archive() { grep -q '^OPV_ARCHIVE_ID=.' $SETTINGS; }
+
 if backup_is_running; then
     fail "a backup has started in the meantime; try again when it has ended"
 fi
 step "Services"
 switch_to "$new"
-systemctl enable --quiet opv-web.service
-systemctl restart opv-web.service
-if ! page_answers; then
-    journalctl -u opv-web.service -n 20 --no-pager >&2 || true
+if ! start_services; then
+    journalctl -u opv-worker.service -u opv-web.service -n 30 --no-pager >&2 || true
     if [ -n "$old" ] && [ "$old" != "$new" ] && [ -e "$old/.complete" ]; then
         switch_to "$old"
+        if [ -e /etc/systemd/system/opv-worker.service ]; then systemctl restart opv-worker.service; fi
         systemctl restart opv-web.service
+        page_answers || echo "The previous version does not answer either." >&2
         fail "the status page of version $commit does not start; the previous version is back"
     fi
     fail "the status page does not start"
@@ -282,7 +316,7 @@ fi
 
 # --- archive
 
-if ! grep -q '^OPV_ARCHIVE_ID=.' $SETTINGS; then
+if ! has_archive; then
     content=$(ls -A /data) || fail "cannot read /data"
     if [ -z "$content" ]; then
         step "New archive"
@@ -296,8 +330,7 @@ if ! grep -q '^OPV_ARCHIVE_ID=.' $SETTINGS; then
     else
         fail "/data is not empty; run install.sh again"
     fi
-    systemctl restart opv-web.service
-    page_answers || fail "the status page does not start; see: journalctl -u opv-web"
+    start_services || fail "the status page does not start; see: journalctl -u opv-worker -u opv-web"
 fi
 systemctl enable --quiet --now opv-backup.timer opv-gc.timer opv-notify.timer \
     opv-check.timer

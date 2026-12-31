@@ -9,19 +9,21 @@ import sys
 from collections.abc import Mapping
 from contextlib import suppress
 from dataclasses import asdict, dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from onpremvault.backup import ITEM_KINDS, KINDS, BackupResult, SiteResult, back_up
-from onpremvault.causes import PERMISSION, cause_of
+from onpremvault.causes import BUSY, PERMISSION, cause_of
 from onpremvault.commands import show_progress
 from onpremvault.config import (
     ConfigError,
     ConnectionConfig,
     MissingPermission,
+    load_backup_wait,
     load_connection_config,
     load_mailbox_config,
     load_site_config,
     load_storage_config,
+    state_folder,
 )
 from onpremvault.features import FEATURES
 from onpremvault.graph.auth import (
@@ -35,6 +37,7 @@ from onpremvault.graph.auth import (
 from onpremvault.graph.client import GraphClient, GraphError
 from onpremvault.graph.permissions import PermissionReport, check_permissions
 from onpremvault.history import Recorder, reason
+from onpremvault.managed import effective_env
 from onpremvault.notify.settings import MailStore
 from onpremvault.processes import Terminated, terminate_like_interrupt
 from onpremvault.storage import (
@@ -44,6 +47,7 @@ from onpremvault.storage import (
     ScopeSummary,
     describe_error,
 )
+from onpremvault.waiting import FIRST, FREE, NOT_NEEDED, Waiting
 from onpremvault.writer import describe_unexpected
 
 log = logging.getLogger(__name__)
@@ -63,7 +67,10 @@ def run_backup(env: Mapping[str, str], trigger: str = "manual") -> int:
     try:
         with terminate_like_interrupt():
             recorder.begin(trigger)
-            end = _back_up(env, recorder)
+            if trigger == "scheduled":
+                end = _wait_and_back_up(env, recorder)
+            else:
+                end = _back_up(env, recorder)
     except Exception as error:
         end = _End(EXIT_FAILED, "failed", describe_unexpected(error), cause_of(error))
         raise
@@ -87,9 +94,55 @@ class _End:
     run_id: str = ""
 
 
+def _wait_and_back_up(env: Mapping[str, str], recorder: Recorder) -> _End:
+    """Back up when no other command writes to the archive any more, unless that did the work."""
+    try:
+        waiting = Waiting(env, state_folder(env), recorder.attempt, load_backup_wait(env))
+        while True:
+            state = waiting.wait()
+            if state != FREE:
+                return _after_waiting(state, waiting)
+            end = _back_up(env, recorder)
+            if end.outcome != "busy" or waiting.is_over():
+                return end
+            waiting.pause()
+    except (ConfigError, sqlite3.Error) as error:
+        # The history or a setting cannot be read. The backup itself reports a wrong setting.
+        log.warning("this backup does not wait for others: %s", error)
+        return _back_up(env, recorder)
+    except KeyboardInterrupt as error:
+        return _interrupted(error)
+
+
+def _after_waiting(state: str, waiting: Waiting) -> _End:
+    began = f"{waiting.other.astimezone():%Y-%m-%d %H:%M}" if waiting.other else "unknown"
+    if state == NOT_NEEDED:
+        text = f"not needed: the backup of {began} was running and is complete"
+        print(text)
+        return _End(EXIT_OK, "busy", text)
+    minutes = waiting.limit // timedelta(minutes=1)
+    if state == FIRST:
+        text = (
+            f"not started after {minutes} minutes: the first full backup of this archive, "
+            f"begun {began}, is still running"
+        )
+        print(text)
+        return _End(EXIT_OK, "busy", text)
+    text = f"not started after {minutes} minutes: another opv command is still running"
+    print(f"ERROR: {text}", file=sys.stderr)
+    return _End(EXIT_FAILED, "failed", text, BUSY)
+
+
+def _interrupted(error: KeyboardInterrupt) -> _End:
+    print("Interrupted. The next run continues from here.", file=sys.stderr)
+    by = "SIGTERM" if isinstance(error, Terminated) else "Ctrl+C"
+    return _End(EXIT_FAILED, "stopped", f"stopped by {by}")
+
+
 def _back_up(env: Mapping[str, str], recorder: Recorder) -> _End:
     started = False
     try:
+        env = effective_env(env)
         connection = load_connection_config(env)
         enabled = {feature.name for feature in connection.features}
         mailboxes = load_mailbox_config(env) if enabled & KINDS.keys() else None
@@ -153,9 +206,7 @@ def _back_up(env: Mapping[str, str], recorder: Recorder) -> _End:
         cause = None if outcome == "busy" else cause_of(error)
         return _End(EXIT_FAILED, outcome, "; ".join(text.splitlines()), cause)
     except KeyboardInterrupt as error:
-        print("Interrupted. The next run continues from here.", file=sys.stderr)
-        by = "SIGTERM" if isinstance(error, Terminated) else "Ctrl+C"
-        return _End(EXIT_FAILED, "stopped", f"stopped by {by}")
+        return _interrupted(error)
     print_result(result)
     _record_messages(recorder, result)
     problems = [f"{result.run.errors} errors"] if result.run.errors else []

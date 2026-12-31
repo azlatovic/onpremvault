@@ -2,6 +2,7 @@
 
 import sqlite3
 from pathlib import Path
+from uuid import uuid4
 
 FILE_NAME = "history.sqlite"
 SCHEMA_VERSION = 1
@@ -15,6 +16,9 @@ SCHEMA_VERSION = 1
 # messages  what the run detail shows
 # sign_ins  every sign-in of 'opv backup' and 'opv check'; cause: NULL if everything was fine,
 #           "permission" if the sign-in worked but a permission is missing
+# identity  a random ID of this file; a restored copy gets a new one
+# changes   the newest change of each attempt; the numbers only rise, so whoever knows the last
+#           one can ask for everything after it. Triggers write it, also for an older opv.
 # samples   free space, archive size, certificate and permissions; NULL if not known then
 # Times are UTC in ISO format, so that they sort as text.
 # An earlier version must still be able to write to the file after a rollback. So the version stays
@@ -23,6 +27,28 @@ SCHEMA_VERSION = 1
 SIGN_INS = """
 CREATE TABLE IF NOT EXISTS sign_ins (time TEXT NOT NULL, source TEXT NOT NULL, cause TEXT);
 """
+_NUMBER = """
+    INSERT INTO changes
+        SELECT {attempt}, (SELECT coalesce(max(number), 0) + 1 FROM changes) WHERE true
+        ON CONFLICT (attempt) DO UPDATE SET number = excluded.number;
+"""
+CHANGES = (
+    "CREATE TABLE IF NOT EXISTS identity (id TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS changes (attempt INTEGER PRIMARY KEY, number INTEGER NOT NULL)",
+    "CREATE INDEX IF NOT EXISTS changes_number ON changes (number)",
+    *(
+        f"CREATE TRIGGER IF NOT EXISTS {table}_{action} AFTER {action} ON {table}"
+        f" BEGIN {_NUMBER.format(attempt=attempt)} END"
+        for table, action, attempt in (
+            ("attempts", "insert", "NEW.id"),
+            ("attempts", "update", "NEW.id"),
+            ("results", "insert", "NEW.attempt"),
+            ("results", "update", "NEW.attempt"),
+            ("results", "delete", "OLD.attempt"),
+            ("messages", "insert", "NEW.attempt"),
+        )
+    ),
+)
 LATER_COLUMNS = (("results", "unhashed", "INTEGER"), ("attempts", "cause", "TEXT"))
 
 SCHEMA = f"""
@@ -63,6 +89,25 @@ def missing_columns(db: sqlite3.Connection) -> list[tuple[str, str, str]]:
 
 def lacks_sign_ins(db: sqlite3.Connection) -> bool:
     return not db.execute("SELECT 1 FROM main.sqlite_master WHERE name = 'sign_ins'").fetchone()
+
+
+def lacks_changes(db: sqlite3.Connection) -> bool:
+    return not db.execute("SELECT 1 FROM main.sqlite_master WHERE name = 'changes'").fetchone()
+
+
+def add_changes(db: sqlite3.Connection) -> None:
+    """Add the numbers of changes to a file that has none, in the transaction of the caller."""
+    new = lacks_changes(db)
+    for statement in CHANGES:
+        db.execute(statement)
+    if new:
+        db.execute("INSERT INTO changes SELECT id, row_number() OVER (ORDER BY id) FROM attempts")
+        set_identity(db)
+
+
+def set_identity(db: sqlite3.Connection) -> None:
+    db.execute("DELETE FROM identity")
+    db.execute("INSERT INTO identity VALUES (?)", (str(uuid4()),))
 
 
 def history_file(folder: Path) -> Path:

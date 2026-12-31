@@ -1,0 +1,26 @@
+[Unit]
+Description=OnPremVault worker: answers the status page about this archive
+Documentation=https://github.com/azlatovic/onpremvault
+# After going back to an older version there is nothing to start.
+ConditionPathExists=/opt/onpremvault/current/source/src/onpremvault/worker
+
+[Service]
+User=opv
+Group=opv
+UMask=0027
+EnvironmentFile=/etc/onpremvault/opv.env
+WorkingDirectory=/var/lib/onpremvault
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+# A backup that the status page asks for is started from here.
+ReadWritePaths=/data /var/lib/onpremvault
+ExecStart=/opt/onpremvault/current/venv/bin/opv worker
+Restart=on-failure
+RestartSec=10
+# That backup continues when this service is restarted.
+KillMode=process
+
+[Install]
+WantedBy=multi-user.target

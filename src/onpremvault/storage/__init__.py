@@ -14,6 +14,7 @@ from onpremvault.storage.gc import DeletionResult, GarbageReport
 from onpremvault.storage.guard import DiskState, Guard
 from onpremvault.storage.retention import Retention
 from onpremvault.storage.run import Run, RunSummary, ScopeSummary
+from onpremvault.storage.settings_log import record_settings_change
 from onpremvault.storage.view import ViewResult
 from onpremvault.storage.writer import Incoming
 
@@ -38,4 +39,5 @@ __all__ = [
     "ViewResult",
     "create_archive",
     "describe_error",
+    "record_settings_change",
 ]
