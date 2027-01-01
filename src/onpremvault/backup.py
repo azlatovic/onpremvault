@@ -6,6 +6,7 @@ from collections.abc import Callable, Iterable, Mapping, Set
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field, fields
 
+from onpremvault.causes import LOCKED
 from onpremvault.config import MailboxConfig, SiteConfig
 from onpremvault.graph.client import GraphClient, GraphError
 from onpremvault.history import PartKey, Recorder
@@ -16,8 +17,8 @@ from onpremvault.mail.mailboxes import Mailbox, Selection, select_mailboxes
 from onpremvault.mail.messages import back_up_mail
 from onpremvault.sharepoint.library import OneDriveJob, SiteJob
 from onpremvault.sharepoint.onedrive import NoDrive, select_onedrives
-from onpremvault.sharepoint.sites import Site, SiteSelection, select_sites
-from onpremvault.storage import Archive, RunSummary, ScopeSummary
+from onpremvault.sharepoint.sites import Site, SiteSelection, folder_name, select_sites
+from onpremvault.storage import Archive, Run, RunSummary, ScopeSummary
 from onpremvault.writer import FATAL, Writer, describe_unexpected
 
 log = logging.getLogger(__name__)
@@ -59,6 +60,7 @@ class SiteResult:
     summary: ScopeSummary = field(default_factory=ScopeSummary)
     errors: int = 0
     reasons: Counter[str] = field(default_factory=Counter)  # the kinds of errors
+    locked: bool = False  # in Microsoft 365; the archive keeps the last state
 
 
 @dataclass
@@ -111,6 +113,11 @@ def back_up(
     }
     writer = Writer(archive, client.stop)
     try:
+        locked = {
+            PartKey("site", key): path
+            for path, key in writer.call(_find_sites, writer.run, sites.locked).items()
+        }
+        names |= locked
         recorder.run_started(writer.run.run_id, names)
         backup = _Backup(client, writer, set(features), recorder, all_users=all_users)
         for kind, problems in (
@@ -124,7 +131,9 @@ def back_up(
         if mailbox_config:
             backup.note_unselected(mailboxes.mailboxes)
         if site_config:
-            backup.note_unselected_libraries("sp", "site", {site.key for site in sites.sites})
+            backup.note_unselected_libraries(
+                "sp", "site", {part.key for part in names if part.kind == "site"}
+            )
         if onedrive_config:
             users = {user.user_id for user in onedrives.mailboxes}
             backup.note_unselected_libraries("od", "OneDrive", users)
@@ -136,6 +145,7 @@ def back_up(
                 sharepoint,
                 all_onedrives=onedrive_config is not None and onedrive_config.wanted is None,
             )
+        libraries |= {part: SiteResult(path, locked=True) for part, path in locked.items()}
         summary = writer.call(writer.run.finish_run)
     finally:
         writer.close()
@@ -150,7 +160,14 @@ def back_up(
     parts |= {
         part: (names[part], result.summary, result.errors) for part, result in libraries.items()
     }
-    recorder.results(summary, parts, skipped)
+    causes = {part: LOCKED for part, result in libraries.items() if result.locked}
+    for part in causes:
+        last = recorder.last_success(part)
+        state = (
+            f"its last state, of {last.astimezone():%Y-%m-%d %H:%M}," if last else "what is stored"
+        )
+        backup.notes.append(f"{names[part]}: locked in Microsoft 365; {state} is kept")
+    recorder.results(summary, parts, skipped, causes)
 
     def of_kind(kind: str) -> list[SiteResult]:
         found = [result for part, result in libraries.items() if part.kind == kind]
@@ -293,14 +310,14 @@ class _Backup:
         except NoDrive:
             raise
         except GraphError as error:
-            job.error(key, error)
+            job.failed(key, error)
         except FATAL as error:
             self._writer.stop(error)
             raise
         except Exception as error:
             job.error(key, describe_unexpected(error))
         log.info("%s %s: done, %d errors", what, name, job.errors)
-        return SiteResult(name, errors=job.errors, reasons=job.reasons)
+        return SiteResult(name, errors=job.errors, reasons=job.reasons, locked=job.locked)
 
     def _back_up(self, mailbox: Mailbox) -> MailboxResult | None:
         """Back up one mailbox; return None if the user has none."""
@@ -359,6 +376,20 @@ class _Backup:
                 "which is not backed up yet"
             )
             writer.call(writer.run.set_delta_link, name, "shown")
+
+
+def _find_sites(run: Run, paths: Iterable[str]) -> dict[str, str]:
+    """Return the keys of sites by path, from the archive: Graph does not say them if locked.
+
+    A site that is not in the archive gets its path as the key.
+    """
+    found = {path: path for path in paths}
+    wanted = {folder_name(path).casefold(): path for path in found}
+    for scope in run.scopes("sp:") if wanted else []:
+        folder = next(run.items(scope)).path.split("/")[1].casefold()
+        if folder in wanted:
+            found[wanted[folder]] = scope.split(":")[1]
+    return found
 
 
 def _progress(

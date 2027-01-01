@@ -9,11 +9,12 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from onpremvault.causes import failure_text
+from onpremvault.causes import LOCKED, failure_text
 from onpremvault.history.schema import (
     CHANGES,
     SCHEMA,
     SCHEMA_VERSION,
+    SUCCESS,
     history_file,
     lacks_changes,
     lacks_sign_ins,
@@ -86,6 +87,7 @@ class Part:
     unhashed: int | None
     placeholders: int | None
     errors: int | None
+    cause: str | None = None  # "locked", or None
 
 
 @dataclass(frozen=True)
@@ -295,8 +297,7 @@ class History:
                 f"""
                 WITH parts AS (
                     SELECT r.kind, r.key, min(a.started) AS first, max(a.started) AS last,
-                        max(CASE WHEN r.state = 'done' AND r.complete AND r.errors = 0
-                            AND a.outcome IN ('ok', 'problem') THEN a.finished END) AS success
+                        max(CASE WHEN {SUCCESS} THEN a.finished END) AS success
                     FROM results r JOIN attempts a ON a.id = r.attempt
                     GROUP BY r.kind, r.key),
                 covered AS (
@@ -307,7 +308,12 @@ class History:
                     UNION ALL
                     SELECT 'onedrive', max(started) FROM attempts
                         WHERE onedrives IN ('off', 'complete'))
-                SELECT p.first, p.success, covered.time > p.last AS off, {_PART}, {_ATTEMPT}
+                SELECT p.first, p.success, covered.time > p.last AS off,
+                    (SELECT w.cause FROM results w JOIN attempts b ON b.id = w.attempt
+                        WHERE w.kind = p.kind AND w.key = p.key
+                        AND b.outcome IN ('ok', 'problem')
+                        ORDER BY b.started DESC LIMIT 1) AS known_cause,
+                    {_PART}, {_ATTEMPT}
                 FROM parts p JOIN covered ON covered.kind = p.kind
                 JOIN results r ON r.kind = p.kind AND r.key = p.key
                 JOIN attempts a ON a.id = r.attempt AND a.started = p.last
@@ -423,11 +429,13 @@ def _part(row: tuple[Any, ...]) -> Part:
 def _status(
     row: tuple[Any, ...], now: datetime, max_age: timedelta, first_backup: bool
 ) -> PartStatus:
-    first, success, off, *rest = row
+    first, success, off, cause, *rest = row
     part, attempt = _part(tuple(rest[:_PARTS])), _attempt(tuple(rest[_PARTS:]))
     last_success = _time(success)
     if off:
         level, text = "off", "Not selected"
+    elif cause == LOCKED:  # as of the last finished run, so a running one changes nothing yet
+        level, text = "warning", "Locked, errors" if part.errors else "Locked in Microsoft 365"
     elif not first_backup and now - (last_success or datetime.fromisoformat(first)) > max_age:
         level, text = "critical", "Overdue" if last_success else "Never succeeded"
     elif attempt.outcome == "running":

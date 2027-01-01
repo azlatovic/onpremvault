@@ -18,6 +18,7 @@ from requests.auth import AuthBase
 from onpremvault.graph.auth import USER_AGENT, SignInUnavailable, TokenSource
 
 GRAPH_URL = "https://graph.microsoft.com/v1.0"
+LOCKED_STATUS = 423  # of a site or OneDrive that an administrator or Microsoft locked
 RETRY_STATUSES = frozenset({429, 500, 502, 503, 504})
 MAX_ATTEMPTS = 8
 MAX_BACKOFF = 120.0

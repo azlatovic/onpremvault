@@ -274,6 +274,8 @@ def _part(part: dict[str, Any]) -> dict[str, Any]:
     for name in PART_FIELDS:
         if name in ("complete", "stored", "stored_size"):
             values[name] = number(part.get(name))
+        elif name == "cause":  # an older worker does not send it
+            values[name] = text_or_none(part.get(name), 50)
         elif name not in PART_TEXTS:
             values[name] = number_or_none(part.get(name))
     return values

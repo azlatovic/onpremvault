@@ -18,6 +18,7 @@ from onpremvault.history.schema import (
     SCHEMA,
     SCHEMA_VERSION,
     SIGN_INS,
+    SUCCESS,
     add_changes,
     history_file,
     missing_columns,
@@ -195,11 +196,14 @@ class Recorder:
         run: "RunSummary",
         parts: Mapping[PartKey, tuple[str, ScopeSummary, int]],
         incomplete: Set[str] = frozenset(),
+        causes: Mapping[PartKey, str] | None = None,
     ) -> None:
         """Record a finished run: name, numbers and errors of every part.
 
-        ``incomplete`` are the kinds of parts of which something was skipped.
+        ``incomplete`` are the kinds of parts of which something was skipped. ``causes`` has the
+        parts that could not be read for a reason that is not an error, such as a lock.
         """
+        causes = causes or {}
 
         def write(db: sqlite3.Connection) -> None:
             # Not the numbers of the run itself: it also counts files made from an item.
@@ -219,7 +223,8 @@ class Recorder:
                     part,
                     name=name,
                     state="done",
-                    complete=part.kind not in incomplete,
+                    complete=part.kind not in incomplete and part not in causes,
+                    cause=causes.get(part),
                     items=summary.items,
                     size=summary.size,
                     added=summary.added,
@@ -232,6 +237,20 @@ class Recorder:
                 )
 
         self._write(write, attempt=True)
+
+    def last_success(self, part: PartKey) -> datetime | None:
+        """Return when a mailbox, site or OneDrive was last backed up without a problem."""
+        found: list[str | None] = []
+        self._write(
+            lambda db: found.extend(
+                db.execute(
+                    "SELECT max(a.finished) FROM results r JOIN attempts a ON a.id = r.attempt"
+                    f" WHERE r.kind = ? AND r.key = ? AND {SUCCESS}",
+                    part,
+                ).fetchone()
+            )
+        )
+        return datetime.fromisoformat(found[0]) if found and found[0] else None
 
     def import_runs(
         self, runs: Iterable["RunInfo"], totals: Callable[[], Mapping[str, ScopeSummary]]

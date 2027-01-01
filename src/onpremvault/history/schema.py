@@ -7,13 +7,16 @@ from uuid import uuid4
 FILE_NAME = "history.sqlite"
 SCHEMA_VERSION = 1
 
+# A part r of an attempt a that was backed up without a problem.
+SUCCESS = "r.state = 'done' AND r.complete AND r.errors = 0 AND a.outcome IN ('ok', 'problem')"
+
 # attempts  every start of 'opv backup'; imported ones are runs from before this file existed
 #           outcome: NULL while running, ok, problem, failed, busy (another one was running)
 #                    or stopped
 #           cause: the kind of problem, see causes.py; NULL if there was none
 #           mailboxes, sites, onedrives: off, skipped, incomplete (some were not found) or complete
 # results   one mailbox, site or OneDrive in one attempt; numbers of the archive are NULL until
-#           the end
+#           the end; cause: "locked" if Microsoft 365 refused it for that reason, or NULL
 # messages  what the run detail shows
 # sign_ins  every sign-in of 'opv backup' and 'opv check'; cause: NULL if everything was fine,
 #           "permission" if the sign-in worked but a permission is missing
@@ -52,6 +55,7 @@ CHANGES = (
 )
 LATER_COLUMNS = (
     ("results", "unhashed", "INTEGER"),
+    ("results", "cause", "TEXT"),
     ("attempts", "cause", "TEXT"),
     ("attempts", "onedrives", "TEXT"),
 )
@@ -71,6 +75,7 @@ CREATE TABLE results (
     stored INTEGER NOT NULL DEFAULT 0, stored_size INTEGER NOT NULL DEFAULT 0,
     items INTEGER, size INTEGER, added INTEGER, changed INTEGER, deleted INTEGER,
     unverified INTEGER, unhashed INTEGER, placeholders INTEGER, errors INTEGER,
+    cause TEXT,
     PRIMARY KEY (attempt, kind, key));
 CREATE INDEX results_part ON results (kind, key, attempt);
 CREATE TABLE messages (attempt INTEGER NOT NULL, level TEXT NOT NULL, text TEXT NOT NULL);

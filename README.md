@@ -197,6 +197,9 @@ SharePoint alone, list the features in `OPV_FEATURES`, for example `sharepoint` 
 - The files are in `onedrive/<address>/` and are treated like those of a SharePoint library. OneDrive
   sites are never part of the SharePoint backup, so nothing is stored twice.
 - With `all`, users without a OneDrive are left out. A listed user without one is an error.
+- A OneDrive can be locked in Microsoft 365, for example because its user was blocked or has left. That
+  is not an error: its last state stays in the archive, the page shows "Locked in Microsoft 365", and there
+  is one mail when it starts and one when it is solved. Locked SharePoint sites are treated the same way.
 - If a user is deleted or no longer chosen, the last state stays in the archive.
 - It needs `Sites.Read.All`, as SharePoint does. Microsoft's documentation does not promise that this is
   enough for OneDrive. If Microsoft refuses it one day, `opv check` and the page say that

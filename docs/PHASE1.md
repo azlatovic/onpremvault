@@ -172,6 +172,9 @@ the first backup runs; the first tenant is not affected.
 - `opv check` and the page name missing permissions; running the script again with `-ClientId` adds them
 - Sizes per user before turning it on (`opv onedrive-sizes`, or on the page)
 
+- Locked OneDrives and sites (HTTP 423) keep their last state; not an error, one mail when it starts and
+  one when it is solved
+
 **Accept:** the sizes are shown while it is off; a chosen OneDrive is backed up, and a second run
 downloads nothing; changed, moved and deleted files as in M5; nothing is stored twice; a permission that
 is missing is named, and running the script again adds it.
@@ -204,6 +207,7 @@ about this worker, the other workers and the admin go on; the archive can be use
 - To Do tasks as JSON (feature `todo`, off by default). Needs `Tasks.Read.All`.
 - After M5: optional feature `sizing` (off by default) with the command `opv estimate`,
   which estimates the backup size from Graph usage reports. Needs `Reports.Read.All`.
+- TOTP as a second factor for the login of the status page.
 
 ## Not in phase 1
 

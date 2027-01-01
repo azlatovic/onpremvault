@@ -15,7 +15,7 @@ from io import BytesIO
 from itertools import batched
 from typing import Any
 
-from onpremvault.graph.client import GraphClient, GraphError, ResyncRequired
+from onpremvault.graph.client import LOCKED_STATUS, GraphClient, GraphError, ResyncRequired
 from onpremvault.history.texts import reason
 from onpremvault.mail.mailboxes import Mailbox
 from onpremvault.sharepoint.items import DriveItem, read_item
@@ -50,6 +50,7 @@ class LibraryJob:
         self.prefix = f"{kind}:{owner}:"
         self.downloads = downloads
         self.errors = 0
+        self.locked = False  # by an administrator, or because its owner was blocked or has left
         self.reasons: Counter[str] = Counter()
         self._lock = threading.Lock()
 
@@ -59,7 +60,7 @@ class LibraryJob:
         try:
             library.back_up()
         except GraphError as error:
-            self.error(library.scope, error)
+            self.failed(library.scope, error)
         except FATAL:
             raise
         except Exception as error:
@@ -75,6 +76,14 @@ class LibraryJob:
                 return False
             raise
         return True
+
+    def failed(self, key: str, error: GraphError) -> None:
+        """Record that a library or its owner cannot be read: as locked, or else as an error."""
+        if error.status == LOCKED_STATUS:
+            log.warning("%s: locked in Microsoft 365; its last state is kept", key)
+            self.locked = True
+        else:
+            self.error(key, error)
 
     def error(self, key: str, message: object) -> None:
         """Record that something could not be read; what is stored of it stays valid."""
@@ -108,7 +117,7 @@ class SiteJob(LibraryJob):
             try:
                 exists = self.exists(f"/drives/{url_id(scope.removeprefix(self.prefix))}")
             except GraphError as error:
-                self.error(scope, error)
+                self.failed(scope, error)
                 continue
             if exists:
                 log.info("%s is no longer listed but still exists; keeping its items", scope)
@@ -177,6 +186,7 @@ class _Library:
         self.scope = f"{job.prefix}{drive_id}"
         self._tree = _Tree(base, {})
         self._hold = False  # do not advance the delta link
+        self._locked = False  # since the round was read
 
     def back_up(self) -> None:
         """Store what is new and record what is gone.
@@ -236,7 +246,7 @@ class _Library:
                     )
                 ]
             except GraphError as error:
-                is_package = entries[folder].kind != "folder"
+                is_package = entries[folder].kind != "folder" and error.status != LOCKED_STATUS
                 if error.status == 404 or (is_package and 400 <= error.status < 500):
                     log.info("%s: a new folder cannot be listed: %s", self.scope, error)
                     continue
@@ -369,6 +379,9 @@ class _Library:
 
     def _download(self, entry: DriveItem, item: Item) -> None:
         """Download one file. Its problems are recorded; only fatal ones are raised."""
+        if self._locked:
+            self._keep_for_later(item.key)
+            return
         try:
             try:
                 self._fetch(entry, item)
@@ -377,7 +390,10 @@ class _Library:
                     raise
                 log.info("%s: deleted before it could be downloaded", item.key)
         except (GraphError, NotEnoughSpace) as error:
-            self._fail(item.key, error)
+            if isinstance(error, GraphError) and self._is_locked(error):
+                self._keep_for_later(item.key)
+            else:
+                self._fail(item.key, error)
         except FATAL as error:
             self._job.writer.stop(error)  # the other downloads must not go on waiting
             raise
@@ -428,6 +444,24 @@ class _Library:
 
     def _item_url(self, entry: DriveItem) -> str:
         return f"{self._url}/items/{url_id(entry.id)}"
+
+    def _is_locked(self, error: GraphError) -> bool:
+        """Tell whether the library was locked in the meantime, and not only this file."""
+        if error.status != LOCKED_STATUS:
+            return False
+        try:
+            self._job.client.get_json(f"{self._url}/root/children", params={"$top": "1"})
+        except GraphError as again:
+            if again.status == LOCKED_STATUS:
+                self._locked = True
+                self._job.failed(self.scope, again)
+                return True
+        return False
+
+    def _keep_for_later(self, key: str) -> None:
+        """Leave an item as it is, and read its change again next time."""
+        self._hold = True
+        self._job.writer.call(self._protect, key)
 
     def _fail(self, key: str, message: object) -> None:
         self._hold = True

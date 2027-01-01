@@ -9,7 +9,7 @@ from urllib.parse import quote
 
 from onpremvault.config import MailboxConfig
 from onpremvault.features import FEATURES, Feature
-from onpremvault.graph.client import GraphClient, GraphError
+from onpremvault.graph.client import LOCKED_STATUS, GraphClient, GraphError
 from onpremvault.mail.mailboxes import Mailbox, Selection, Wording, select_users
 
 log = logging.getLogger(__name__)
@@ -77,7 +77,8 @@ def measure(client: GraphClient) -> Sizes:
             if isinstance(found, GraphError):
                 log.warning("%s: the size of the OneDrive is not known: %s", user.address, found)
                 sizes.failed += 1
-                refused = found
+                if found.status != LOCKED_STATUS:  # that says nothing about the others
+                    refused = found
             elif found is not None:
                 sizes.used[user.address] = found
     if refused and not sizes.used:
@@ -122,6 +123,8 @@ def find_refused(
             except NoDrive:
                 continue
             except GraphError as error:
+                if error.status == LOCKED_STATUS:
+                    continue
                 if error.status != 403:
                     raise
                 refused = True

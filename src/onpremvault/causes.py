@@ -9,7 +9,7 @@ import sqlite3
 
 from onpremvault.config import ConfigError, MissingPermission
 from onpremvault.graph.auth import AuthError, CertificateProblem, SignInUnavailable
-from onpremvault.graph.client import RETRY_STATUSES, GraphError
+from onpremvault.graph.client import LOCKED_STATUS, RETRY_STATUSES, GraphError
 from onpremvault.storage.errors import (
     ArchiveError,
     DiskFailed,
@@ -32,6 +32,7 @@ ARCHIVE = "archive"
 INDEX = "index"
 SETTINGS = "settings"
 BUSY = "busy"
+LOCKED = "locked"
 OTHER = "other"
 
 # The problems of the connection to Microsoft 365 that 'opv check --connection' can find, too.
@@ -50,6 +51,7 @@ _TEXTS = {
     INDEX: "the local index could not be used",
     SETTINGS: "the settings are not complete or not valid",
     BUSY: "another backup is still running",
+    LOCKED: "locked in Microsoft 365",
     OTHER: "the reason is in the log on the server",
 }
 
@@ -91,6 +93,8 @@ def _cause_of_answer(status: int) -> str:
         return SIGN_IN
     if status == 403:
         return PERMISSION
+    if status == LOCKED_STATUS:
+        return LOCKED
     return NETWORK if status == 0 or status in RETRY_STATUSES else OTHER
 
 
