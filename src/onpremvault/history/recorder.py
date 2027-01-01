@@ -11,7 +11,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple, Self
 
-from onpremvault.causes import failure_text
+from onpremvault.causes import DEPARTED, failure_text
 from onpremvault.config import ConfigError, state_folder
 from onpremvault.graph.permissions import PermissionReport
 from onpremvault.history.schema import (
@@ -135,15 +135,24 @@ class Recorder:
         """Say whether ``mailboxes``, ``sites`` and ``onedrives`` are off, skipped or complete."""
         self._update(**kinds)
 
-    def run_started(self, run_id: str, parts: Mapping[PartKey, str]) -> None:
-        """Record the run of this attempt and what it is going to back up, with names."""
+    def run_started(
+        self, run_id: str, parts: Mapping[PartKey, str], departed: Set[PartKey] = frozenset()
+    ) -> None:
+        """Record the run of this attempt and what it is going to back up, with names.
+
+        ``departed`` are those of which only the last state exists, in the archive.
+        """
 
         def write(db: sqlite3.Connection) -> None:
             db.execute("UPDATE attempts SET run = ? WHERE id = ?", (run_id, self._attempt))
             db.executemany(
-                "INSERT INTO results (attempt, kind, key, name, state)"
-                " VALUES (?, ?, ?, ?, 'waiting')",
-                [(self._attempt, *part, name) for part, name in parts.items()],
+                "INSERT INTO results (attempt, kind, key, name, state, cause)"
+                " VALUES (?, ?, ?, ?, ?, ?)",
+                [
+                    (self._attempt, *part, name)
+                    + (("done", DEPARTED) if part in departed else ("waiting", None))
+                    for part, name in parts.items()
+                ],
             )
 
         self._write(write, attempt=True)
@@ -237,6 +246,21 @@ class Recorder:
                 )
 
         self._write(write, attempt=True)
+
+    def known_parts(self) -> dict[PartKey, tuple[str, str | None]]:
+        """Return name and cause of everything ever backed up, as of its last finished run."""
+        found: dict[PartKey, tuple[str, str | None]] = {}
+
+        def read(db: sqlite3.Connection) -> None:
+            for kind, key, name, cause in db.execute(
+                "SELECT r.kind, r.key, r.name, r.cause FROM results r"
+                " JOIN attempts a ON a.id = r.attempt WHERE a.outcome IN ('ok', 'problem')"
+                " ORDER BY a.started"
+            ):
+                found[PartKey(kind, key)] = (name, cause)
+
+        self._write(read)
+        return found
 
     def last_success(self, part: PartKey) -> datetime | None:
         """Return when a mailbox, site or OneDrive was last backed up without a problem."""

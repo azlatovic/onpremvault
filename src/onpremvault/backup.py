@@ -2,12 +2,13 @@
 
 import logging
 from collections import Counter
-from collections.abc import Callable, Iterable, Mapping, Set
+from collections.abc import Callable, Container, Iterable, Mapping, Set
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field, fields
 
-from onpremvault.causes import LOCKED
+from onpremvault.causes import DEPARTED, LOCKED, cause_text
 from onpremvault.config import MailboxConfig, SiteConfig
+from onpremvault.departed import find_departed
 from onpremvault.graph.client import GraphClient, GraphError
 from onpremvault.history import PartKey, Recorder
 from onpremvault.mail.calendars import back_up_calendars
@@ -36,6 +37,13 @@ KINDS: dict[str, tuple[str, Callable[[MailboxJob], None]]] = {
 
 # The kinds of scopes with files, and what the history calls their owners.
 LIBRARIES = {"sp": "site", "od": "onedrive"}
+
+# All kinds of scopes, and what the history calls their owners.
+SCOPES = {kind: "mailbox" for kind, _ in KINDS.values()} | LIBRARIES
+
+PREFIXES = {"site": "site ", "onedrive": "OneDrive "}  # of names that come from the archive
+
+LISTED = "listed"  # it still exists, so there is nothing to ask
 
 # The kinds of scopes whose entries are items for people. An .ics or .vcf file is not one: it is
 # made from an event or contact, which counts already.
@@ -118,7 +126,26 @@ def back_up(
             for path, key in writer.call(_find_sites, writer.run, sites.locked).items()
         }
         names |= locked
-        recorder.run_started(writer.run.run_id, names)
+        others = _find_others(
+            writer,
+            recorder,
+            names,
+            {
+                "mailbox": mailboxes.listed if mailbox_config else None,
+                "site": frozenset() if site_config else None,
+                "onedrive": onedrives.listed if onedrive_config else None,
+            },
+        )
+        site_host = next((site.id.split(",")[0] for site in sites.sites), None)
+        before = {part for part, (_, cause) in others.items() if cause == DEPARTED}
+        departed = find_departed(
+            sharepoint,
+            [part for part, (_, cause) in others.items() if cause != LISTED],
+            before,
+            site_host,
+        )
+        gone = {part: others[part][0] for part in sorted(departed)}
+        recorder.run_started(writer.run.run_id, names | gone, departed)
         backup = _Backup(client, writer, set(features), recorder, all_users=all_users)
         for kind, problems in (
             ("mailbox", mailboxes.problems),
@@ -128,15 +155,9 @@ def back_up(
             for problem in problems:
                 name = problem.partition(":")[0]
                 writer.call(writer.run.record_error, f"{kind}:{name}", problem)
-        if mailbox_config:
-            backup.note_unselected(mailboxes.mailboxes)
-        if site_config:
-            backup.note_unselected_libraries(
-                "sp", "site", {part.key for part in names if part.kind == "site"}
-            )
-        if onedrive_config:
-            users = {user.user_id for user in onedrives.mailboxes}
-            backup.note_unselected_libraries("od", "OneDrive", users)
+        for part, (name, _) in others.items():
+            if part not in departed:
+                backup.notes.append(f"{name}: not backed up in this run; its last state is kept")
         with recorder.following(lambda: _progress(writer.run.progress(), names)):
             results, libraries = backup.run(
                 mailboxes.mailboxes,
@@ -160,13 +181,16 @@ def back_up(
     parts |= {
         part: (names[part], result.summary, result.errors) for part, result in libraries.items()
     }
+    parts |= {part: (name, _sum_part(summary, part), 0) for part, name in gone.items()}
+    names |= gone
     causes = {part: LOCKED for part, result in libraries.items() if result.locked}
-    for part in causes:
+    causes |= dict.fromkeys(gone, DEPARTED)
+    for part, cause in causes.items():
         last = recorder.last_success(part)
         state = (
             f"its last state, of {last.astimezone():%Y-%m-%d %H:%M}," if last else "what is stored"
         )
-        backup.notes.append(f"{names[part]}: locked in Microsoft 365; {state} is kept")
+        backup.notes.append(f"{names[part]}: {cause_text(cause)}; {state} is kept")
     recorder.results(summary, parts, skipped, causes)
 
     def of_kind(kind: str) -> list[SiteResult]:
@@ -270,38 +294,6 @@ class _Backup:
                 raise
         return results, libraries
 
-    def note_unselected(self, mailboxes: list[Mailbox]) -> None:
-        """Mention mailboxes that are in the archive but not part of this run."""
-        selected = {mailbox.user_id for mailbox in mailboxes}
-        run = self._writer.run
-
-        def find() -> dict[str, str]:
-            found: dict[str, str] = {}
-            for kind, _ in KINDS.values():
-                for scope in run.scopes(f"{kind}:"):
-                    user_id = scope.split(":")[1]
-                    if user_id not in selected and user_id not in found:
-                        found[user_id] = next(run.items(scope)).path.split("/")[1]
-            return found
-
-        for address in self._writer.call(find).values():
-            self.notes.append(f"{address}: not backed up in this run; its last state is kept")
-
-    def note_unselected_libraries(self, kind: str, what: str, selected: set[str]) -> None:
-        """Mention sites or OneDrives that are in the archive but not part of this run."""
-        run = self._writer.run
-
-        def find() -> dict[str, str]:
-            found: dict[str, str] = {}
-            for scope in run.scopes(f"{kind}:"):
-                key = scope.split(":")[1]
-                if key not in selected and key not in found:
-                    found[key] = next(run.items(scope)).path.split("/")[1]
-            return found
-
-        for name in self._writer.call(find).values():
-            self.notes.append(f"{what} {name}: not backed up in this run; its last state is kept")
-
     def _back_up_libraries(self, name: str, key: str, job: SiteJob | OneDriveJob) -> SiteResult:
         what = LIBRARIES[job.kind]
         log.info("%s %s: started", what, name)
@@ -378,6 +370,43 @@ class _Backup:
             writer.call(writer.run.set_delta_link, name, "shown")
 
 
+def _find_others(
+    writer: Writer,
+    recorder: Recorder,
+    selected: Container[PartKey],
+    listed: Mapping[str, Set[str] | None],
+) -> dict[PartKey, tuple[str, str | None]]:
+    """Return what was backed up before but is not part of this run: its name and last cause.
+
+    ``listed`` has the IDs that Microsoft listed in this run, by kind, and None for a kind that is
+    turned off. The cause of those is ``LISTED``.
+    """
+    known = recorder.known_parts()
+
+    def find(run: Run) -> dict[PartKey, str]:
+        found: dict[PartKey, str] = {}
+        for kind, what in SCOPES.items():
+            for scope in run.scopes(f"{kind}:") if listed[what] is not None else []:
+                part = PartKey(what, scope.split(":")[1])
+                if part not in selected and part not in found:
+                    folder = next(run.items(scope)).path.split("/")[1]
+                    found[part] = PREFIXES.get(what, "") + folder
+        return found
+
+    stored = writer.call(find, writer.run)
+    # A OneDrive that was locked from the start is in the history but not in the archive.
+    for part, (name, _) in known.items():
+        if listed.get(part.kind) is not None and part not in selected:
+            stored[part] = name
+    return {
+        part: (
+            name,
+            LISTED if part.key in (listed[part.kind] or ()) else known.get(part, ("", None))[1],
+        )
+        for part, name in stored.items()
+    }
+
+
 def _find_sites(run: Run, paths: Iterable[str]) -> dict[str, str]:
     """Return the keys of sites by path, from the archive: Graph does not say them if locked.
 
@@ -403,6 +432,12 @@ def _progress(
         before = total.get(part, (0, 0))
         total[part] = (before[0] + (items if kind in ITEM_KINDS else 0), before[1] + size)
     return total
+
+
+def _sum_part(summary: RunSummary, part: PartKey) -> ScopeSummary:
+    return (
+        _sum_scopes(summary, part.key) if part.kind == "mailbox" else _sum_libraries(summary, part)
+    )
 
 
 def _sum_scopes(summary: RunSummary, user_id: str) -> ScopeSummary:

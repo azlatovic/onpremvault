@@ -223,6 +223,11 @@ class FakeSharePoint:
                 site = self._find(id)
                 drives = [d for d in site.drives.values() if d.id not in site.unlisted]
                 return self._page([{"id": d.id, "name": d.name} for d in drives], request)
+            case ["sites", id] if "," in id:
+                for site in self._all_sites():
+                    if site.id == id:
+                        return Reply(json=site.to_json())
+                return graph_error(404, "itemNotFound")
             case ["sites", *rest]:
                 host, _, where = "/".join(rest).partition(":")
                 for site in self._all_sites():

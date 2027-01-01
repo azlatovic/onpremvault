@@ -200,6 +200,9 @@ SharePoint alone, list the features in `OPV_FEATURES`, for example `sharepoint` 
 - A OneDrive can be locked in Microsoft 365, for example because its user was blocked or has left. That
   is not an error: its last state stays in the archive, the page shows "Locked in Microsoft 365", and there
   is one mail when it starts and one when it is solved. Locked SharePoint sites are treated the same way.
+- If a user, OneDrive or site no longer exists, the page shows "No longer in Microsoft 365" with the date of the
+  last state, which is kept. The backup asks for its ID to be sure. "Not selected" is only what you excluded
+  or did not choose.
 - If a user is deleted or no longer chosen, the last state stays in the archive.
 - It needs `Sites.Read.All`, as SharePoint does. Microsoft's documentation does not promise that this is
   enough for OneDrive. If Microsoft refuses it one day, `opv check` and the page say that

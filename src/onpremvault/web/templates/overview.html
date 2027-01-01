@@ -70,7 +70,7 @@
 <table>
 <tr><th>Name</th><th>Status</th><th>Last run</th><th>Last success</th><th class="n">Items</th><th class="n">Size</th><th class="n">Added</th><th class="n">Changed</th><th class="n">Deleted</th><th class="n">Errors</th></tr>
 {% for row in rows %}
-<tr><td>{{ row.name }}</td><td><span class="status {{ row.level }}">{{ row.text }}</span></td><td class="when"><a href="{{ link("/runs/%d"|format(row.last.id)) }}">{{ row.last.started|time }}</a></td><td class="when">{{ row.last_success|time }}</td><td class="n">{{ row.part.items|number }}</td><td class="n">{{ row.part.size|size }}</td><td class="n">{{ row.part.added|number }}</td><td class="n">{{ row.part.changed|number }}</td><td class="n">{{ row.part.deleted|number }}</td><td class="n">{{ row.part.errors|number }}</td></tr>
+<tr><td>{{ row.name }}</td><td><span class="status {{ row.level }}">{{ row.text }}</span>{% if row.part.cause == "departed" %} <span class="muted">{% if row.last_success %}Last state kept, of {{ row.last_success|time }}{% else %}What is stored is kept{% endif %}</span>{% endif %}</td><td class="when"><a href="{{ link("/runs/%d"|format(row.last.id)) }}">{{ row.last.started|time }}</a></td><td class="when">{{ row.last_success|time }}</td><td class="n">{{ row.part.items|number }}</td><td class="n">{{ row.part.size|size }}</td><td class="n">{{ row.part.added|number }}</td><td class="n">{{ row.part.changed|number }}</td><td class="n">{{ row.part.deleted|number }}</td><td class="n">{{ row.part.errors|number }}</td></tr>
 {% endfor %}
 </table>
 </section>
