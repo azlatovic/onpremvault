@@ -1,9 +1,11 @@
 {% extends "base.html" %}
 {% from "macros.html" import settings_tabs, run_script %}
 {% block title %}Microsoft 365{% endblock %}
+{% block heading %}Microsoft 365: {{ view.worker.name }}{% endblock %}
+{% block worker %}{% endblock %}
 {% macro lists(name, title, all, hint, example) %}
 <label class="check"><input type="checkbox" name="{{ name }}_all" value="yes"{% if form.get(name + "_all") %} checked{% endif %}{% if settings.locked %} disabled{% endif %}> {{ all }}<span class="hint">{{ hint }}</span></label>
-<label>Only these {{ title }} <textarea name="{{ name }}" rows="3" spellcheck="false" placeholder="{{ example }}"{% if settings.locked %} disabled{% endif %}>{{ form.get(name, "") }}</textarea><span class="hint">Used if the box above is not checked. Separated by commas or lines.</span></label>
+<label>Only these {{ title }} <textarea name="{{ name }}" rows="3" spellcheck="false" placeholder="{{ example }}"{% if name in unchosen %} aria-invalid="true" aria-describedby="{{ name }}_problem" autofocus{% endif %}{% if settings.locked %} disabled{% endif %}>{{ form.get(name, "") }}</textarea><span class="hint">Used if the box above is not checked. Separated by commas or lines.</span>{% if name in unchosen %}<span class="status critical" id="{{ name }}_problem">{{ unchosen[name] }}</span>{% endif %}</label>
 <label>Except <textarea name="{{ name }}_excluded" rows="2" spellcheck="false"{% if settings.locked %} disabled{% endif %}>{{ form.get(name + "_excluded", "") }}</textarea></label>
 {% endmacro %}
 {% block main %}
@@ -49,11 +51,11 @@
 {% endif %}
 {% if settings %}
 <section>
-<h2>What is backed up</h2>
+<h2>What is backed up for {{ view.worker.name }}</h2>
 {% if settings.locked %}<p class="status warning">The settings are locked in this worker and can be changed only there, with 'opv settings'.</p>{% endif %}
 <form class="fields" method="post" action="/microsoft">
 <input type="hidden" name="token" value="{{ token }}">
-<input type="hidden" name="worker" value="{{ worker_id }}">
+<input type="hidden" name="worker" value="{{ view.worker.archive_id }}">
 <input type="hidden" name="revision" value="{{ form.get("revision", "") }}">
 <label>Client ID <input name="client_id" value="{{ form.get("client_id", "") }}" autocomplete="off" spellcheck="false"{% if settings.locked %} disabled{% endif %}><span class="hint">A new one is saved only if signing in with it works.</span></label>
 {% for feature in features %}
@@ -63,7 +65,7 @@
 {{ lists("sites", "sites", "All SharePoint sites", "Also new ones.", "https://example.sharepoint.com/sites/team") }}
 {% if settings.knows_onedrive %}{{ lists("onedrives", "OneDrive users", "OneDrive of all users", "Also new ones. See the sizes below first.", "user@example.com") }}{% endif %}
 <p class="muted">What is no longer chosen stays in the archive. Every change is recorded there.</p>
-<button{% if settings.locked %} disabled{% endif %}>Save</button>
+<button{% if settings.locked %} disabled{% endif %}>Save for {{ view.worker.name }}</button>
 </form>
 </section>
 {% if settings.knows_onedrive and settings.client_id %}

@@ -417,7 +417,11 @@ def test_page_turns_it_on(page: str) -> None:
     form = form_of(page)
     assert "onedrive" not in form and "onedrives_all" not in form
     answer = post(page, "/microsoft", **form | {"onedrive": "yes"})
-    assert answer.status_code == 400 and "OPV_ONEDRIVES is not set" in answer.text
+    assert answer.status_code == 400 and "OPV_" not in answer.text
+    field = answer.text[answer.text.index('<textarea name="onedrives"') :]
+    assert "Choose users: all or a list of addresses." in field[: field.index("</label>")]
+    assert answer.text.count('aria-invalid="true"') == 1 and settings_file() == {}
+    assert 'name="onedrive" value="yes" checked' in answer.text  # what was entered stays
     form |= {"onedrive": "yes", "onedrives": "ana@example.com", "onedrives_excluded": ""}
     assert "Saved." in post(page, "/microsoft", **form).text
     assert settings_file()["onedrives"] == ["ana@example.com"]

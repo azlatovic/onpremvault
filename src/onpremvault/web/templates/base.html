@@ -25,9 +25,9 @@
 {% endif %}
 </div></header>
 <main>
-<h1>{{ self.title() }}</h1>
+<h1>{% block heading %}{{ self.title() }}{% endblock %}</h1>
 {% if view %}
-{% if view.workers|length > 1 %}<p class="muted">Worker: {{ view.worker.name }}</p>{% endif %}
+{% block worker %}{% if view.workers|length > 1 %}<p class="muted">Worker: {{ view.worker.name }}</p>{% endif %}{% endblock %}
 {% if view.contact.problem %}
 <section class="critical">
 <span class="status critical">The worker {{ view.worker.name }} cannot be used: {{ view.contact.problem }}</span>
