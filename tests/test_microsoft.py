@@ -26,6 +26,7 @@ from test_notify import world as world  # noqa: PLC0414 - a fixture
 from web_tools import browser, serve_page, token
 from worker_tools import other_env, pair, paired_worker, running_worker
 
+from onpremvault.admin.pairing import WorkerStore
 from onpremvault.cli import main
 from onpremvault.entra import make_script
 from onpremvault.entra.links import Links
@@ -71,10 +72,11 @@ def post(url: str, path: str, **form: str) -> requests.Response:
     return browser.post(f"{url}{path}", data=data, headers={"Origin": url}, timeout=20)
 
 
-def form_of(url: str) -> dict[str, str]:
+def form_of(url: str, worker: str = "") -> dict[str, str]:
     """Return what a browser would send if nothing is changed."""
-    text = browser.get(f"{url}/microsoft", timeout=20).text
+    text = browser.get(f"{url}/microsoft", params={"worker": worker}, timeout=20).text
     text = text[text.index('action="/microsoft"') :]
+    text = text[: text.index("</form>")]
     found = dict(re.findall(r'type="hidden" name="(\w+)" value="([^"]*)"', text))
     found |= dict(re.findall(r'type="checkbox" name="(\w+)" value="(yes)" checked', text))
     found |= dict(re.findall(r'<input name="(\w+)" value="([^"]*)"', text))
@@ -173,6 +175,20 @@ def test_nothing_left_to_back_up(page: str) -> None:
     assert answer.status_code == 400 and settings_file() == {}
 
 
+@pytest.mark.parametrize(
+    ("feature", "name", "text"),
+    [("mail", "mailboxes", "Choose mailboxes: all"), ("sharepoint", "sites", "Choose sites: all")],
+)
+def test_empty_list_is_marked(page: str, feature: str, name: str, text: str) -> None:
+    form = form_of(page) | {feature: "yes", name: ""}
+    form.pop(f"{name}_all")
+    answer = post(page, "/microsoft", **form)
+    assert answer.status_code == 400 and "OPV_" not in answer.text
+    field = answer.text[answer.text.index(f'<textarea name="{name}"') :]
+    assert text in field[: field.index("</label>")]
+    assert settings_file() == {}
+
+
 def test_locked(page: str, monkeypatch: pytest.MonkeyPatch) -> None:
     form = form_of(page)
     monkeypatch.setenv("OPV_WORKER_SETTINGS_LOCKED", "1")
@@ -258,6 +274,23 @@ def test_two_tenants_are_not_mixed(setup: Setup, tmp_path: Path) -> None:
         assert b'$Permissions = @("Sites.Read.All")' in script
         text = browser.get(f"{url}/microsoft?worker={second}", timeout=20).text
         assert text.count(f'name="worker" value="{second}"') == 4
+
+        # Which tenant it is stands in the heading and on the button, also after the Mail tab.
+        assert "<h1>Microsoft 365: other</h1>" in text and ">Save for other</button>" in text
+        assert f'href="/settings?worker={second}"' in text
+        mail = browser.get(f"{url}/settings?worker={second}", timeout=20).text
+        assert f'href="/microsoft?worker={second}"' in mail
+        form = form_of(url, second)
+        assert "other: Saved." in post(url, "/microsoft", **form).text
+
+        # A page that was open when its tenant was removed changes no other tenant.
+        WorkerStore.from_env(os.environ).remove(second)
+        first = form_of(url)
+        form |= {"revision": first["revision"], "mail": "yes", "mailboxes_all": "yes"}
+        del form["sharepoint"]
+        answer = post(url, "/microsoft", **form)
+        assert answer.status_code == 409 and "not connected any more" in answer.text
+        assert settings_file() == {} and form_of(url) == first
 
 
 # --- the script

@@ -722,6 +722,8 @@ class Pages:
     ) -> Response:
         # Attempts have numbers of their own in every worker, so links must say which one.
         which = {"worker": view.worker.archive_id} if view and len(view.workers) > 1 else {}
+        if view is None and (chosen := request.query_params.get("worker", "")):
+            which = {"worker": chosen}  # pages about no worker keep the choice in their links
 
         def link(path: str, **parameters: object) -> str:
             query = urlencode(parameters | which)

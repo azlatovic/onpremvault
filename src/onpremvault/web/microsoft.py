@@ -43,6 +43,13 @@ NOTICES = {
     '"Run now" on the overview.',
 }
 
+# What to say next to a list that is used but empty.
+UNCHOSEN = {
+    "mailboxes": "Choose mailboxes: all or a list of addresses.",
+    "sites": "Choose sites: all or a list of site addresses.",
+    "onedrives": "Choose users: all or a list of addresses.",
+}
+
 
 class MicrosoftPages:
     """Uses the forms, the login and the workers of the other pages."""
@@ -56,6 +63,8 @@ class MicrosoftPages:
     def show(self, request: Request) -> Response:
         view = self._pages.view(request)
         notice = NOTICES.get(request.query_params.get("notice", ""), "")
+        if notice:
+            notice = f"{view.worker.name}: {notice}"
         return self._page(request, view, notice=notice)
 
     def _page(
@@ -67,6 +76,7 @@ class MicrosoftPages:
         form: Mapping[str, str] | None = None,
         notice: str = "",
         problems: list[str] | None = None,
+        unchosen: Mapping[str, str] | None = None,
     ) -> Response:
         client = self._pages.client(view.worker)
         settings, certificate, script, sizes = None, None, None, None
@@ -102,6 +112,7 @@ class MicrosoftPages:
             sign_in=view.history.sign_in(),
             notice=notice,
             problems=problems,
+            unchosen=unchosen or {},
         )
 
     async def save(self, request: Request) -> Response:
@@ -112,11 +123,22 @@ class MicrosoftPages:
 
     def _save(self, request: Request, form: Mapping[str, str]) -> Response:
         view = self._pages.view(request, form.get("worker", ""))
+        if form.get("worker") != view.worker.archive_id:
+            # Without this, the change would go to the first tenant in the list.
+            text = (
+                "Nothing was saved: the tenant of the page you used is not connected any more. "
+                f"This page is about {view.worker.name}."
+            )
+            return self._page(request, view, 409, problems=[text])
         client = self._pages.client(view.worker)
         notice = "saved"
         try:
             before = client.settings()
             changes = _changes(form, before)
+            unchosen = {name: text for name, text in UNCHOSEN.items() if changes.get(name) == []}
+            if unchosen and not before.locked:
+                text = "Nothing was saved. Something is not chosen yet; see the marked field below."
+                return self._page(request, view, 400, form=form, problems=[text], unchosen=unchosen)
             after = client.change_settings(form.get("revision", ""), changes)
             new_client = after.client_id != before.client_id
             if new_client:
