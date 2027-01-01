@@ -111,10 +111,25 @@ class Login:
         self._all_failures: deque[datetime] = deque(maxlen=ALL_TRIES)
 
     def try_password(self, password: str, client: str) -> tuple[str | None, str]:
-        """Return the secret for the cookie of a new session, or None and the reason.
+        """Return the secret for the cookie of a new session, or None and the reason."""
+        version, problem = self.check_password(password, client)
+        if version is None:
+            return None, problem
+        secret = secrets.token_urlsafe(32)
+        now = self._clock()
+        with self._lock:
+            alive = [(key, each) for key, each in self._sessions.items() if each.ends > now]
+            self._sessions = dict(alive[-MAX_SESSIONS + 1 :])
+            self._sessions[_key(secret)] = Session(
+                secrets.token_urlsafe(32), now + SESSION, version
+            )
+        return secret, ""
+
+    def check_password(self, password: str, client: str) -> tuple[str | None, str]:
+        """Return the version of the password if it is right, or None and the reason.
 
         ``client`` is the address of the visitor. Each one has its own limit, and there is one for
-        all together. Whoever is logged in already is not affected.
+        all together. Whoever is logged in already stays logged in.
         """
         visitor = client_group(client)
         if waiting := self._waiting(visitor):
@@ -129,17 +144,9 @@ class Login:
                 self._count_failure(visitor)
                 return None, self._waiting(visitor) or WRONG
             self._failures.pop(visitor, None)
+            return version, ""
         finally:
             self._checking.release()
-        secret = secrets.token_urlsafe(32)
-        now = self._clock()
-        with self._lock:
-            alive = [(key, each) for key, each in self._sessions.items() if each.ends > now]
-            self._sessions = dict(alive[-MAX_SESSIONS + 1 :])
-            self._sessions[_key(secret)] = Session(
-                secrets.token_urlsafe(32), now + SESSION, version
-            )
-        return secret, ""
 
     def session(self, secret: str) -> Session | None:
         """Return the session of a cookie if it is still valid."""

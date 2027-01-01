@@ -1,0 +1,119 @@
+{% extends "base.html" %}
+{% block title %}Export{% endblock %}
+{% block heading %}Export: {{ view.worker.name }}{% endblock %}
+{% block worker %}{% endblock %}
+{% block head %}{% if reload %}<meta http-equiv="refresh" content="10;url={{ link("/export", source=source) }}">{% endif %}{% endblock %}
+{% macro hidden() %}<input type="hidden" name="token" value="{{ token }}"><input type="hidden" name="worker" value="{{ view.worker.archive_id }}">{% endmacro %}
+{% block main %}
+{% if notice %}<section class="notice" role="status">{{ notice }}</section>{% endif %}
+{% if problem %}<section class="critical" role="alert"><span class="status critical">{{ problem }}</span></section>{% endif %}
+{% if view.workers|length > 1 %}
+<nav class="ranges" aria-label="Tenant">
+{% for each in view.workers %}
+<a href="/export?worker={{ each.archive_id }}"{% if each == view.worker %} aria-current="true"{% endif %}>{{ each.name }}</a>
+{% endfor %}
+</nav>
+{% endif %}
+{% if allowed is sameas false %}
+<section>
+<h2>Exports are off</h2>
+<p>An export copies mail or files from the archive into one file that you download here. Whoever controls this page could then read the whole archive, so only the worker itself can turn exports on. In the container of {{ view.worker.name }}, set this in <code>/etc/onpremvault/opv.env</code>:</p>
+<pre>OPV_WORKER_EXPORTS="1"</pre>
+<p class="muted">It applies at once. Set it to "0" when you do not need exports any more.</p>
+</section>
+{% endif %}
+{% for each in exports %}
+{% set it = each.it %}
+<section id="e{{ it.id }}"{% if it.state == "failed" %} class="critical"{% endif %}>
+<h2>{{ it.requested|time }}</h2>
+<p>
+{% if it.state == "running" %}<span class="status warning">Running{% if it.phase == "checking" %}: preparing{% elif it.percent is not none %}: {{ it.percent }} %{% endif %}</span>
+{% elif it.state == "ready" and it.by == "admin" %}<span class="status good">Ready</span>
+{% elif it.state == "ready" %}<span class="status good">Written inside the worker</span>
+{% elif it.state == "confirmed" %}<span class="status good">Confirmed</span>
+{% elif it.state == "expired" %}<span class="status off">The link has expired, and the file is removed</span>
+{% elif it.state == "cancelled" %}<span class="status off">Cancelled{% if each.reason %}: {{ each.reason }}{% endif %}</span>
+{% else %}<span class="status critical">There is no export{% if each.reason %}: {{ each.reason }}{% endif %}</span>
+{% endif %}
+<span class="muted">{% if it.items is not none %}{{ it.items|number }} items, {{ it.size|size }}{% elif it.planned_items is not none %}at most {{ it.planned_items|number }} items, {{ it.planned_size|size }}{% endif %}{% if it.by == "admin" %}. Requested from {{ it.client }}{% else %}. Made with 'opv export'{% endif %}{% if it.downloaded and it.state != "confirmed" %}. Downloaded, not confirmed{% endif %}</span>
+</p>
+<ul class="muted">{% for line in each.what %}<li>{{ line }}</li>{% endfor %}</ul>
+{% if it.left_out %}<p class="status warning">{{ it.left_out|number }} items are missing or damaged in the archive and were left out. They are listed in export.txt in the file.</p>{% endif %}
+{% if it.by == "admin" and it.state == "ready" %}
+{% if each.granted %}
+<p><a class="button" href="{{ link("/export/%s/file"|format(it.id)) }}">Download {{ each.file_name }}</a> <span class="muted">until {{ it.expires|time }}</span></p>
+{% else %}
+<form class="fields" method="post" action="/export/{{ it.id }}/unlock">{{ hidden() }}
+<label>Password <input type="password" name="password" autocomplete="current-password" required><span class="hint">You have logged in again since this export was started.</span></label>
+<button>Allow the download</button></form>
+{% endif %}
+{% endif %}
+{% if it.by == "admin" and it.state in ("ready", "expired") and (it.state == "ready" or it.downloaded) %}
+<details{% if it.downloaded %} open{% endif %}>
+<summary>Confirm the saved file</summary>
+<p>Only a confirmed file counts as exported. Run this in PowerShell, and paste its whole output below. If the browser has saved the file under another name or in another folder, change that in the command.</p>
+<pre>Get-FileHash -Algorithm SHA256 "$HOME\Downloads\{{ each.file_name }}"</pre>
+<form class="fields" method="post" action="/export/{{ it.id }}/confirm">{{ hidden() }}
+<label>Output <textarea name="output" rows="5" spellcheck="false" required></textarea></label>
+<button>Confirm</button></form>
+</details>
+{% endif %}
+{% if it.by == "admin" and it.state in ("running", "ready") %}
+<form method="post" action="/export/{{ it.id }}/cancel">{{ hidden() }}<button>{{ "Cancel" if it.state == "running" else "Remove the file" }}</button></form>
+{% endif %}
+</section>
+{% endfor %}
+{% if allowed and running %}
+<p class="muted">Another export can be started when this one has ended. Load this page again to see how far it is.</p>
+{% elif allowed %}
+<section>
+<h2>New export</h2>
+<nav class="ranges" aria-label="Kind">
+{% for name, title in sources.items() %}
+<a href="{{ link("/export", source=name) }}"{% if name == source %} aria-current="true"{% endif %}>{{ title }}</a>
+{% endfor %}
+</nav>
+{% if not owners %}
+<p class="muted">There is nothing of this kind in the archive.</p>
+{% else %}
+<form class="fields" method="post" action="/export/check">{{ hidden() }}
+<input type="hidden" name="source" value="{{ source }}">
+<fieldset>
+<legend>{{ sources[source] }}</legend>
+<label class="check"><input type="radio" name="owners" value="all"{% if form.get("owners") == "all" %} checked{% endif %}> All</label>
+<label class="check"><input type="radio" name="owners" value="some"{% if form.get("owners") != "all" %} checked{% endif %}> Only these<span class="hint">If it is a single one, you can choose folders in the next step.</span></label>
+<div class="choices">
+{% for owner in owners %}
+<label class="check"><input type="checkbox" name="owner" value="{{ owner }}"{% if owner in chosen %} checked{% endif %}> {{ owner }}</label>
+{% endfor %}
+</div>
+</fieldset>
+<fieldset>
+<legend>State</legend>
+{% if source == "mail" %}
+<label class="check"><input type="radio" name="state" value="date"{% if form.get("state") != "everything" %} checked{% endif %}> As at the end of this day</label>
+<label>Day <input type="date" name="date" value="{{ form.get("date") or today }}"></label>
+<label class="check"><input type="radio" name="state" value="everything"{% if form.get("state") == "everything" %} checked{% endif %}> Everything ever archived<span class="hint">Also what was deleted, and earlier versions.</span></label>
+{% else %}
+<label>As at the end of <input type="date" name="date" value="{{ form.get("date") or today }}"></label>
+{% endif %}
+</fieldset>
+{% if source == "mail" %}
+<fieldset>
+<legend>Mail</legend>
+<label>Received from <input type="date" name="first" value="{{ form.get("first", "") }}"></label>
+<label>Received to <input type="date" name="last" value="{{ form.get("last", "") }}"><span class="hint">Both days are included. Empty: no limit.</span></label>
+<label class="check"><input type="checkbox" name="pim" value="yes"{% if form.get("pim") %} checked{% endif %}> Also calendars and contacts<span class="hint">As .ics and .vcf files. The days above also apply to events.</span></label>
+<label>Format <select name="format">
+<option value="zip">ZIP with one .eml file per mail</option>
+<option value="mbox"{% if form.get("format") == "mbox" %} selected{% endif %}>ZIP with one MBOX file per folder</option>
+</select></label>
+</fieldset>
+{% endif %}
+<button>Next: check</button>
+</form>
+{% endif %}
+</section>
+{% endif %}
+{% if not exports and allowed is not none %}<p class="muted">There were no exports in the last 30 days.</p>{% endif %}
+{% endblock %}

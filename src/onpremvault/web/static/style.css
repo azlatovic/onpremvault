@@ -113,3 +113,7 @@ svg text { fill: var(--muted); font-size: 11px; }
 .dot { fill: var(--series); stroke: var(--surface); stroke-width: 2; }
 .area { fill: transparent; }
 .area:hover { fill: var(--text); fill-opacity: 0.08; }
+fieldset { display: grid; gap: 10px; margin: 0; padding: 12px 14px; border: 1px solid var(--line); border-radius: 6px; }
+.choices { display: grid; gap: 6px; max-height: 320px; overflow: auto; overflow-wrap: anywhere; }
+summary { cursor: pointer; }
+details, section > form { margin-bottom: 12px; }

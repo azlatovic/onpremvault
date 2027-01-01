@@ -26,6 +26,7 @@ class NotifyState:
     last_mail: str = ""
     error: str = ""
     joined: dict[str, str] = field(default_factory=dict)  # when each worker was first seen
+    exports: dict[str, str] = field(default_factory=dict)  # what was said about each export
 
     def time(self, name: str) -> datetime | None:
         value = getattr(self, name)
@@ -39,7 +40,7 @@ def load_state(folder: Path) -> NotifyState:
         state = NotifyState(**{f.name: data[f.name] for f in fields(NotifyState) if f.name in data})
         for name in ("since", "checked", "last_mail"):
             state.time(name)
-        if not all(isinstance(each, dict) for each in (state.sent, state.joined)):
+        if not all(isinstance(each, dict) for each in (state.sent, state.joined, state.exports)):
             return NotifyState()
         for since in state.joined.values():
             datetime.fromisoformat(since)

@@ -9,6 +9,7 @@ from datetime import UTC, datetime
 from onpremvault.admin.fleet import Fleet
 from onpremvault.admin.pairing import Worker
 from onpremvault.config import ConfigError, load_max_age, state_folder
+from onpremvault.notify import exports
 from onpremvault.notify.problems import find_problems, without_names
 from onpremvault.notify.settings import MailStore, SmtpSettings
 from onpremvault.notify.smtp import MailError, send
@@ -62,6 +63,32 @@ def _notify(env: Mapping[str, str], now: datetime) -> int:
         name = sender_name(settings)
         if len(workers) > 1:
             name = f"{name}, {worker.name}"
+
+        def tell(subject: str, text: str) -> None:
+            if warning := send(settings, store.password(settings), subject, text):
+                log.warning("%s", warning)
+
+        save_state(folder, state)  # as below: without it, the same mail would come every time
+        try:
+            count = exports.tell(
+                worker,
+                state,
+                names=settings.names,
+                name=name,
+                send=tell,
+                save=lambda: save_state(folder, state),
+            )
+        except MailError as error:
+            errors.append(str(error))
+            print(
+                f"ERROR: {worker.name}: the mail about an export was not sent and will be tried "
+                f"again: {error}",
+                file=sys.stderr,
+            )
+            code, count = 1, 0
+        if count:
+            state.last_mail = now.isoformat()
+            print(f"{worker.name}: sent {count} about exports.")
         since = datetime.fromisoformat(state.joined[worker.archive_id])
         sent = _sent_about(state, worker)
         found = find_problems(
@@ -115,6 +142,7 @@ def _adopt_older_state(state: NotifyState, workers: list[Worker]) -> None:
         state.joined.setdefault(worker.archive_id, state.checked)
     state.joined = {key: since for key, since in state.joined.items() if key in ids}
     state.sent = {key: text for key, text in state.sent.items() if key.partition("/")[0] in ids}
+    state.exports = {key: t for key, t in state.exports.items() if key.partition("/")[0] in ids}
 
 
 def _sent_about(state: NotifyState, worker: Worker) -> dict[str, str]:

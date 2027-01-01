@@ -1,0 +1,40 @@
+{% extends "base.html" %}
+{% block title %}Export{% endblock %}
+{% block heading %}Export: {{ view.worker.name }}{% endblock %}
+{% block worker %}{% endblock %}
+{% block main %}
+{% if problem %}<section class="critical" role="alert"><span class="status critical">{{ problem }}</span></section>{% endif %}
+<section>
+<h2>Check</h2>
+<ul>{% for line in what %}<li>{{ line }}</li>{% endfor %}</ul>
+<table>
+{% if preview.run %}<tr><th>Backup</th><td>{{ preview.run }} (UTC)</td></tr>{% endif %}
+<tr><th>Items</th><td>{{ "at most " if chosen.pim and chosen.received != (none, none) else "" }}{{ preview.items|number }}</td></tr>
+<tr><th>Size</th><td>{{ preview.size|size }}</td></tr>
+<tr><th>Free on the disk of the archive</th><td>{{ preview.free|size }}, of which {{ preview.keep|size }} stay reserved for backups</td></tr>
+</table>
+{% if not preview.fits %}<p class="status critical">There is not enough free space for this export.</p>{% endif %}
+{% if not preview.items %}<p class="status warning">Nothing matches this selection.</p>{% endif %}
+<form class="fields" method="post" action="/export/start" autocomplete="off">
+<input type="hidden" name="token" value="{{ token }}">
+<input type="hidden" name="worker" value="{{ view.worker.archive_id }}">
+<input type="hidden" name="selection" value="{{ selection }}">
+{% if folders %}
+<fieldset>
+<legend>Folders</legend>
+<label class="check"><input type="radio" name="folders" value="all"{% if chosen.folders is none %} checked{% endif %}> All</label>
+<label class="check"><input type="radio" name="folders" value="some"{% if chosen.folders is not none %} checked{% endif %}> Only these, each with everything below it</label>
+<div class="choices">
+{% for folder in folders %}
+<label class="check"><input type="checkbox" name="folder" value="{{ folder }}"{% if chosen.folders is not none and folder in chosen.folders %} checked{% endif %}> {{ folder }}</label>
+{% endfor %}
+</div>
+<button name="count" value="1" formnovalidate>Count again</button>
+</fieldset>
+{% endif %}
+<label>Password <input type="password" name="password" autocomplete="current-password" required><span class="hint">It is asked for every export.</span></label>
+<div class="buttons"><button{% if not preview.fits or not preview.items %} disabled{% endif %}>Start export</button> <a href="{{ link("/export", source=chosen.source) }}">Back</a></div>
+</form>
+<p class="muted">The export is recorded in the archive, and a mail about it is sent if mails are on.</p>
+</section>
+{% endblock %}

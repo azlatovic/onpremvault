@@ -18,6 +18,9 @@
 </table>
 </section>
 {% endif %}
+{% if view.status and view.status.exports %}
+<section class="notice"><span class="status warning">Exports are on for {{ view.worker.name }}: whoever controls this page can read its archive.</span> <span class="muted">Turn them off in the worker when they are not needed. <a href="{{ link("/export") }}">Exports</a></span></section>
+{% endif %}
 {% if waiting %}
 <section class="notice"><span class="status warning">Waiting for Microsoft 365: enter the client ID under <a href="{{ link("/microsoft") }}">Settings &gt; Microsoft 365</a></span></section>
 {% endif %}
