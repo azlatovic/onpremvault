@@ -35,7 +35,8 @@ All of them are off by default and are set per tenant.
   export that is `confirmed`. A newer version of it has another hash and is therefore not exported.
 - The current version of an item that still exists is never ripe, except under the rule for departed owners.
 
-**"Gone" needs proof.** Silence never means deleted (ADR 0001), and here neither:
+**"Gone" needs proof.** The page calls these "No longer in Microsoft 365". Silence never means deleted
+(ADR 0001), and here neither:
 
 - For every owner in the archive that a run did not find, the backup asks Microsoft 365 for exactly this ID.
   Only a 404 answer means gone. It is noted in `run.json` in an additional field.

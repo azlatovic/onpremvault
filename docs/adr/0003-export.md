@@ -19,13 +19,15 @@ for every worker that allows exports. This ADR decides how to keep the damage sm
 ### Off by default, and only the worker can turn it on
 
 - A worker exports only with `OPV_WORKER_EXPORTS=1` in `/etc/onpremvault/opv.env`. Without it, every call
-  about exports answers 409 with the reason, and the page says how to turn it on.
+  about exports answers 409 with the reason, and the page says how to turn it on. Only the list of past
+  exports can always be read: what has left an archive must stay visible.
 - The installer asks for it when it creates a worker; the default is no. Existing workers stay without.
 - There is no call that changes it, and `GET status` only says whether it is on. The worker reads it from
   the file for every call, like the settings lock, so turning it off applies at once. If the file cannot be
   read, exports are off.
 - `opv export` inside the worker always works: whoever has a shell there can read the archive anyway.
-  It leaves the same record.
+  It leaves the same record. Its file goes to a folder that the person names, outside the archive, and
+  `opv export-confirm` confirms it. The page lists such an export but has no file of it.
 
 ### What can be chosen
 
@@ -65,8 +67,8 @@ for every worker that allows exports. This ADR decides how to keep the damage sm
 - `POST exports` records the request and starts `opv export` as a process of its own with low priority,
   like a backup. It continues if `opv worker` restarts. One export per worker at a time.
 - It only reads the archive, so it may run beside a backup. What it exports was decided at its start.
-- It holds a shared lock, `.system/export.lock`. `opv gc --delete` and a purge need it alone and refuse while
-  an export runs.
+- It holds the lock `.system/export.lock`, which the worker takes and passes to the process. `opv gc --delete`
+  and a purge take the same lock and refuse while an export runs.
 - **Staging** is `/data/exports/<export id>/` (0700, files 0600), next to `store/` and `runs/` and never
   inside them. It is not part of the archive: nothing there is needed to read it, and `reindex`, `view`
   and `gc` ignore it. A free-space check comes first: the sum of all sizes must fit, and the warning limit
@@ -97,7 +99,7 @@ The worker knows only that it handed over every byte, not that a file was saved.
   Get-FileHash -Algorithm SHA256 "$HOME\Downloads\<file name>"
   ```
 
-  and a field for its whole output. The worker looks for the hash in it and compares. The page does not
+  and a field for its whole output. The admin takes the hash from it, and only the worker compares. The page does not
   show the right hash, since it could then be copied without looking at the file.
 - The file stays until it is confirmed or the link expires, so a failed save needs no new export.
   Confirming is also possible later: the worker remembers the hash.
@@ -112,8 +114,9 @@ The worker knows only that it handed over every byte, not that a file was saved.
   ```json
   {"export": "2027-01-04_0912", "op": "requested", "time": "2027-01-04T09:12:07Z",
    "by": "admin", "admin": "192.0.2.10", "client": "192.0.2.77",
-   "selection": {"mailboxes": ["user@example.com"], "folders": null, "state": "2026-12-31",
-                 "received": [null, null], "format": "zip"}}
+   "planned": {"items": 48210, "size": 31650112233},
+   "selection": {"source": "mail", "owners": ["user@example.com"], "folders": null,
+                 "state": "2026-12-31", "received": [null, null], "pim": false, "format": "zip"}}
   {"export": "2027-01-04_0912", "op": "completed", "time": "2027-01-04T09:20:41Z",
    "run": "2026-12-31_0030", "items": 48210, "left_out": 0, "size": 31888231120,
    "sha256": "9f86d081884c...", "keys_sha256": "5feceb66ffc8..."}
@@ -123,6 +126,8 @@ The worker knows only that it handed over every byte, not that a file was saved.
 - **`.system/exports/<export id>.keys.gz`** has one line per item, `{"key": ..., "sha256": ...}`. It is written
   and synced before `completed`. The hash is that of the archived content, also for MBOX, where the text in
   the file can differ by `>` signs.
+- Calendars and contacts are exported as `.ics` and `.vcf`. Their JSON originals are not in the file, so they
+  do not count as exported. Retention has to take that into account.
 - So an item was exported if its key and hash are in such a file **and** the record of that export has
   `confirmed`. An expired or interrupted export never counts, and neither does a newer version of the item.
 - The index has the same in a table. `opv reindex` rebuilds it from these files, so it survives a lost index
@@ -135,7 +140,7 @@ The worker knows only that it handed over every byte, not that a file was saved.
 
 ### Mail
 
-One mail for every export when it is requested, and it says so if the export did not complete: tenant,
+One mail for every export when it is requested, and another one if it then does not complete: tenant,
 address of the browser, mailboxes or sites, number of items, size. Never folders, subjects or file names. The
 setting that leaves out names applies here, too. The admin finds exports by asking the worker, so a restart
 loses no mail.
@@ -144,8 +149,8 @@ loses no mail.
 
 | Call | Purpose |
 | --- | --- |
-| `GET folders` | folder names of one mailbox, library or OneDrive at a date |
-| `POST exports/preview` | number of items and size of a selection, and whether it fits |
+| `GET folders` | mailboxes, sites or users in the archive; or the folders of one of them at a date |
+| `POST exports/preview` | number of items and size of a selection, and whether it fits. With calendars and days the numbers are an upper limit, because the events are not read for it |
 | `GET exports` | exports of the last 30 days, with their state and progress |
 | `POST exports` | start one |
 | `POST exports/<id>/cancel` | end it and remove its file |
