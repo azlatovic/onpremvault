@@ -50,6 +50,9 @@ Worker, one for each archive:
                        it on the status page
   --mailboxes LIST     all, or addresses with commas    (asked for)
   --sites LIST         all, none, or site addresses with commas    (asked for)
+  --exports yes|no     whether the status page can export mail and files from this archive. Whoever
+                       controls the page can then read the whole archive    (asked for, default: no;
+                       with --yes: no). Later: OPV_WORKER_EXPORTS in the settings of the worker
   --cert FILE --key FILE    use this certificate and key; default: create new ones in the
                        container, which is safer. Never the ones of another worker
   --backup-time HH:MM  start of the backup every night  (default: 01:30, and 30 minutes later for
@@ -94,7 +97,7 @@ fail() {
 dry_run='' yes='' data='' ctid='' name='' add='' domain='' storage=local-lvm disk=16
 template_storage=local bridge=vmbr0 ip=dhcp gateway='' memory=2048 cores=2
 ref=main repo=https://github.com/azlatovic/onpremvault.git
-tenant='' client='' mailboxes='' sites='' web_allow='' ssh_key='' cert='' key=''
+tenant='' client='' mailboxes='' sites='' exports='' web_allow='' ssh_key='' cert='' key=''
 admin='' admin_name=opv-admin admin_ip=dhcp admin_gateway='' backup_time=''
 backup_storage='' no_backup='' remove='' delete_archive='' others=()
 readonly ADMIN_DISK=8 ADMIN_MEMORY=1024 ADMIN_CORES=2
@@ -117,7 +120,7 @@ while [ $# -gt 0 ]; do
     [ "$option" = --remove-worker ] || others+=("$option")
     case $option in
         --hostname | --disk | --ip | --gateway | --memory | --cores | --domain | --tenant-id | \
-            --client-id | --mailboxes | --sites) for_worker+=("$option") ;;
+            --client-id | --mailboxes | --sites | --exports) for_worker+=("$option") ;;
         --admin-hostname | --admin-ip | --admin-gateway) for_admin+=("$option") ;;
         --storage | --template-storage | --bridge) for_new+=("$option") ;;
         --cert | --key | --backup-time) for_one+=("$option") ;;
@@ -141,6 +144,7 @@ while [ $# -gt 0 ]; do
         --client-id) client=$value ;;
         --mailboxes) mailboxes=$value ;;
         --sites) sites=$value ;;
+        --exports) exports=$value ;;
         --web-allow) web_allow=$value ;;
         --ssh-key) ssh_key=$value ;;
         --cert) cert=$value ;;
@@ -236,6 +240,7 @@ check_address admin- "$admin_ip" "$admin_gateway"
 [ -z "$client" ] || matches "$client" "$GUID" || fail "--client-id is not an ID"
 [ -z "$mailboxes" ] || matches "$mailboxes" "$LIST" || fail "--mailboxes contains strange characters"
 [ -z "$sites" ] || matches "$sites" "$LIST" || fail "--sites contains strange characters"
+[ -z "$exports" ] || matches "$exports" '^(yes|no)$' || fail "--exports is yes or no"
 [ -z "$web_allow" ] || check_networks "$web_allow" || fail "--web-allow is not valid"
 [ -n "$cert" ] && [ -z "$key" ] && fail "--cert needs --key"
 [ -n "$key" ] && [ -z "$cert" ] && fail "--key needs --cert"
@@ -969,6 +974,9 @@ if [ -n "$fresh" ] && [ -z "$configured" ]; then
         "$GUID|^\$"
     ask mailboxes "Mailboxes: all, or addresses with commas" "$LIST" all
     ask sites "SharePoint sites: all, none, or addresses with commas" "$LIST" all
+    [ -z "$yes" ] || exports=${exports:-no}
+    ask exports "Allow exports on the status page? Whoever controls it can then read this archive (yes/no)" \
+        '^(yes|no)$' no
 fi
 
 web_setting() { look_inside "$1" sed -n 's/^OPV_WEB_ALLOW="\(..*\)"$/\1/p' "$settings"; }
@@ -1302,6 +1310,7 @@ if [ -n "$fresh" ]; then
     more=(--role worker --admin-address "$admin_address" --backup-time "$backup_time")
     if [ -z "$configured" ]; then
         more+=(--tenant-id "$tenant" --client-id "$client" --mailboxes "$mailboxes" --sites "$sites")
+        [ "$exports" != yes ] || more+=(--exports yes)
     fi
     [ -z "$archive" ] || more+=(--archive "$archive")
     upgrade "$fresh" "Worker" "${more[@]}" || fail "${problems[*]}"

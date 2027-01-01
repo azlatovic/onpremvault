@@ -195,8 +195,8 @@ class Host:
         (self.data / "store").mkdir()
 
 
-ANSWERS = f"\n{ID}\n{ID}\n\n\n\ny\n"
-GIVEN = f"\n{ID}\n{ID}\n\n\n"  # the answers if the networks of the page are known
+ANSWERS = f"\n{ID}\n{ID}\n\n\n\n\ny\n"
+GIVEN = f"\n{ID}\n{ID}\n\n\n\n"  # the answers if the networks of the page are known
 
 
 @pytest.fixture
@@ -278,6 +278,17 @@ def test_all_parameters(host: Host, tmp_path: Path) -> None:
     assert "--backup-time 23:15 " in setups(log)["321"]
     assert "--web-allow 192.0.2.0/24,2001:db8::/32" in setups(log)["300"]
     assert "WARNING" not in text
+
+
+def test_exports_are_a_choice(host: Host) -> None:
+    text, log = host.install()
+    assert "--exports" not in setups(log)["101"]
+    data = str(host.data.parent / "second")
+    more = ("--data", data, "--tenant-id", ID, "--client-id", ID)
+    _, log = host.run(*more, "--mailboxes", "all", "--sites", "all", answers="maybe\nyes\ny\n")
+    assert setups(log)["102"].endswith("--sites all --exports yes")
+    setup = (DEPLOY / "setup.sh").read_text()
+    assert "sites='' exports=no " in setup and "OPV_WORKER_EXPORTS=" in setup
 
 
 def test_dry_run_changes_nothing(host: Host) -> None:
@@ -604,7 +615,9 @@ FOUND = "99999999-8888-7777-6666-555555555555"
 
 def test_new_tenant(host: Host) -> None:
     host.install()
-    answers = "example.com\n\n\n\n\n\ny\n"  # folder, tenant, no app yet, mailboxes, sites
+    answers = (
+        "example.com\n\n\n\n\n\n\ny\n"  # folder, tenant, no app yet, mailboxes, sites, exports
+    )
     text, log = host.run("--new", answers=answers)
     folder = host.data.parent / "example"
     assert folder.is_dir()
@@ -619,10 +632,10 @@ def test_new_tenant(host: Host) -> None:
 
 
 def test_same_tenant_again(host: Host) -> None:
-    host.install("--domain", "example.com", answers="\n\n\n\n\ny\n")
+    host.install("--domain", "example.com", answers="\n\n\n\n\n\ny\n")
     folder = str(host.data.parent / "b")
     arguments = ("--new", "--domain", "example.com", "--data", folder)
-    text, log = host.run(*arguments, answers="\n\n\n\ny\n")
+    text, log = host.run(*arguments, answers="\n\n\n\n\ny\n")
     assert "worker 101 backs up this tenant already" in text
     assert "--hostname opv-example-102 " in "".join(log)
     folder = str(host.data.parent / "c")
@@ -637,7 +650,7 @@ def test_command_from_the_page(host: Host) -> None:
     text, log = host.run(
         *("--new", "--ref", "a" * 40, "--domain", "Example.com", "--hostname", "opv-acme"),
         *("--data", folder),
-        answers=f"\n{ID}\n\n\ny\n",
+        answers=f"\n{ID}\n\n\n\ny\n",
     )
     assert "--hostname opv-acme " in "".join(log) and f"--client-id {ID}" in setups(log)["102"]
 
@@ -645,13 +658,13 @@ def test_command_from_the_page(host: Host) -> None:
 @pytest.mark.parametrize("offline", ["0", "6"])
 def test_unknown_domain(host: Host, offline: str) -> None:
     host.env = {"OFFLINE": offline}
-    text, log = host.install("--domain", "unknown.example", answers=f"{ID}\n\n\n\n\ny\n")
+    text, log = host.install("--domain", "unknown.example", answers=f"{ID}\n\n\n\n\n\ny\n")
     assert "does not know unknown.example, or cannot be reached" in text
     assert f"--tenant-id {ID} --client-id  " in setups(log)["101"]
 
 
 def test_found_tenant_can_be_corrected(host: Host) -> None:
-    text, log = host.install("--domain", "example.com", answers=f"{ID}\n\n\n\n\ny\n")
+    text, log = host.install("--domain", "example.com", answers=f"{ID}\n\n\n\n\n\ny\n")
     assert FOUND in text and f"--tenant-id {ID}" in setups(log)["101"]
 
 
@@ -662,7 +675,7 @@ def test_archive_knows_its_tenant(host: Host) -> None:
     for arguments in (["--tenant-id", FOUND], ["--domain", "example.com"]):
         text, log = host.install(*arguments, exit_code=2)
         assert "belongs to another tenant" in text and log == []
-    text, log = host.install(answers=f"\n\n\n\n{ID[:8]}\ny\n")
+    text, log = host.install(answers=f"\n\n\n\n\n{ID[:8]}\ny\n")
     assert f"--tenant-id {ID}" in setups(log)["101"]
     assert not (host.log.parent / "asked").read_text().count("\n") > 1
 
@@ -676,7 +689,7 @@ def test_certificate_of_another_worker(host: Host, tmp_path: Path) -> None:
     text, log = host.run(*arguments, exit_code=2)
     assert "worker 101 uses this certificate" in text and log == []
     (host.containers / "101/cert").write_text("other")
-    text, log = host.run(*arguments, answers="\n\n\ny\n")
+    text, log = host.run(*arguments, answers="\n\n\n\ny\n")
     assert "WARNING: with --cert, the key exists in more than one place" in text
     assert "PRIVATE KEY" not in text
 
@@ -917,7 +930,7 @@ def test_remove_worker(two: Host, tmp_path: Path, name: str) -> None:
 
 def test_removed_archive_can_be_used_again(two: Host) -> None:
     two.run("--remove-worker", "102", answers="y\n")
-    text, log = two.install(answers=f"\n{FOUND}\n\n\n\n{OTHER[:8]}\ny\n")
+    text, log = two.install(answers=f"\n{FOUND}\n\n\n\n\n{OTHER[:8]}\ny\n")
     assert f"--archive {OTHER}" in setups(log)["102"]
 
 

@@ -12,7 +12,7 @@ readonly OWNER=850      # fixed, because the files in /data belong to this numbe
 readonly TUNNEL=851
 readonly IMPORT=/root/opv-import
 
-timezone='' tenant='' client='' mailboxes='' sites='' web_allow='' archive=''
+timezone='' tenant='' client='' mailboxes='' sites='' exports=no web_allow='' archive=''
 new_role='' admin_address='' backup_time=''
 while [ $# -gt 1 ]; do
     case $1 in
@@ -21,6 +21,7 @@ while [ $# -gt 1 ]; do
         --client-id) client=$2 ;;
         --mailboxes) mailboxes=$2 ;;
         --sites) sites=$2 ;;
+        --exports) exports=$2 ;;                # only the first time
         --web-allow) web_allow=$2 ;;
         --archive) archive=$2 ;;
         --role) new_role=$2 ;;                  # only the first time
@@ -184,6 +185,7 @@ OPV_DATA_DIR="/data"
 OPV_INDEX_DIR="$HOME_DIR/index"
 OPV_FREE_WARN="50G"
 OPV_FREE_MIN="10G"
+OPV_WORKER_EXPORTS="$([ "$exports" = yes ] && echo 1 || echo 0)"
 SETTINGS
         else
             cat <<SETTINGS
