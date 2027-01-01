@@ -16,7 +16,7 @@ from backup_tools import Tokens
 from fake_sharepoint import FakeSharePoint
 
 from onpremvault.backup import BackupResult, back_up
-from onpremvault.config import SiteConfig
+from onpremvault.config import MailboxConfig, SiteConfig
 from onpremvault.graph.client import GraphClient
 from onpremvault.storage import Archive
 
@@ -30,7 +30,8 @@ class SharePointSetup:
         self.index = folder / "index"
         self.sharepoint = sharepoint
         self.clock = Clock()
-        self.sites = SiteConfig(None)
+        self.sites: SiteConfig | None = SiteConfig(None)
+        self.onedrives: MailboxConfig | None = None
         self.options: dict[str, Any] = {}
         self.run_id = ""
 
@@ -45,7 +46,9 @@ class SharePointSetup:
         """Run a backup and check the totals (what is not named must be 0) and all records."""
         self.sharepoint.forget_requests()
         with self.open() as archive:
-            result = back_up(self.client(), archive, None, [], self.sites)
+            result = back_up(
+                self.client(), archive, None, [], self.sites, onedrive_config=self.onedrives
+            )
         self.clock.advance(days=1)
         self.run_id = result.run.run_id
         names = ("added", "changed", "deleted", "errors")

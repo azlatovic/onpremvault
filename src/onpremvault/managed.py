@@ -20,6 +20,7 @@ from onpremvault.config import (
     ConfigError,
     load_connection_config,
     load_mailbox_config,
+    load_onedrive_config,
     load_site_config,
     load_storage_config,
     parse_features,
@@ -51,6 +52,8 @@ NAMES = {
     "mailboxes_excluded": "OPV_MAILBOX_EXCLUDE",
     "sites": "OPV_SITES",
     "sites_excluded": "OPV_SITE_EXCLUDE",
+    "onedrives": "OPV_ONEDRIVES",
+    "onedrives_excluded": "OPV_ONEDRIVE_EXCLUDE",
 }
 MAIL_FEATURES = frozenset({"mail", "calendar", "contacts"})
 MAX_ENTRIES = 10_000
@@ -306,7 +309,7 @@ def _problems(env: Mapping[str, str], settings: Mapping[str, Value], new_client:
     if new_client and not _GUID.fullmatch(str(settings[CLIENT_ID])):
         problems.append("client_id: not an ID such as 00000000-0000-0000-0000-000000000000.")
     enabled = {feature.name for feature in parse_features(env["OPV_FEATURES"], problems)}
-    mailboxes = sites = False
+    mailboxes = sites = onedrives = False
     try:
         if enabled & MAIL_FEATURES:
             boxes = load_mailbox_config(env)
@@ -323,10 +326,17 @@ def _problems(env: Mapping[str, str], settings: Mapping[str, Value], new_client:
             )
     except ConfigError as error:
         problems += str(error).splitlines()
-    if not problems and not mailboxes and not sites:
+    try:
+        if "onedrive" in enabled:
+            users = load_onedrive_config(env)
+            left = users.wanted is None or set(users.wanted) - set(users.excluded)
+            onedrives = bool(left) and "users" in enabled
+    except ConfigError as error:
+        problems += str(error).splitlines()
+    if not problems and not mailboxes and not sites and not onedrives:
         problems.append(
-            "Nothing would be backed up: no mailbox and no site is left. Mailboxes also need the "
-            "feature 'users'."
+            "Nothing would be backed up: no mailbox, no site and no OneDrive is left. Mailboxes "
+            "and OneDrives also need the feature 'users'."
         )
     return problems
 

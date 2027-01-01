@@ -11,6 +11,7 @@ class Feature:
     description: str
     permission: str
     default: bool = True
+    fallback: str | None = None  # another one, if Microsoft refuses the first although granted
 
 
 FEATURES: dict[str, Feature] = {
@@ -21,6 +22,9 @@ FEATURES: dict[str, Feature] = {
         Feature("contacts", "Contacts", "Contacts.Read"),
         Feature("users", "List of all mailboxes", "User.Read.All"),
         Feature("sharepoint", "SharePoint", "Sites.Read.All"),
+        Feature(
+            *("onedrive", "OneDrive", "Sites.Read.All"), default=False, fallback="Files.Read.All"
+        ),
         Feature("todo", "To Do tasks", "Tasks.Read.All", default=False),
         Feature("sizing", "Size estimate", "Reports.Read.All", default=False),
     )

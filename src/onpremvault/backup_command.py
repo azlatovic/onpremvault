@@ -21,6 +21,7 @@ from onpremvault.config import (
     load_backup_wait,
     load_connection_config,
     load_mailbox_config,
+    load_onedrive_config,
     load_site_config,
     load_storage_config,
     state_folder,
@@ -39,6 +40,7 @@ from onpremvault.graph.permissions import PermissionReport, check_permissions
 from onpremvault.history import Recorder, reason
 from onpremvault.managed import WAITING_TEXT, effective_env, is_waiting
 from onpremvault.processes import Terminated, terminate_like_interrupt
+from onpremvault.sharepoint.onedrive import find_refused
 from onpremvault.storage import (
     Archive,
     ArchiveError,
@@ -56,6 +58,7 @@ EXIT_PROBLEM = 1
 EXIT_FAILED = 2
 
 SHAREPOINT = "sharepoint"
+ONEDRIVE = "onedrive"
 
 
 def run_backup(env: Mapping[str, str], trigger: str = "manual") -> int:
@@ -149,6 +152,7 @@ def _back_up(env: Mapping[str, str], recorder: Recorder) -> _End:
         enabled = {feature.name for feature in connection.features}
         mailboxes = load_mailbox_config(env) if enabled & KINDS.keys() else None
         sites = load_site_config(env) if SHAREPOINT in enabled else None
+        onedrives = load_onedrive_config(env) if ONEDRIVE in enabled else None
         storage = load_storage_config(env)
         archive = Archive.open(
             storage.data_dir,
@@ -160,25 +164,33 @@ def _back_up(env: Mapping[str, str], recorder: Recorder) -> _End:
         )
         recorder.sample("backup", disk=archive.check_and_log())
         recorder.sample("backup", certificate_expires=_expiry(connection))
-        tokens, report = _sign_in(connection, recorder)
+        tokens, report = _sign_in(connection, recorder, env)
         recorder.coverage(
             mailboxes="off" if mailboxes is None else "skipped",
             sites="off" if sites is None else "skipped",
+            onedrives="off" if onedrives is None else "skipped",
         )
         features = [feature.name for feature in report.granted if feature.name in KINDS]
-        granted = {feature.name for feature in report.granted}
-        no_users = mailboxes is not None and "users" not in granted
+        # A refused one is tried anyway: perhaps only the users that were asked for are locked.
+        granted = {feature.name for feature in report.granted} | report.refused
+        missing = {feature.name for feature in report.missing}
+        no_users = "users" not in granted and (mailboxes or onedrives) is not None
         if no_users:
+            kinds = " and ".join(
+                name
+                for name, config in (("mailboxes", mailboxes), ("OneDrives", onedrives))
+                if config
+            )
             problem = (
-                "finding mailboxes needs the feature 'users' (OPV_FEATURES) and the permission "
+                f"finding {kinds} needs the feature 'users' (OPV_FEATURES) and the permission "
                 f"{FEATURES['users'].permission}"
             )
             if SHAREPOINT not in granted:
-                missing = FEATURES["users"] in report.missing
-                raise MissingPermission(problem) if missing else ConfigError(problem)
-            print(f"WARNING: mailboxes are skipped: {problem}")
-            recorder.message("warning", f"mailboxes are skipped: {problem}")
-        wanted = {*KINDS, SHAREPOINT}
+                lacking = "users" in missing
+                raise MissingPermission(problem) if lacking else ConfigError(problem)
+            print(f"WARNING: {kinds} are skipped: {problem}")
+            recorder.message("warning", f"{kinds} are skipped: {problem}")
+        wanted = {*KINDS, SHAREPOINT, ONEDRIVE} - report.refused
         skipped = [feature for feature in report.missing if feature.name in wanted]
         for feature in skipped:
             text = f"{feature.name} is skipped: {feature.permission} is not granted"
@@ -188,14 +200,31 @@ def _back_up(env: Mapping[str, str], recorder: Recorder) -> _End:
             mailboxes = None
         if SHAREPOINT not in granted:
             sites = None
-        if not mailboxes and not sites:
+        if ONEDRIVE not in granted or no_users:
+            onedrives = None
+        for feature in report.missing:
+            if feature.name in report.refused:
+                text = (
+                    f"Microsoft refuses access to OneDrive; {feature.permission} is needed. Run "
+                    "the script from Settings > Microsoft 365 again with -ClientId"
+                )
+                print(f"WARNING: {text}")
+                recorder.message("warning", text)
+        if not mailboxes and not sites and not onedrives:
             problem = "nothing to back up: check OPV_FEATURES and run 'opv check'"
             raise MissingPermission(problem) if skipped else ConfigError(problem)
         started = True
         with archive:
             incomplete = {"mailbox" for feature in skipped if feature.name in KINDS}
             result = back_up(
-                connect(tokens), archive, mailboxes, features, sites, recorder, incomplete
+                connect(tokens),
+                archive,
+                mailboxes,
+                features,
+                sites,
+                recorder,
+                incomplete,
+                onedrives,
             )
             _record_archive(recorder, archive)
     except (ConfigError, AuthError, GraphError, ArchiveError, OSError, sqlite3.Error) as error:
@@ -212,11 +241,11 @@ def _back_up(env: Mapping[str, str], recorder: Recorder) -> _End:
     _record_messages(recorder, result)
     problems = [f"{result.run.errors} errors"] if result.run.errors else []
     problems += [f"{feature.name} skipped" for feature in skipped]
-    problems += ["mailboxes skipped"] if no_users else []
+    problems += [f"{kinds} skipped"] if no_users else []
     problems += ["the work after the run failed"] if result.run.problem else []
     if problems:
-        lacks_users = no_users and FEATURES["users"] in report.missing
-        cause = PERMISSION if skipped or lacks_users else None
+        lacks_users = no_users and "users" in missing
+        cause = PERMISSION if skipped or lacks_users or report.refused else None
         end = _End(EXIT_PROBLEM, "problem", ", ".join(problems), cause)
     else:
         end = _End(EXIT_OK, "ok")
@@ -245,6 +274,7 @@ def _record_messages(recorder: Recorder, result: BackupResult) -> None:
         recorder.message("error", problem.partition(": HTTP ")[0])
     parts = [(box.address, box.reasons) for box in result.mailboxes or []]
     parts += [(site.name, site.reasons) for site in result.sites or []]
+    parts += [(f"OneDrive {user.name}", user.reasons) for user in result.onedrives or []]
     for name, reasons in parts:
         for text, count in sorted(reasons.items()):
             recorder.message("error", f"{name}: {count} × {text}")
@@ -273,13 +303,17 @@ def _save_history(recorder: Recorder, archive: Archive, run_id: str) -> None:
 
 
 def _sign_in(
-    connection: ConnectionConfig, recorder: Recorder
+    connection: ConnectionConfig, recorder: Recorder, env: Mapping[str, str]
 ) -> tuple[TokenSource, PermissionReport]:
     """Sign in, trying again if Microsoft 365 cannot be reached, and record how it went."""
 
     def attempt() -> tuple[TokenSource, PermissionReport]:
         tokens = sign_in(connection)
-        return tokens, check_permissions(connection.features, token_roles(tokens.get_token()))
+        roles = token_roles(tokens.get_token())
+        refused = find_refused(
+            lambda: connect(tokens), connection.features, roles, lambda: load_onedrive_config(env)
+        )
+        return tokens, check_permissions(connection.features, roles, refused)
 
     try:
         tokens, report = with_patience(attempt)
@@ -303,7 +337,7 @@ def connect(tokens: TokenSource) -> GraphClient:
 
 
 def print_result(result: BackupResult) -> None:
-    """Print one line per mailbox and site; never names or subjects of items."""
+    """Print one line per mailbox, site and OneDrive; never names or subjects of items."""
     print(f"\nRun {result.run.run_id} (UTC)\n")
     if result.mailboxes is not None:
         _print_table(
@@ -311,9 +345,11 @@ def print_result(result: BackupResult) -> None:
             ("items", "bytes", "added", "changed", "deleted", "errors"),
             [(box.address, [*_numbers(box.summary), box.errors]) for box in result.mailboxes],
         )
-    if result.sites is not None:
+    for title, sites in (("Site", result.sites), ("OneDrive", result.onedrives)):
+        if sites is None:
+            continue
         _print_table(
-            "Site",
+            title,
             (
                 *("items", "bytes", "added", "changed", "deleted"),
                 *("not verified", "OneNote parts", "no content", "errors"),
@@ -329,10 +365,10 @@ def print_result(result: BackupResult) -> None:
                         site.errors,
                     ],
                 )
-                for site in result.sites
+                for site in sites
             ],
         )
-        _explain(result.sites)
+    _explain([*(result.sites or []), *(result.onedrives or [])])
     for problem in result.problems:
         print(f"ERROR: {problem}")
     for note in result.notes:

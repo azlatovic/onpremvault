@@ -44,8 +44,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     backup = commands.add_parser(
         "backup",
-        help="back up mail, calendars, contacts and SharePoint documents",
-        description="Back up the mailboxes in OPV_MAILBOXES and the sites in OPV_SITES. "
+        help="back up mail, calendars, contacts, SharePoint and OneDrive",
+        description="Back up the mailboxes in OPV_MAILBOXES and the sites in OPV_SITES, and "
+        "with the feature onedrive also the OneDrives in OPV_ONEDRIVES. "
         "Exit code: 0 all good, 1 finished with errors or a permission is missing, 2 the "
         "backup could not run or was not finished.",
     )
@@ -59,12 +60,18 @@ def build_parser() -> argparse.ArgumentParser:
     settings = commands.add_parser(
         "settings",
         help="show or change what is backed up",
-        description="Show the client ID, features, mailboxes and sites, or change them, for "
-        "example: opv settings mailboxes=all sites=https://example.sharepoint.com/sites/a. The new "
-        "values are stored in OPV_CONFIG_DIR, win over the environment, and are recorded in the "
-        "archive. The admin can change the same ones, unless OPV_WORKER_SETTINGS_LOCKED is 1.",
+        description="Show the client ID, features, mailboxes, sites and OneDrives, or change them, "
+        "for example: opv settings mailboxes=all sites=https://example.sharepoint.com/sites/a. The "
+        "new values are stored in OPV_CONFIG_DIR, win over the environment, and are recorded in "
+        "the archive. The admin can change the same ones, unless OPV_WORKER_SETTINGS_LOCKED is 1.",
     )
     settings.add_argument("changes", nargs="*", metavar="name=value", help="lists have commas")
+    commands.add_parser(
+        "onedrive-sizes",
+        help="show how large the OneDrives in the tenant are",
+        description="Ask Microsoft 365 for the used space of every OneDrive, to judge the disk "
+        "space before turning on the feature onedrive. Nothing is changed or downloaded.",
+    )
     web = commands.add_parser(
         "web",
         help="show the status page on this computer",
@@ -163,6 +170,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         return run_backup(os.environ, args.trigger)
     if args.command == "settings":
         return run_settings(os.environ, args.changes)
+    if args.command == "onedrive-sizes":
+        from onpremvault.onedrive_command import run_onedrive_sizes
+
+        return run_onedrive_sizes(os.environ)
     if args.command in ("worker", "worker-token"):
         from onpremvault.worker.command import run_worker, run_worker_token
 

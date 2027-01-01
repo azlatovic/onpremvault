@@ -62,7 +62,7 @@
 </table>
 </section>
 {% endif %}
-{% for kind, title in (("mailbox", "Mailboxes"), ("site", "Sites")) %}
+{% for kind, title in (("mailbox", "Mailboxes"), ("site", "Sites"), ("onedrive", "OneDrive")) %}
 {% set rows = statuses|selectattr("kind", "equalto", kind)|list %}
 {% if rows %}
 <section>

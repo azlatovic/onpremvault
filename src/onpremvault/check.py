@@ -1,11 +1,16 @@
 """``opv check``: could a backup run now? Checks Microsoft 365 and the archive's disk."""
 
 import sys
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from datetime import UTC, datetime, timedelta
 
 from onpremvault.causes import PERMISSION, cause_of
-from onpremvault.config import ConfigError, load_connection_config, load_storage_config
+from onpremvault.config import (
+    ConfigError,
+    load_connection_config,
+    load_onedrive_config,
+    load_storage_config,
+)
 from onpremvault.graph.auth import (
     AuthError,
     Certificate,
@@ -14,9 +19,11 @@ from onpremvault.graph.auth import (
     token_roles,
     with_patience,
 )
+from onpremvault.graph.client import GraphClient
 from onpremvault.graph.permissions import check_permissions, is_read_only
 from onpremvault.history import Recorder
 from onpremvault.managed import WAITING_TEXT, describe_sources, effective_env, is_waiting
+from onpremvault.sharepoint.onedrive import find_refused
 from onpremvault.storage import Archive, ArchiveError, describe_error
 from onpremvault.storage.guard import size_text
 
@@ -67,12 +74,17 @@ def _check_storage(env: Mapping[str, str], recorder: Recorder) -> int:
     return EXIT_PROBLEM if state.low_space else EXIT_OK
 
 
-def check_connection(env: Mapping[str, str], recorder: Recorder, *, patient: bool = False) -> int:
-    def sign_in() -> frozenset[str]:
+def check_connection(
+    env: Mapping[str, str],
+    recorder: Recorder,
+    *,
+    patient: bool = False,
+) -> int:
+    def sign_in() -> tuple[CertificateTokenSource, frozenset[str]]:
         tokens = CertificateTokenSource(
             config.tenant_id, config.client_id, certificate, config.key_file
         )
-        return token_roles(tokens.get_token())
+        return tokens, token_roles(tokens.get_token())
 
     try:
         env = effective_env(env)
@@ -80,7 +92,10 @@ def check_connection(env: Mapping[str, str], recorder: Recorder, *, patient: boo
         certificate = load_certificate(config.cert_file)
         recorder.sample("check", certificate_expires=certificate.expires)
         certificate_ok = _print_certificate(certificate)
-        roles = with_patience(sign_in) if patient else sign_in()
+        tokens, roles = with_patience(sign_in) if patient else sign_in()
+        refused = find_refused(
+            lambda: GraphClient(tokens), config.features, roles, lambda: load_onedrive_config(env)
+        )
     except (ConfigError, AuthError) as error:
         if isinstance(error, AuthError):  # wrong settings say nothing about Microsoft 365
             recorder.sign_in("check", cause_of(error))
@@ -91,23 +106,48 @@ def check_connection(env: Mapping[str, str], recorder: Recorder, *, patient: boo
     if sources := describe_sources(env):
         print(f"Changed with the status page or 'opv settings': {sources}")
     print()
-    report = check_permissions(config.features, roles)
+    report = check_permissions(config.features, roles, refused)
     recorder.sample("check", permissions=report)
     recorder.sign_in("check", PERMISSION if report.missing else None)
-    for feature in config.features:
+    needed = {feature.name: feature for feature in (*report.granted, *report.missing)}
+    for name in (feature.name for feature in config.features):
+        feature = needed[name]
         state = "granted" if feature in report.granted else "MISSING"
         print(f"  {feature.name:<11} {feature.permission:<15} {state:<8} {feature.description}")
     print(f"\n{len(report.granted)} of {len(config.features)} permissions granted.")
 
     if report.missing:
-        names = ", ".join(feature.name for feature in report.missing)
-        print(f"WARNING: these features will be skipped: {names}")
+        skipped = [each.name for each in report.missing if each.name not in report.refused]
+        if skipped:
+            print(f"WARNING: these features will be skipped: {', '.join(skipped)}")
+        for text in describe_missing(
+            (feature.permission, feature.description) for feature in report.missing
+        ):
+            print(f"  {text}")
+        if report.refused:
+            print("  Microsoft refuses access to OneDrive although Sites.Read.All is granted.")
+        print(HOW_TO_ADD.format(config.client_id))
     for permission in report.unneeded:
         if is_read_only(permission):
             print(f"WARNING: {permission} is granted but no enabled feature needs it")
         else:
             print(f"WARNING: {permission} is not a read-only permission; remove it from the app")
     return EXIT_OK if certificate_ok and not report.missing else EXIT_PROBLEM
+
+
+HOW_TO_ADD = (
+    "  To add it: open Settings > Microsoft 365 on the status page, download the script again and\n"
+    "  run it with -ClientId {}. It adds and approves what is missing and\n"
+    "  removes nothing. Then run 'opv check' again."
+)
+
+
+def describe_missing(missing: Iterable[tuple[str, str]]) -> list[str]:
+    """Return one line for every missing permission, with the features that need it."""
+    needs: dict[str, list[str]] = {}
+    for permission, feature in missing:
+        needs.setdefault(permission, []).append(feature)
+    return [f"{name} is missing, needed for: {', '.join(for_)}" for name, for_ in needs.items()]
 
 
 def _print_certificate(certificate: Certificate) -> bool:

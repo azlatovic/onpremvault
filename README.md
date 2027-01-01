@@ -2,7 +2,7 @@
 
 **Open source on-prem backup for Microsoft 365.**
 
-OnPremVault copies your Microsoft 365 mail, calendars, contacts and SharePoint documents
+OnPremVault copies your Microsoft 365 mail, calendars, contacts, SharePoint and OneDrive documents
 to your own disks — nightly, incrementally, in open formats you can read without
 OnPremVault:
 
@@ -70,8 +70,8 @@ git clone https://github.com/azlatovic/onpremvault.git && cd onpremvault/deploy/
    allowed networks. The script is also on the page, under Settings > Microsoft 365.
 3. Run the script on a Windows computer, as the page shows, and sign in as an administrator of the tenant.
    It creates the app with the certificate and only the read permissions that are needed. With `-ClientId`
-   it adds the certificate to an app that exists, keeps its other certificates, and only reports other
-   permissions. The script contains no secret, and its SHA-256 is on the page.
+   it adds the certificate and missing permissions to an app that exists, keeps its other certificates,
+   and only reports permissions that are not needed. The script contains no secret, and its SHA-256 is on the page.
 4. Enter the client ID that it shows on the page. It is saved only if signing in works.
 
 What is backed up can be changed on the same page. **For another tenant**, "Add tenant" on the page shows
@@ -178,6 +178,22 @@ SharePoint alone, list the features in `OPV_FEATURES`, for example `sharepoint` 
   The summary explains these three columns only when a run finds new items of that sort.
 - Not backed up yet: SharePoint lists, versions from before the first backup, pages, permissions.
 
+**OneDrive** is off by default. To back it up, add `onedrive` to the features and choose the users in
+`OPV_ONEDRIVES` (`all`, or a comma list of addresses), except those in `OPV_ONEDRIVE_EXCLUDE`.
+
+- `opv onedrive-sizes`, or "Show OneDrive sizes" on the page, shows how much space each one uses now.
+  Look at it first: the sum can be larger than everything else together.
+- The files are in `onedrive/<address>/` and are treated like those of a SharePoint library. OneDrive
+  sites are never part of the SharePoint backup, so nothing is stored twice.
+- With `all`, users without a OneDrive are left out. A listed user without one is an error.
+- If a user is deleted or no longer chosen, the last state stays in the archive.
+- It needs `Sites.Read.All`, as SharePoint does. Microsoft's documentation does not promise that this is
+  enough for OneDrive. If Microsoft refuses it one day, `opv check` and the page say that
+  `Files.Read.All` is needed.
+
+**If a permission is missing**, `opv check` and the page name it. Download the script on the page again and
+run it with `-ClientId`: it adds and approves what the chosen features need, and removes nothing.
+
 Deleting a mail in Outlook moves it to Deleted Items, which is backed up like any other
 folder. It is recorded as deleted once it is gone from there too.
 
@@ -239,7 +255,7 @@ All pages count like the summary of `opv backup`: an event or contact is one ite
 
 ### Changing what is backed up
 
-`opv settings` shows the client ID, features, mailboxes and sites, and changes them:
+`opv settings` shows the client ID, features, mailboxes, sites and OneDrives, and changes them:
 
 ```bash
 opv settings mailboxes=all mailboxes_excluded=old@example.com
@@ -250,7 +266,7 @@ opv settings mailboxes=all mailboxes_excluded=old@example.com
 - A change after which nothing would be backed up is refused, and so is a client ID that cannot sign in.
 - Every change is recorded in `.system/settings-changes.jsonl` in the archive. Without its disk, nothing
   can be changed.
-- A mailbox or site that is no longer selected stays in the archive as it is.
+- A mailbox, site or OneDrive that is no longer selected stays in the archive as it is.
 - The worker accepts the same changes from the status page (the page for it comes later). With
   `OPV_WORKER_SETTINGS_LOCKED=1`, it refuses them, and only `opv settings` works. In
   `/etc/onpremvault/opv.env` of a server, the lock applies at once; to remove it, delete the line and

@@ -39,10 +39,10 @@ from onpremvault.worker import launcher as launch
 from onpremvault.worker.launcher import Launcher
 
 SCRIPT = Path(__file__).with_name("backup_process.py")
-READS = ("info", "status", "history", "settings", "certificate")
+READS = ("info", "status", "history", "settings", "certificate", "onedrive/sizes")
 CALLS = (
     *(("GET", name) for name in READS),
-    *(("POST", name) for name in ("check", "backup/start", "backup/stop")),
+    *(("POST", name) for name in ("check", "backup/start", "backup/stop", "onedrive/sizes")),
     ("PUT", "settings"),
 )
 
@@ -421,12 +421,12 @@ def test_lock_during_a_change(setup: Setup, env_file: Path) -> None:
 def test_no_call_changes_locked_settings(setup: Setup, state: Path, env_file: Path) -> None:
     config = Path(os.environ["OPV_CONFIG_DIR"])
     body = json.dumps({"revision": "x", "settings": {"mailboxes": ["ana@example.com"]}}).encode()
-    calls = ("info", "status", "history", "settings", "check", "certificate", "backup/stop")
+    calls = ("info", "status", "history", "settings", "check", "certificate", "onedrive/sizes")
     launcher = NoLauncher(os.environ, state, History(state))
     with running_worker(launcher=launcher) as worker:
         before = worker.client.settings()
         env_file.write_text("OPV_WORKER_SETTINGS_LOCKED=1\n")
-        for call in (*calls, "backup/start"):
+        for call in (*calls, "backup/start", "backup/stop"):
             for method in ("GET", "POST", "PUT", "PATCH", "DELETE"):
                 ask(worker, method, call, right(worker), data=body)
         after = worker.client.settings()

@@ -35,15 +35,36 @@ class Selection:
     problems: list[str] = field(default_factory=list)
 
 
+@dataclass(frozen=True)
+class Wording:
+    """How messages call what is selected."""
+
+    what: str
+    missing: str
+    exclude: str  # the setting
+
+
+_MAILBOXES = Wording("mailbox", "there is no such mailbox", "OPV_MAILBOX_EXCLUDE")
+
+
 def select_mailboxes(client: GraphClient, config: MailboxConfig) -> Selection:
     """Look up the configured mailboxes; needs ``User.Read.All``."""
+    return select_users(client, config, _MAILBOXES)
+
+
+def select_users(
+    client: GraphClient, config: MailboxConfig, wording: Wording, *, everybody: bool = False
+) -> Selection:
+    """Look up users. ``everybody`` includes those without a mail address."""
     selection = Selection()
     found: Iterable[Mailbox]
     if config.wanted is None:
         # Shared mailboxes are ordinary, usually disabled, users. Guests have no mailbox here.
         users = client.iter_items("/users", params={"$select": FIELDS, "$top": "999"})
         found = [
-            _mailbox(user) for user in users if user.get("mail") and user.get("userType") != "Guest"
+            _mailbox(user)
+            for user in users
+            if (everybody or user.get("mail")) and user.get("userType") != "Guest"
         ]
     else:
         found = []
@@ -51,17 +72,17 @@ def select_mailboxes(client: GraphClient, config: MailboxConfig) -> Selection:
             try:
                 user = _find(client, name)
             except GraphError as error:
-                selection.problems.append(f"{name}: cannot look up this mailbox: {error}")
+                selection.problems.append(f"{name}: cannot look up this {wording.what}: {error}")
                 continue
             if user is None:
-                selection.problems.append(f"{name}: there is no such mailbox")
+                selection.problems.append(f"{name}: {wording.missing}")
             else:
                 found.append(_mailbox(user))
 
     by_id = {mailbox.user_id: mailbox for mailbox in found}
     excluded = set(config.excluded)
     for name in sorted(excluded - {name for mailbox in by_id.values() for name in mailbox.names}):
-        log.warning("OPV_MAILBOX_EXCLUDE: %s matches no selected mailbox", name)
+        log.warning("%s: %s matches no selected %s", wording.exclude, name, wording.what)
     selection.mailboxes = sorted(
         (mailbox for mailbox in by_id.values() if not mailbox.names & excluded),
         key=lambda mailbox: mailbox.address,

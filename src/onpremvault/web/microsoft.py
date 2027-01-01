@@ -16,7 +16,9 @@ from starlette.responses import RedirectResponse, Response
 
 from onpremvault.admin.answers import Settings
 from onpremvault.admin.client import Declined, Unusable, WorkerClient
+from onpremvault.admin.pairing import Worker
 from onpremvault.causes import cause_text
+from onpremvault.check import describe_missing
 from onpremvault.entra import FILE_NAME, Script, make_script
 from onpremvault.entra.links import Links
 from onpremvault.features import FEATURES
@@ -28,7 +30,7 @@ log = logging.getLogger(__name__)
 
 MAX_LISTS = 1_000_000  # characters in a form with long lists of mailboxes
 MAIL = ("mail", "calendar", "contacts")
-CHOICES = (*MAIL, "sharepoint")
+CHOICES = (*MAIL, "sharepoint", "onedrive")
 INSTALLER = "https://raw.githubusercontent.com/azlatovic/onpremvault/{}/deploy/proxmox/install.sh"
 
 _DOMAIN = re.compile(r"(?=.{4,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]*[a-z0-9]")
@@ -67,12 +69,14 @@ class MicrosoftPages:
         problems: list[str] | None = None,
     ) -> Response:
         client = self._pages.client(view.worker)
-        settings, certificate, script = None, None, None
+        settings, certificate, script, sizes = None, None, None, None
         problems = problems or []
         try:
             settings = client.settings()
+            if settings.knows_onedrive:
+                sizes = client.onedrive_sizes()
             certificate = _describe(client.certificate())
-            script = _script(client, settings)
+            script = self._script(view.worker, client, settings)
         except Unusable as error:
             problems.append(f"The worker cannot be used now: {error}.")
         except (Declined, ValueError) as error:
@@ -85,7 +89,13 @@ class MicrosoftPages:
             view=view,
             settings=settings,
             form=(dict(form) if form else _form_of(settings)) if settings else {},
-            features=[FEATURES[name] for name in CHOICES],
+            features=[
+                FEATURES[name]
+                for name in CHOICES
+                if name != "onedrive" or (settings and settings.knows_onedrive)
+            ],
+            missing=self._missing(view, settings),
+            sizes=sizes,
             certificate=certificate,
             script=script,
             file_name=FILE_NAME,
@@ -108,9 +118,13 @@ class MicrosoftPages:
             before = client.settings()
             changes = _changes(form, before)
             after = client.change_settings(form.get("revision", ""), changes)
-            if after.client_id != before.client_id:
+            new_client = after.client_id != before.client_id
+            if new_client:
                 notice = "connected"
-                _check(client)  # so that the permissions are known, too
+            if after.client_id and (
+                new_client or after.lists["features"] != before.lists["features"]
+            ):
+                self._check_quietly(client)  # so that the permissions are known, too
         except Declined as error:
             reasons = error.reasons or ["The worker declined it."]
             return self._page(request, view, 400, form=form, problems=reasons)
@@ -135,7 +149,55 @@ class MicrosoftPages:
 
         return await run_in_threadpool(call)
 
+    async def measure(self, request: Request) -> Response:
+        """Show how large the OneDrives are. Only the worker's own question to Microsoft 365."""
+        form = await self._pages.form(request)
+        if form is None:
+            return self._pages.refused(request)
+
+        def call() -> Response:
+            view = self._pages.view(request, form.get("worker", ""))
+            try:
+                self._pages.client(view.worker).onedrive_sizes(start=True)
+            except Declined as error:
+                reasons = error.reasons or ["The worker cannot measure it; it may need an upgrade."]
+                return self._page(request, view, 400, problems=reasons)
+            except Unusable as error:
+                text = f"The worker cannot be used now: {error}."
+                return self._page(request, view, 503, problems=[text])
+            return RedirectResponse(self._pages.link(view, "/microsoft") + "#sizes", 303)
+
+        return await run_in_threadpool(call)
+
+    @staticmethod
+    def _check_quietly(client: WorkerClient) -> None:
+        try:
+            client.check()
+        except (Declined, Unusable) as error:  # the settings are saved anyway
+            log.info("status page: the connection was not checked after the change: %s", error)
+
+    def _missing(self, view: "View", settings: Settings | None) -> list[str]:
+        """Say which permissions the last check missed, for what is still chosen."""
+        chosen = settings.lists["features"] if settings else []
+        found = view.history.system().values.get("permissions") or []
+        return describe_missing(
+            (each.permission, FEATURES[each.feature].description)
+            for each in found
+            if each.state == "missing" and each.feature in chosen and each.feature in FEATURES
+        )
+
     # --- the script
+
+    def _script(self, worker: Worker, client: WorkerClient, settings: Settings) -> Script:
+        """Fill in the script. The last check says whether a fallback permission is needed."""
+        found = self._pages.history_of(worker).system().values.get("permissions") or []
+        refused = [
+            each.feature
+            for each in found
+            if each.feature in FEATURES and each.permission == FEATURES[each.feature].fallback
+        ]
+        features = settings.lists["features"]
+        return make_script(worker.tenant_id, client.certificate(), features, refused)
 
     async def download(self, request: Request) -> Response:
         form = await self._pages.form(request)
@@ -181,7 +243,7 @@ class MicrosoftPages:
             if worker.archive_id == archive_id:
                 client = self._pages.client(worker)
                 try:
-                    return _script(client, client.settings())
+                    return self._script(worker, client, client.settings())
                 except (Declined, Unusable, ValueError) as error:
                     log.warning("status page: no script for worker %s: %s", worker.name, error)
         return None
@@ -237,10 +299,6 @@ def _check(client: WorkerClient) -> str:
     return f"There is a problem: {cause_text(cause)}."
 
 
-def _script(client: WorkerClient, settings: Settings) -> Script:
-    return make_script(client.worker.tenant_id, client.certificate(), settings.lists["features"])
-
-
 def _describe(certificate: str) -> tuple[datetime, str]:
     """Return expiry and thumbprint, in the way that Entra ID shows it."""
     found = x509.load_pem_x509_certificate(certificate.encode())
@@ -258,9 +316,10 @@ def _attachment(script: Script) -> Response:
 def _form_of(settings: Settings) -> dict[str, str]:
     form = {name: "yes" for name in CHOICES if name in settings.lists["features"]}
     form |= {"client_id": settings.client_id, "revision": settings.revision}
-    for name in ("mailboxes", "sites"):
+    for name in ("mailboxes", "sites", "onedrives"):
         chosen = settings.lists[name]
-        everything = chosen == ["all"] or not chosen
+        # OneDrive is off at first, and nobody should get all of them by accident.
+        everything = chosen == ["all"] or (not chosen and name != "onedrives")
         form[f"{name}_all"] = "yes" if everything else ""
         form[name] = "" if everything else "\n".join(chosen)
         form[f"{name}_excluded"] = "\n".join(settings.lists[f"{name}_excluded"])
@@ -271,17 +330,21 @@ def _changes(form: Mapping[str, str], before: Settings) -> dict[str, Any]:
     """Turn the form into settings. The worker checks them."""
     features = {name for name in before.lists["features"] if name not in CHOICES}
     features |= {name for name in CHOICES if form.get(name) == "yes"}
-    if features & set(MAIL):
+    if features & {*MAIL, "onedrive"}:
         features.add("users")  # nobody is found without it
     changes: dict[str, Any] = {"features": [name for name in FEATURES if name in features]}
     if client_id := form.get("client_id", "").strip():
         changes["client_id"] = client_id
-    for name in ("mailboxes", "sites"):
+    is_used = {
+        "mailboxes": bool(features & set(MAIL)),
+        "sites": "sharepoint" in features,
+        "onedrives": "onedrive" in features,
+    }
+    for name, used in is_used.items():
         chosen = _entries(form.get(name, ""))
         changes[name] = ["all"] if form.get(f"{name}_all") == "yes" else chosen
         changes[f"{name}_excluded"] = _entries(form.get(f"{name}_excluded", ""))
         # An unused list may stay as it is, also if it is empty.
-        used = "sharepoint" in features if name == "sites" else bool(features & set(MAIL))
         if not used:
             del changes[name], changes[f"{name}_excluded"]
     return changes

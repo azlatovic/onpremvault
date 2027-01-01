@@ -30,7 +30,7 @@ Two problems shape the format:
 ```
 /data
 ├── store/                       content, files 0444, each written once
-│   └── mail/ pim/ sharepoint/ sharepoint-lists/
+│   └── mail/ pim/ sharepoint/ sharepoint-lists/ onedrive/
 ├── runs/<run id>/
 │   ├── changes.jsonl            appended during the run, kept forever
 │   ├── added/                   optional hardlinks to new content; removed by pruning
@@ -117,6 +117,10 @@ Then one line per item that exists in Microsoft 365, sorted by `key` (wrapped he
 | `store` | Where this content is, relative to `store/` |
 | `source_version` | The caller's change marker; storage only compares it for equality |
 | `meta` | Free-form data from the caller, such as original names, sender, subject |
+
+Files in a OneDrive are like those in a library, with the key `od:<drive id>:<item id>`, the scope
+`od:<user id>:<drive id>` and a path below `onedrive/<address>/`. This was added later; it changes
+nothing for existing records, so the format version stays 2.
 
 `items` in the header and the gzip checksum reveal a truncated or damaged manifest.
 

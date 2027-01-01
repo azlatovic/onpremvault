@@ -205,6 +205,7 @@ def create_app(
             Route("/microsoft", microsoft.show),
             Route("/microsoft", microsoft.save, methods=["POST"]),
             Route("/microsoft/check", microsoft.check, methods=["POST"]),
+            Route("/microsoft/sizes", microsoft.measure, methods=["POST"]),
             Route("/microsoft/script", microsoft.download, methods=["POST"]),
             Route("/script/{token}", microsoft.linked),
             Route("/script/{token}", microsoft.use_link, methods=["POST"]),
@@ -297,6 +298,9 @@ class Pages:
         if len(view.workers) > 1:
             parameters["worker"] = view.worker.archive_id
         return f"{path}?{urlencode(parameters)}" if parameters else path
+
+    def history_of(self, worker: Worker) -> History:
+        return self._fleet.history(worker)
 
     def workers(self) -> list[Worker]:
         try:
@@ -754,6 +758,7 @@ def _groups(history: History, attempt: Attempt) -> list[tuple[str, list[Any]]]:
     groups = [
         ("Mailboxes", [part for part in parts if part.kind == "mailbox"]),
         ("Sites", [part for part in parts if part.kind == "site"]),
+        ("OneDrive", [part for part in parts if part.kind == "onedrive"]),
     ]
     return [group for group in groups if group[1]]
 

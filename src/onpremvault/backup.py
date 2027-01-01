@@ -1,4 +1,4 @@
-"""One backup run over all selected mailboxes and SharePoint sites."""
+"""One backup run over all selected mailboxes, SharePoint sites and OneDrives."""
 
 import logging
 from collections import Counter
@@ -14,7 +14,8 @@ from onpremvault.mail.contacts import back_up_contacts
 from onpremvault.mail.job import DOWNLOADS, MailboxJob, NoMailbox
 from onpremvault.mail.mailboxes import Mailbox, Selection, select_mailboxes
 from onpremvault.mail.messages import back_up_mail
-from onpremvault.sharepoint.library import SiteJob
+from onpremvault.sharepoint.library import OneDriveJob, SiteJob
+from onpremvault.sharepoint.onedrive import NoDrive, select_onedrives
 from onpremvault.sharepoint.sites import Site, SiteSelection, select_sites
 from onpremvault.storage import Archive, RunSummary, ScopeSummary
 from onpremvault.writer import FATAL, Writer, describe_unexpected
@@ -32,9 +33,12 @@ KINDS: dict[str, tuple[str, Callable[[MailboxJob], None]]] = {
     "contacts": ("contact", back_up_contacts),
 }
 
+# The kinds of scopes with files, and what the history calls their owners.
+LIBRARIES = {"sp": "site", "od": "onedrive"}
+
 # The kinds of scopes whose entries are items for people. An .ics or .vcf file is not one: it is
 # made from an event or contact, which counts already.
-ITEM_KINDS = frozenset({"sp", *(kind for kind, _ in KINDS.values())})
+ITEM_KINDS = frozenset({"sp", "od", *(kind for kind, _ in KINDS.values())})
 
 
 @dataclass
@@ -49,7 +53,7 @@ class MailboxResult:
 
 @dataclass
 class SiteResult:
-    """The state of one SharePoint site in the archive, and what this run did."""
+    """The state of one SharePoint site or OneDrive in the archive, and what this run did."""
 
     name: str
     summary: ScopeSummary = field(default_factory=ScopeSummary)
@@ -59,11 +63,12 @@ class SiteResult:
 
 @dataclass
 class BackupResult:
-    """The outcome of a finished run. Mailboxes or sites are None if they were not wanted."""
+    """The outcome of a finished run. Mailboxes and so on are None if they were not wanted."""
 
     run: RunSummary
     mailboxes: list[MailboxResult] | None
     sites: list[SiteResult] | None
+    onedrives: list[SiteResult] | None
     problems: list[str]
     notes: list[str]
 
@@ -76,8 +81,9 @@ def back_up(
     site_config: SiteConfig | None = None,
     recorder: Recorder | None = None,
     skipped: Set[str] = frozenset(),
+    onedrive_config: MailboxConfig | None = None,
 ) -> BackupResult:
-    """Back up the given features of the selected mailboxes, and the selected sites, in one run.
+    """Back up the given features of the selected mailboxes, sites and OneDrives in one run.
 
     ``skipped`` has "mailbox" if a wanted feature is missing, so that nobody takes the mailboxes
     in the history for complete.
@@ -86,10 +92,12 @@ def back_up(
     mailboxes = select_mailboxes(client, mailbox_config) if mailbox_config else Selection()
     sharepoint = client.with_shared_pause()
     sites = select_sites(sharepoint, site_config) if site_config else SiteSelection()
+    onedrives = select_onedrives(client, onedrive_config) if onedrive_config else Selection()
     all_users = mailbox_config is not None and mailbox_config.wanted is None
     for name, config, selection in (
         ("mailboxes", mailbox_config, mailboxes),
         ("sites", site_config, sites),
+        ("onedrives", onedrive_config, onedrives),
     ):
         if config:
             recorder.coverage(**{name: "incomplete" if selection.problems else "complete"})
@@ -97,41 +105,63 @@ def back_up(
         PartKey("mailbox", mailbox.user_id): mailbox.address for mailbox in mailboxes.mailboxes
     }
     names |= {PartKey("site", site.key): site.name for site in sites.sites}
+    names |= {
+        PartKey("onedrive", user.user_id): f"OneDrive {user.address}"
+        for user in onedrives.mailboxes
+    }
     writer = Writer(archive, client.stop)
     try:
         recorder.run_started(writer.run.run_id, names)
         backup = _Backup(client, writer, set(features), recorder, all_users=all_users)
-        for kind, problems in (("mailbox", mailboxes.problems), ("site", sites.problems)):
+        for kind, problems in (
+            ("mailbox", mailboxes.problems),
+            ("site", sites.problems),
+            ("onedrive", onedrives.problems),
+        ):
             for problem in problems:
                 name = problem.partition(":")[0]
                 writer.call(writer.run.record_error, f"{kind}:{name}", problem)
         if mailbox_config:
             backup.note_unselected(mailboxes.mailboxes)
         if site_config:
-            backup.note_unselected_sites(sites.sites)
+            backup.note_unselected_libraries("sp", "site", {site.key for site in sites.sites})
+        if onedrive_config:
+            users = {user.user_id for user in onedrives.mailboxes}
+            backup.note_unselected_libraries("od", "OneDrive", users)
         with recorder.following(lambda: _progress(writer.run.progress(), names)):
-            results, site_results = backup.run(mailboxes.mailboxes, sites.sites, sharepoint)
+            results, libraries = backup.run(
+                mailboxes.mailboxes,
+                sites.sites,
+                onedrives.mailboxes,
+                sharepoint,
+                all_onedrives=onedrive_config is not None and onedrive_config.wanted is None,
+            )
         summary = writer.call(writer.run.finish_run)
     finally:
         writer.close()
     for user_id, result in results.items():
         result.summary = _sum_scopes(summary, user_id)
-    for site_key, site_result in site_results.items():
-        site_result.summary = _sum_site(summary, site_key)
+    for part, library_result in libraries.items():
+        library_result.summary = _sum_libraries(summary, part)
     parts = {
         PartKey("mailbox", id): (result.address, result.summary, result.errors)
         for id, result in results.items()
     }
     parts |= {
-        PartKey("site", key): (result.name, result.summary, result.errors)
-        for key, result in site_results.items()
+        part: (names[part], result.summary, result.errors) for part, result in libraries.items()
     }
     recorder.results(summary, parts, skipped)
+
+    def of_kind(kind: str) -> list[SiteResult]:
+        found = [result for part, result in libraries.items() if part.kind == kind]
+        return sorted(found, key=lambda result: result.name)
+
     return BackupResult(
         summary,
         sorted(results.values(), key=lambda result: result.address) if mailbox_config else None,
-        sorted(site_results.values(), key=lambda result: result.name) if site_config else None,
-        mailboxes.problems + sites.problems,
+        of_kind("site") if site_config else None,
+        of_kind("onedrive") if onedrive_config else None,
+        mailboxes.problems + sites.problems + onedrives.problems,
         sorted(backup.notes),
     )
 
@@ -155,15 +185,21 @@ class _Backup:
         self.notes: list[str] = []
 
     def run(
-        self, mailboxes: list[Mailbox], sites: list[Site], sharepoint: GraphClient
-    ) -> tuple[dict[str, MailboxResult], dict[str, SiteResult]]:
-        """Back up several mailboxes and sites at a time; return the results by ID.
+        self,
+        mailboxes: list[Mailbox],
+        sites: list[Site],
+        onedrives: list[Mailbox],
+        sharepoint: GraphClient,
+        *,
+        all_onedrives: bool,
+    ) -> tuple[dict[str, MailboxResult], dict[PartKey, SiteResult]]:
+        """Back up several mailboxes, sites and OneDrives at a time; return the results by ID.
 
         Mail and SharePoint are different services with their own limits, so they do not wait for
         each other.
         """
         results: dict[str, MailboxResult] = {}
-        site_results: dict[str, SiteResult] = {}
+        libraries: dict[PartKey, SiteResult] = {}
 
         def back_up_mailbox(mailbox: Mailbox) -> None:
             part = PartKey("mailbox", mailbox.user_id)
@@ -177,8 +213,25 @@ class _Backup:
         def back_up_site(site: Site) -> None:
             part = PartKey("site", site.key)
             self._recorder.part_started(part)
-            site_results[site.key] = self._back_up_site(site, sharepoint, files)
-            self._recorder.part_done(part, site_results[site.key].errors)
+            job = SiteJob(sharepoint, self._writer, site, files)
+            libraries[part] = self._back_up_libraries(site.name, f"site:{site.key}", job)
+            self._recorder.part_done(part, libraries[part].errors)
+
+        def back_up_onedrive(user: Mailbox) -> None:
+            part = PartKey("onedrive", user.user_id)
+            self._recorder.part_started(part)
+            job = OneDriveJob(sharepoint, self._writer, user, files)
+            key = f"onedrive:{user.user_id}"
+            try:
+                libraries[part] = self._back_up_libraries(user.address, key, job)
+            except NoDrive:
+                if all_onedrives and not self._writer.call(self._writer.run.scopes, job.prefix):
+                    log.info("%s: has no OneDrive", user.address)
+                    self._recorder.part_absent(part)
+                    return
+                job.error(key, "has no OneDrive; what is in the archive is kept")
+                libraries[part] = SiteResult(user.address, errors=job.errors, reasons=job.reasons)
+            self._recorder.part_done(part, libraries[part].errors)
 
         with (
             ThreadPoolExecutor(FILES_AT_ONCE, "file") as files,
@@ -187,6 +240,7 @@ class _Backup:
         ):
             futures = [mailbox_pool.submit(back_up_mailbox, mailbox) for mailbox in mailboxes]
             futures += [site_pool.submit(back_up_site, site) for site in sites]
+            futures += [site_pool.submit(back_up_onedrive, user) for user in onedrives]
             try:
                 for future in as_completed(futures):
                     future.result()
@@ -197,7 +251,7 @@ class _Backup:
                 if self._writer.failure not in (None, error):
                     raise self._writer.failure from None  # type: ignore[misc]
                 raise
-        return results, site_results
+        return results, libraries
 
     def note_unselected(self, mailboxes: list[Mailbox]) -> None:
         """Mention mailboxes that are in the archive but not part of this run."""
@@ -216,30 +270,28 @@ class _Backup:
         for address in self._writer.call(find).values():
             self.notes.append(f"{address}: not backed up in this run; its last state is kept")
 
-    def note_unselected_sites(self, sites: list[Site]) -> None:
-        """Mention sites that are in the archive but not part of this run."""
-        selected = {site.key for site in sites}
+    def note_unselected_libraries(self, kind: str, what: str, selected: set[str]) -> None:
+        """Mention sites or OneDrives that are in the archive but not part of this run."""
         run = self._writer.run
 
         def find() -> dict[str, str]:
             found: dict[str, str] = {}
-            for scope in run.scopes("sp:"):
+            for scope in run.scopes(f"{kind}:"):
                 key = scope.split(":")[1]
                 if key not in selected and key not in found:
                     found[key] = next(run.items(scope)).path.split("/")[1]
             return found
 
         for name in self._writer.call(find).values():
-            self.notes.append(f"site {name}: not backed up in this run; its last state is kept")
+            self.notes.append(f"{what} {name}: not backed up in this run; its last state is kept")
 
-    def _back_up_site(
-        self, site: Site, client: GraphClient, files: ThreadPoolExecutor
-    ) -> SiteResult:
-        log.info("%s: started", site.name)
-        job = SiteJob(client, self._writer, site, files)
-        key = f"site:{site.key}"
+    def _back_up_libraries(self, name: str, key: str, job: SiteJob | OneDriveJob) -> SiteResult:
+        what = LIBRARIES[job.kind]
+        log.info("%s %s: started", what, name)
         try:
             job.back_up()
+        except NoDrive:
+            raise
         except GraphError as error:
             job.error(key, error)
         except FATAL as error:
@@ -247,8 +299,8 @@ class _Backup:
             raise
         except Exception as error:
             job.error(key, describe_unexpected(error))
-        log.info("%s: done, %d errors", site.name, job.errors)
-        return SiteResult(site.name, errors=job.errors, reasons=job.reasons)
+        log.info("%s %s: done, %d errors", what, name, job.errors)
+        return SiteResult(name, errors=job.errors, reasons=job.reasons)
 
     def _back_up(self, mailbox: Mailbox) -> MailboxResult | None:
         """Back up one mailbox; return None if the user has none."""
@@ -312,11 +364,11 @@ class _Backup:
 def _progress(
     scopes: Mapping[str, tuple[int, int]], parts: Iterable[PartKey]
 ) -> dict[PartKey, tuple[int, int]]:
-    """Add up the progress of the scopes by mailbox and site."""
+    """Add up the progress of the scopes by mailbox, site and OneDrive."""
     total = dict.fromkeys(parts, (0, 0))
     for scope, (items, size) in scopes.items():
         kind, key = scope.split(":")[:2]
-        part = PartKey("site" if kind == "sp" else "mailbox", key)
+        part = PartKey(LIBRARIES.get(kind, "mailbox"), key)
         before = total.get(part, (0, 0))
         total[part] = (before[0] + (items if kind in ITEM_KINDS else 0), before[1] + size)
     return total
@@ -327,7 +379,8 @@ def _sum_scopes(summary: RunSummary, user_id: str) -> ScopeSummary:
     total = ScopeSummary()
     for scope, part in summary.scopes.items():
         kind, _, rest = scope.partition(":")
-        if rest.partition(":")[0] != user_id:
+        # A OneDrive has the ID of its user, too, but it is not a part of the mailbox.
+        if kind in LIBRARIES or rest.partition(":")[0] != user_id:
             continue
         total.size += part.size
         if kind in ITEM_KINDS:
@@ -338,12 +391,12 @@ def _sum_scopes(summary: RunSummary, user_id: str) -> ScopeSummary:
     return total
 
 
-def _sum_site(summary: RunSummary, site_key: str) -> ScopeSummary:
-    """Add up the libraries of a site."""
+def _sum_libraries(summary: RunSummary, owner: PartKey) -> ScopeSummary:
+    """Add up the libraries of a site or a OneDrive."""
     parts = [
         part
         for scope, part in summary.scopes.items()
-        if scope.startswith("sp:") and scope.split(":")[1] == site_key
+        if LIBRARIES.get(scope.split(":")[0]) == owner.kind and scope.split(":")[1] == owner.key
     ]
     return ScopeSummary(
         **{f.name: sum(getattr(part, f.name) for part in parts) for f in fields(ScopeSummary)}

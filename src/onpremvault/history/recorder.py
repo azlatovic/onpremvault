@@ -37,9 +37,9 @@ PROGRESS_SECONDS = 2.0
 
 
 class PartKey(NamedTuple):
-    """One mailbox (by user ID) or site (by site ID)."""
+    """One mailbox or OneDrive (by user ID), or site (by site ID)."""
 
-    kind: str  # mailbox or site
+    kind: str  # mailbox, site or onedrive
     key: str
 
 
@@ -131,7 +131,7 @@ class Recorder:
         )
 
     def coverage(self, **kinds: str) -> None:
-        """Say whether ``mailboxes`` and ``sites`` are off, skipped, incomplete or complete."""
+        """Say whether ``mailboxes``, ``sites`` and ``onedrives`` are off, skipped or complete."""
         self._update(**kinds)
 
     def run_started(self, run_id: str, parts: Mapping[PartKey, str]) -> None:
@@ -154,7 +154,7 @@ class Recorder:
         self._write(lambda db: self._set_part(db, part, state="done", errors=errors), attempt=True)
 
     def part_absent(self, part: PartKey) -> None:
-        """Forget a user who turned out to have no mailbox."""
+        """Forget a user who turned out to have no mailbox or OneDrive."""
         self._write(
             lambda db: db.execute(
                 "DELETE FROM results WHERE attempt = ? AND kind = ? AND key = ?",

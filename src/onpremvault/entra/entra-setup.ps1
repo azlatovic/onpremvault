@@ -56,6 +56,7 @@ $PauseSeconds = 3
 # --- check everything before the sign-in --------------------------------------
 if ($TenantId -notmatch $Guid) { throw "-TenantId is missing or not an ID." }
 if ($ClientId -and $ClientId -notmatch $Guid) { throw "-ClientId is not an ID." }
+$Permissions = @($Permissions | Select-Object -Unique)
 foreach ($name in $Permissions) {
     if ($name -notmatch '^[A-Za-z]+\.Read(\.All)?$') { throw "$name is not a read-only permission." }
 }

@@ -17,7 +17,9 @@ from typing import Any
 
 from onpremvault.graph.client import GraphClient, GraphError, ResyncRequired
 from onpremvault.history.texts import reason
+from onpremvault.mail.mailboxes import Mailbox
 from onpremvault.sharepoint.items import DriveItem, read_item
+from onpremvault.sharepoint.onedrive import find_drive
 from onpremvault.sharepoint.quickxor import QuickXorHash
 from onpremvault.sharepoint.sites import Site
 from onpremvault.storage import PLACEHOLDER, Incoming, Item, NotEnoughSpace
@@ -31,49 +33,38 @@ PAGE = 200
 WAITING = 50  # downloads that one library may have in the queue
 
 
-class SiteJob:
-    """Backs up the libraries of one site, one after the other."""
+class LibraryJob:
+    """Backs up the libraries of one owner. ``kind`` and ``owner`` begin the names of scopes."""
 
     def __init__(
-        self, client: GraphClient, writer: Writer, site: Site, downloads: ThreadPoolExecutor
+        self,
+        client: GraphClient,
+        writer: Writer,
+        kind: str,
+        owner: str,
+        downloads: ThreadPoolExecutor,
     ) -> None:
         self.client = client
         self.writer = writer
-        self.site = site
+        self.kind = kind
+        self.prefix = f"{kind}:{owner}:"
         self.downloads = downloads
         self.errors = 0
         self.reasons: Counter[str] = Counter()
         self._lock = threading.Lock()
 
-    def back_up(self) -> None:
-        """Back up all libraries that Graph lists; hidden system libraries are not among them."""
-        listed = set()
-        for drive in list(self.client.iter_items(f"/sites/{self.site.id}/drives")):
-            library = _Library(self, drive["id"], drive.get("name") or "Documents")
-            listed.add(library.scope)
-            try:
-                library.back_up()
-            except GraphError as error:
-                self.error(library.scope, error)
-            except FATAL:
-                raise
-            except Exception as error:
-                self.error(library.scope, describe_unexpected(error))
-        self._find_deleted_libraries(listed)
-
-    def _find_deleted_libraries(self, listed: set[str]) -> None:
-        run = self.writer.run
-        prefix = f"sp:{self.site.key}:"
-        for scope in set(self.writer.call(run.scopes, prefix)) - listed:
-            try:
-                exists = self.exists(f"/drives/{url_id(scope.removeprefix(prefix))}")
-            except GraphError as error:
-                self.error(scope, error)
-                continue
-            if exists:
-                log.info("%s is no longer listed but still exists; keeping its items", scope)
-            else:
-                self.writer.call(run.scope_complete, scope)
+    def back_up_library(self, drive_id: str, base: str) -> str:
+        """Back up one library with ``base`` as its path; return its scope."""
+        library = _Library(self, drive_id, base)
+        try:
+            library.back_up()
+        except GraphError as error:
+            self.error(library.scope, error)
+        except FATAL:
+            raise
+        except Exception as error:
+            self.error(library.scope, describe_unexpected(error))
+        return library.scope
 
     def exists(self, url: str) -> bool:
         """Ask for one object; only a 404 answer means that it does not exist."""
@@ -91,6 +82,53 @@ class SiteJob:
             self.errors += 1
             self.reasons[reason(message)] += 1
         self.writer.call(self.writer.run.record_error, key, str(message))
+
+
+class SiteJob(LibraryJob):
+    """Backs up the libraries of one site, one after the other."""
+
+    def __init__(
+        self, client: GraphClient, writer: Writer, site: Site, downloads: ThreadPoolExecutor
+    ) -> None:
+        super().__init__(client, writer, "sp", site.key, downloads)
+        self.site = site
+
+    def back_up(self) -> None:
+        """Back up all libraries that Graph lists; hidden system libraries are not among them."""
+        listed = set()
+        for drive in list(self.client.iter_items(f"/sites/{self.site.id}/drives")):
+            name = drive.get("name") or "Documents"
+            base = folder_path("sharepoint", self.site.folder, name)
+            listed.add(self.back_up_library(drive["id"], base))
+        self._find_deleted_libraries(listed)
+
+    def _find_deleted_libraries(self, listed: set[str]) -> None:
+        run = self.writer.run
+        for scope in set(self.writer.call(run.scopes, self.prefix)) - listed:
+            try:
+                exists = self.exists(f"/drives/{url_id(scope.removeprefix(self.prefix))}")
+            except GraphError as error:
+                self.error(scope, error)
+                continue
+            if exists:
+                log.info("%s is no longer listed but still exists; keeping its items", scope)
+            else:
+                self.writer.call(run.scope_complete, scope)
+
+
+class OneDriveJob(LibraryJob):
+    """Backs up the OneDrive of one user: one library, without Microsoft's hidden ones."""
+
+    def __init__(
+        self, client: GraphClient, writer: Writer, user: Mailbox, downloads: ThreadPoolExecutor
+    ) -> None:
+        super().__init__(client, writer, "od", user.user_id, downloads)
+        self.user = user
+
+    def back_up(self) -> None:
+        """Raises ``NoDrive``. What is in the archive of an earlier OneDrive is kept as it is."""
+        drive_id = find_drive(self.client, self.user)
+        self.back_up_library(drive_id, folder_path("onedrive", self.user.address))
 
 
 @dataclass
@@ -131,13 +169,13 @@ class _Tree:
 
 
 class _Library:
-    def __init__(self, job: SiteJob, drive_id: str, name: str) -> None:
+    def __init__(self, job: LibraryJob, drive_id: str, base: str) -> None:
         self._job = job
         self._run = job.writer.run
         self._drive_id = drive_id
         self._url = f"/drives/{url_id(drive_id)}"
-        self.scope = f"sp:{job.site.key}:{drive_id}"
-        self._tree = _Tree(folder_path("sharepoint", job.site.folder, name), {})
+        self.scope = f"{job.prefix}{drive_id}"
+        self._tree = _Tree(base, {})
         self._hold = False  # do not advance the delta link
 
     def back_up(self) -> None:
@@ -241,7 +279,7 @@ class _Library:
     # --- storing
 
     def _key(self, id: str) -> str:
-        return f"sp:{self._drive_id}:{id}"
+        return f"{self._job.kind}:{self._drive_id}:{id}"
 
     def _store(self, entries: dict[str, DriveItem], gone: set[str]) -> set[str]:
         """Store everything that exists; return the keys of what does not."""
