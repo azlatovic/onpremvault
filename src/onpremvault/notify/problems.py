@@ -13,7 +13,7 @@ from datetime import datetime, timedelta
 from onpremvault.admin.answers import Status
 from onpremvault.admin.copy import Contact
 from onpremvault.causes import CONNECTION as CONNECTION_CAUSES
-from onpremvault.causes import LOCKED, cause_text
+from onpremvault.causes import DEPARTED, LOCKED, cause_text
 from onpremvault.causes import PERMISSION as MISSING_PERMISSION
 from onpremvault.history.reader import FINISHED, Attempt, History, SignIn
 from onpremvault.storage.guard import size_text
@@ -157,6 +157,8 @@ def _check_errors(found: Findings, history: History, attempt: Attempt) -> None:
     permission = attempt.cause == MISSING_PERMISSION
     named = permission
     for part in history.parts(attempt.id):
+        if part.cause == DEPARTED:
+            continue  # there is nothing to back up any more
         locked = part.cause == LOCKED
         if locked:
             found.problems[f"{LOCK}:{part.kind}:{part.key}"] = (

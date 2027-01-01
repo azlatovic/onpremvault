@@ -9,7 +9,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from onpremvault.causes import LOCKED, failure_text
+from onpremvault.causes import DEPARTED, LOCKED, failure_text
 from onpremvault.history.schema import (
     CHANGES,
     SCHEMA,
@@ -87,7 +87,7 @@ class Part:
     unhashed: int | None
     placeholders: int | None
     errors: int | None
-    cause: str | None = None  # "locked", or None
+    cause: str | None = None  # "locked", "departed" or None
 
 
 @dataclass(frozen=True)
@@ -434,6 +434,8 @@ def _status(
     last_success = _time(success)
     if off:
         level, text = "off", "Not selected"
+    elif cause == DEPARTED or part.cause == DEPARTED:
+        level, text = "off", "No longer in Microsoft 365"
     elif cause == LOCKED:  # as of the last finished run, so a running one changes nothing yet
         level, text = "warning", "Locked, errors" if part.errors else "Locked in Microsoft 365"
     elif not first_backup and now - (last_success or datetime.fromisoformat(first)) > max_age:

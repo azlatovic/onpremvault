@@ -415,8 +415,16 @@ def test_excluded_and_removed_mailboxes_keep_their_state(setup: Setup, tenant: F
     setup.back_up(added=6)
     del tenant.mailboxes["u1"]
     result = setup.back_up()
-    assert result.notes == ["ana@example.com: not backed up in this run; its last state is kept"]
+    assert result.notes == ["ana@example.com: no longer in Microsoft 365; what is stored is kept"]
     assert len(setup.manifest()) == 6
+
+
+def test_user_without_an_address_has_no_mailbox(setup: Setup, tenant: FakeTenant) -> None:
+    setup.back_up(added=6)
+    answer = tenant._user
+    tenant._user = lambda box: answer(box) | ({"mail": None} if box.id == "u1" else {})  # type: ignore[method-assign]
+    notes = setup.back_up().notes
+    assert notes == ["ana@example.com: no longer in Microsoft 365; what is stored is kept"]
 
 
 def test_online_archive_is_mentioned_once(

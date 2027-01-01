@@ -29,10 +29,14 @@ class Mailbox:
 
 @dataclass
 class Selection:
-    """The mailboxes to back up, and wanted ones that could not be found."""
+    """The mailboxes to back up, and wanted ones that could not be found.
+
+    ``listed`` are the IDs of all that Microsoft listed, also of excluded ones.
+    """
 
     mailboxes: list[Mailbox] = field(default_factory=list)
     problems: list[str] = field(default_factory=list)
+    listed: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -80,6 +84,7 @@ def select_users(
                 found.append(_mailbox(user))
 
     by_id = {mailbox.user_id: mailbox for mailbox in found}
+    selection.listed = frozenset(by_id)
     excluded = set(config.excluded)
     for name in sorted(excluded - {name for mailbox in by_id.values() for name in mailbox.names}):
         log.warning("%s: %s matches no selected %s", wording.exclude, name, wording.what)

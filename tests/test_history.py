@@ -453,13 +453,20 @@ class Past:
         if errors is not None:
             parts = {PartKey("mailbox", name): name for name in errors}
             recorder.coverage(mailboxes=options.get("mailboxes", "complete"), sites="off")
-            recorder.run_started(f"{self.now:%Y-%m-%d_%H%M}", parts)
+            causes = {
+                part: cause
+                for cause in ("locked", "departed")
+                for part in parts
+                if part.key in str(options.get(cause))
+            }
+            departed = {part for part, cause in causes.items() if cause == "departed"}
+            recorder.run_started(f"{self.now:%Y-%m-%d_%H%M}", parts, departed)
             if outcome in ("ok", "problem", "failed"):
                 recorder.results(
                     RunSummary("run", 1, 0, 0, 0, sum(errors.values())),
                     {part: (part.key, ScopeSummary(1, 5), errors[part.key]) for part in parts},
                     {"mailbox"} if options.get("skipped") else set(),
-                    {part: "locked" for part in parts if part.key in str(options.get("locked"))},
+                    causes,
                 )
         recorder.finish(0, outcome, cause=options.get("cause"))
         recorder.close()

@@ -16,7 +16,8 @@ SUCCESS = "r.state = 'done' AND r.complete AND r.errors = 0 AND a.outcome IN ('o
 #           cause: the kind of problem, see causes.py; NULL if there was none
 #           mailboxes, sites, onedrives: off, skipped, incomplete (some were not found) or complete
 # results   one mailbox, site or OneDrive in one attempt; numbers of the archive are NULL until
-#           the end; cause: "locked" if Microsoft 365 refused it for that reason, or NULL
+#           the end; cause: "locked" if Microsoft 365 refused it for that reason,
+#           "departed" if it no longer exists there, or NULL
 # messages  what the run detail shows
 # sign_ins  every sign-in of 'opv backup' and 'opv check'; cause: NULL if everything was fine,
 #           "permission" if the sign-in worked but a permission is missing

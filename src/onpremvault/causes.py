@@ -33,6 +33,7 @@ INDEX = "index"
 SETTINGS = "settings"
 BUSY = "busy"
 LOCKED = "locked"
+DEPARTED = "departed"
 OTHER = "other"
 
 # The problems of the connection to Microsoft 365 that 'opv check --connection' can find, too.
@@ -52,6 +53,7 @@ _TEXTS = {
     SETTINGS: "the settings are not complete or not valid",
     BUSY: "another backup is still running",
     LOCKED: "locked in Microsoft 365",
+    DEPARTED: "no longer in Microsoft 365",
     OTHER: "the reason is in the log on the server",
 }
 
