@@ -289,6 +289,15 @@ def load_max_age(env: Mapping[str, str]) -> timedelta:
     return timedelta(hours=hours)
 
 
+def load_export_hours(env: Mapping[str, str]) -> timedelta:
+    """Read how long the file of an export can be downloaded."""
+    problems: list[str] = []
+    hours = _number(env, "OPV_EXPORT_HOURS", 4, 72, problems)
+    if problems:
+        raise ConfigError("\n".join(problems))
+    return timedelta(hours=hours)
+
+
 def load_backup_wait(env: Mapping[str, str]) -> timedelta:
     """Read how long a scheduled backup waits for another one."""
     problems: list[str] = []
