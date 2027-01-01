@@ -103,6 +103,17 @@ def build_parser() -> argparse.ArgumentParser:
         "worker and remember it. The token is stored in OPV_SECRETS_DIR.",
     )
     pair.add_argument("--address", help="address of the worker, if it is not the one in the input")
+    unpair = commands.add_parser(
+        "unpair",
+        help="forget a worker of the status page",
+        description="Remove a worker and its token from this admin. The page no longer shows it, "
+        "and no mails are sent about it. The worker and its archive are not changed. "
+        "'install.sh --remove-worker' on the Proxmox host does this, too.",
+    )
+    unpair.add_argument("archive_id", help="which worker; 'opv workers' shows the IDs")
+    unpair.add_argument(
+        "--forget-history", action="store_true", help="also delete the copy of its history here"
+    )
     commands.add_parser(
         "workers",
         help="show the workers of the status page",
@@ -186,6 +197,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         from onpremvault.admin.command import run_workers
 
         return run_workers(os.environ)
+    if args.command == "unpair":
+        from onpremvault.admin.command import run_unpair
+
+        return run_unpair(os.environ, args.archive_id, history=args.forget_history)
     if args.command == "script-link":
         from onpremvault.admin.command import run_script_link
 

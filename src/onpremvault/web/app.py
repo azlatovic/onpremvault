@@ -211,6 +211,7 @@ def create_app(
             Route("/script/{token}", microsoft.use_link, methods=["POST"]),
             Route("/tenants/new", microsoft.new_tenant),
             Route("/tenants/new", microsoft.make_command, methods=["POST"]),
+            Route("/tenants/remove", microsoft.remove_tenant),
             Route("/login", pages.login),
             Route("/login", pages.log_in, methods=["POST"]),
             Route("/logout", pages.log_out, methods=["POST"]),

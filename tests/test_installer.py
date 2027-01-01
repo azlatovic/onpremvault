@@ -35,7 +35,12 @@ esac""",
     "stat": 'echo "${FOLDER_OWNER:-100850:100850}"',
     "chown": 'echo "chown $*" >>"$LOG"',
     "sleep": ":",
-    "pvesh": '[ "$4" = "$TAKEN" ] || echo "$4"',
+    "pvesh": """
+case $2 in
+    /nodes/*) [ -z "$NO_LIST" ] || exit 1
+        cat "$HOST/../backups-$6" 2>/dev/null || echo '[]' ;;
+    *) [ "$4" = "$TAKEN" ] || echo "$4" ;;
+esac""",
     "flock": ":",
     "vzdump": '''echo "vzdump $*" >>"$LOG"; [ -z "$VZDUMP_FAILS" ] || exit 1
 echo "local:backup/vzdump-lxc-$1.tar.zst" >>"$HOST/../dumps"''',
@@ -59,6 +64,9 @@ esac""",
 dir=$HOST/$2
 if [ -n "$FAIL" ] && [[ "$*" == *$FAIL* ]]; then echo "injected: $*" >&2; exit 1; fi
 case $1 in
+    mount) echo "mount $2" >>"$LOG" ;;
+    unmount) echo "unmount $2" >>"$LOG" ;;
+    destroy) echo "destroy ${*:2}" >>"$LOG"; rm -r "$dir" ;;
     list) echo "VMID Status Lock Name"; for d in "$HOST"/*/; do
         [ -d "$d" ] && echo "$(basename "$d") running x"; done; exit 0 ;;
     config) cat "$dir/config" 2>/dev/null ;;
@@ -87,6 +95,12 @@ case $1 in
             *OPV_WEB_PORT*) echo 8443 ;;
             hostname) echo onpremvault ;;
             *fingerprint*) echo "sha1 Fingerprint=AA:BB:CC" ;;
+            *pgrep*) [ -z "$STARTS" ] || [ ! -e "$dir/paused" ] || { echo busy; exit; }
+                cat "$dir/pgrep" 2>/dev/null || echo free ;;
+            *"systemctl stop"*) echo "pause $(basename "$dir")" >>"$LOG"; touch "$dir/paused" ;;
+            *"systemctl start"*) echo "resume $(basename "$dir")" >>"$LOG" ;;
+            *"unpair --help") [ -z "$OLD_ADMIN" ] ;;
+            "cat /etc/onpremvault/opv.env") cat "$dir/opv.env" 2>/dev/null ;;
             "cat "*cert.pem) cat "$dir/cert" 2>/dev/null || echo "-----BEGIN CERTIFICATE-----" ;;
             "test -s "*) [ -n "$KEYS" ] ;;
             "date +%Z") echo CET ;;
@@ -155,6 +169,7 @@ class Host:
                 "HOST": str(self.containers),
                 "OPV_TEST_ETC": str(self.etc),
                 "OPV_TEST_RUN": str(self.etc),
+                "OPV_TEST_LXC": str(self.containers.parent / "lxc"),
                 **self.env,
             },
         )
@@ -844,3 +859,247 @@ def test_units() -> None:
     enabled = re.findall(r"systemctl enable --quiet --now (.*)", (DEPLOY / "setup.sh").read_text())
     assert all(f"{timer}.timer" in " ".join(enabled) for timer in timers)
     assert "/opv check --connection\n" in (UNITS / "opv-check.service").read_text()
+
+
+# --- removing a worker
+
+OTHER = "22222222-2222-3333-4444-555555555555"
+
+
+@pytest.fixture
+def two(host: Host, tmp_path: Path) -> Host:
+    """Admin 100 and the workers 101 and 102, each with an archive."""
+    host.install()
+    host.data = host.data.parent / "b"
+    host.install(answers=f"{GIVEN}y\n")
+    for number, folder, archive in ((101, "onpremvault", ID), (102, "b", OTHER)):
+        data = host.data.parent / folder
+        for name in (".system", "store/mail", "runs/2026-12-30_0030"):
+            (data / name).mkdir(parents=True)
+        (data / ".system/install.json").write_text(f'{{"archive_id": "{archive}"}}')
+        (data / "store/mail/a.eml").write_text("a")
+        (data / "runs/2026-12-30_0030/run.json").write_text("{}")
+        settings = f'OPV_ARCHIVE_ID="{archive}"\nOPV_TENANT_ID="{FOUND}"\n'
+        (host.containers / str(number) / "opv.env").write_text(settings)
+    cert, _ = write_certificate(tmp_path, datetime.now(UTC) + timedelta(days=9))
+    shutil.copy(cert, host.containers / "102/cert")
+    (tmp_path / "backups-102").write_text(
+        '[{"volid":"local:backup/vzdump-lxc-102-x.tar.zst","protected":1},'
+        '{"volid":"local:backup/vzdump-lxc-102-y.tar.zst"}]'
+    )
+    return host
+
+
+UNPAIR = f"exec /usr/local/bin/opv unpair {OTHER}"
+
+
+@pytest.mark.parametrize("name", ["102", OTHER, OTHER.upper()])
+def test_remove_worker(two: Host, tmp_path: Path, name: str) -> None:
+    before = files(two.data.parent)
+    others = files(two.containers / "100") | files(two.containers / "101")
+    text, log = two.run("--remove-worker", name, answers="y\n")
+    assert log == ["pause 102", UNPAIR, "stop 102", "destroy 102 --purge 1"]
+    assert files(two.data.parent) == before  # the archive, too
+    assert files(two.containers / "100") | files(two.containers / "101") == others
+    pem = (tmp_path / "cert.pem").read_text()
+    print_ = subprocess.run(
+        ["openssl", "x509", "-noout", "-fingerprint", "-sha1"],
+        input=pem,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    assert text.count(print_.strip().split("=")[1].replace(":", "")) == 2
+    assert "vzdump-lxc-102-x.tar.zst  (protected)\n" in text
+    assert "vzdump-lxc-102-y.tar.zst\n" in text
+    assert f"install.sh --data {two.data}" in text
+
+
+def test_removed_archive_can_be_used_again(two: Host) -> None:
+    two.run("--remove-worker", "102", answers="y\n")
+    text, log = two.install(answers=f"\n{FOUND}\n\n\n\n{OTHER[:8]}\ny\n")
+    assert f"--archive {OTHER}" in setups(log)["102"]
+
+
+@pytest.mark.parametrize("more", [[], ["--delete-archive"], ["--yes", "--delete-archive"]])
+def test_dry_run_of_a_removal(two: Host, more: list[str]) -> None:
+    before = files(two.data.parent), files(two.containers)
+    text, log = two.run("--remove-worker", "102", "--dry-run", *more)
+    assert log == [] and (files(two.data.parent), files(two.containers)) == before
+    assert "would run: pct exec 100 -- /usr/local/bin/opv unpair" in text
+    assert "would run: pct destroy 102 --purge 1" in text and "Dry run" in text
+    assert ("would run: rm -rf" in text) == bool(more)
+    (two.containers / "102/status").write_text("stopped")
+    text, log = two.run("--remove-worker", "102", "--dry-run", *more)
+    assert log == [] and "pct destroy 102" in text and "is not known" in text
+
+
+@pytest.mark.parametrize("yes", [[], ["--yes"]])
+def test_delete_the_archive(two: Host, tmp_path: Path, yes: list[str]) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "file").write_text("x")
+    (two.data / "store/link").symlink_to(outside)
+    (two.data / "runs/link").symlink_to(outside / "file")
+    (two.data / ".system/config").symlink_to(two.data.parent / "onpremvault")
+    arguments = ("--remove-worker", "102", "--delete-archive", *yes)
+    for wrong in ("", "\n", "y\n", f"{ID[:8]}\ny\n", f"{OTHER[:7]}\ny\n"):
+        text, log = two.run(*arguments, answers=wrong, exit_code=2)
+        assert log == [] and "nothing was removed" in text and two.data.exists()
+    others = files(outside) | files(two.data.parent / "onpremvault")
+    text, log = two.run(*arguments, answers=f"{OTHER[:8]}\n" + ("" if yes else "y\n"))
+    assert log == ["pause 102", f"{UNPAIR} --forget-history", "stop 102", "destroy 102 --purge 1"]
+    assert not two.data.exists() and "There is no way back" in text
+    assert files(outside) | files(two.data.parent / "onpremvault") == others
+
+
+def test_an_archive_that_is_a_link_is_not_deleted(two: Host) -> None:
+    real = two.data.rename(two.data.parent / "real")
+    arguments = ("--remove-worker", "102", "--delete-archive")
+    two.data.symlink_to(real)
+    assert "contains a link" in two.run(*arguments, exit_code=2)[0]
+    two.data.unlink()
+    real.rename(two.data)
+    system = two.data / ".system"
+    system.rename(two.data.parent / "system")
+    system.symlink_to(two.data.parent / "system")
+    text, log = two.run(*arguments, exit_code=2)
+    assert "contains a link" in text and log == []
+    assert (two.data.parent / "system/install.json").exists()
+
+
+@pytest.mark.parametrize(
+    ("problem", "message"),
+    [
+        ("other files", "not part of the archive: photos"),
+        ("hidden files", "not part of the archive: .photos"),
+        ("another archive", "is not the archive of worker 102"),
+        ("empty", "Is its disk mounted?"),
+        ("gone", "Is its disk mounted?"),
+        ("mount", "another disk is mounted in the archive"),
+        ("used inside", "container 101 uses"),
+        ("used above", "container 101 uses"),
+    ],
+)
+def test_archive_that_must_not_be_deleted(two: Host, problem: str, message: str) -> None:
+    if problem in ("other files", "hidden files"):
+        (two.data / message.split(": ")[1]).mkdir()
+    elif problem == "another archive":
+        (two.data / ".system/install.json").write_text(f'{{"archive_id": "{ID}"}}')
+    elif problem in ("empty", "gone"):
+        shutil.rmtree(two.data)
+        if problem == "empty":
+            two.data.mkdir()
+    elif problem == "mount":
+        two.env = {"TARGET": f"{two.data}/store/x"}
+    else:
+        path = two.data / "store" if problem == "used inside" else two.data.parent
+        with (two.containers / "101/config").open("a") as config:
+            config.write(f"mp3: {path},mp=/x\n")
+    before = files(two.data.parent)
+    text, log = two.run("--remove-worker", "102", "--delete-archive", exit_code=2)
+    assert message in text and log == [] and files(two.data.parent) == before
+    if problem != "mount":  # the container alone can be removed
+        assert two.run("--remove-worker", "102", answers="y\n")[1][-1].startswith("destroy 102")
+
+
+@pytest.mark.parametrize(
+    ("problem", "message"),
+    [
+        ("backup", "a backup of worker 102 is running"),
+        ("no answer", "cannot find out whether a backup"),
+        ("locked", "is locked by Proxmox (backup)"),
+        ("protected", "is protected against removal"),
+        ("foreign", "was not created by this script"),
+        ("volume", "on a disk of the container itself"),
+        ("both", "also has the status page"),
+        ("old admin", "admin 100 is too old"),
+        ("admin off", "admin 100 is not running"),
+        ("no ID", "cannot find out the ID"),
+    ],
+)
+def test_removal_is_refused(two: Host, problem: str, message: str) -> None:
+    folder = two.containers / "102"
+    config = folder / "config"
+    if problem == "backup":
+        (folder / "pgrep").write_text("busy")
+    elif problem == "no answer":
+        (folder / "pgrep").write_text("")
+    elif problem == "locked":
+        config.write_text(f"{config.read_text()}lock: backup\n")
+    elif problem == "protected":
+        config.write_text(f"{config.read_text()}protection: 1\n")
+    elif problem == "foreign":
+        config.write_text(config.read_text().replace("tags: onpremvault", "tags: web"))
+    elif problem == "volume":
+        config.write_text(re.sub("mp0: [^,]*", "mp0: local-lvm:vm-102-disk-1", config.read_text()))
+    elif problem == "both":
+        (folder / "role").unlink()
+    elif problem == "old admin":
+        two.env = {"OLD_ADMIN": "1"}
+    elif problem == "admin off":
+        (two.containers / "100/status").write_text("stopped")
+    else:
+        (folder / "opv.env").unlink()
+        shutil.rmtree(two.data)
+    text, log = two.run("--remove-worker", "102", "--yes", exit_code=2)
+    assert message in text and log == [] and folder.exists()
+
+
+def test_backup_that_starts_at_the_last_moment(two: Host) -> None:
+    two.env = {"STARTS": "1"}
+    text, log = two.run("--remove-worker", "102", "--yes", exit_code=2)
+    assert "is running" in text and log == ["pause 102", "resume 102"]
+
+
+def test_removal_continues_after_a_failure(two: Host) -> None:
+    arguments = ("--remove-worker", "102", "--delete-archive", "--yes")
+    answer = f"{OTHER[:8]}\n"
+    two.env = {"FAIL": "unpair 2"}
+    log = two.run(*arguments, answers=answer, exit_code=2)[1]
+    assert log == ["pause 102", "resume 102"] and two.data.exists()
+    two.env = {"FAIL": "stop 102"}
+    text, log = two.run(*arguments, answers=answer, exit_code=1)
+    assert "You can run the same command again" in text and two.data.exists()
+    two.env = {}
+    assert two.run(*arguments, answers=answer)[1][-1].startswith("destroy 102")
+    assert not two.data.exists()
+
+
+def test_remove_a_stopped_worker(two: Host, tmp_path: Path) -> None:
+    """It is not started, because that could begin a backup."""
+    (two.containers / "102/status").write_text("stopped")
+    root = tmp_path / "lxc/102/rootfs"
+    (root / "etc/onpremvault").mkdir(parents=True)
+    (root / "var/lib/onpremvault/secrets").mkdir(parents=True)
+    shutil.copy(two.containers / "102/opv.env", root / "etc/onpremvault/opv.env")
+    cert = root / "var/lib/onpremvault/secrets/cert.pem"
+    cert.symlink_to(tmp_path / "cert.pem")  # a link to a file of the host
+    assert "no certificate that can be read" in two.run("--remove-worker", "102", exit_code=2)[0]
+    cert.unlink()
+    shutil.copy(tmp_path / "cert.pem", cert)
+    text, log = two.run("--remove-worker", "102", answers="y\n")
+    assert log == ["mount 102", "unmount 102", UNPAIR, "destroy 102 --purge 1"]
+    assert "(thumbprint)" in text
+
+
+def test_remove_the_admin_or_nothing(two: Host) -> None:
+    for arguments, problem in (
+        (["100"], "The admin is never removed"),
+        (["150"], "there is no container 150"),
+        ([FOUND], "no worker on this host has the archive"),
+        (["x"], "needs the number"),
+        (["102", "--data", "/mnt/x"], "--data cannot be used with"),
+        (["102", "--new"], "--new cannot be used with"),
+    ):
+        text, log = two.run("--remove-worker", *arguments, exit_code=2)
+        assert problem in text and log == []
+    text, log = two.run("--delete-archive", exit_code=2)
+    assert "needs --remove-worker" in text and log == []
+    text, log = two.run("--remove-worker", "102", answers="n\n", exit_code=2)
+    assert "nothing was removed" in text and "again" not in text and log == []
+
+
+def test_unreadable_list_of_backups(two: Host) -> None:
+    two.env = {"NO_LIST": "1"}
+    assert "local: cannot be read" in two.run("--remove-worker", "102", "--yes")[0]

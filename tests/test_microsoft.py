@@ -387,6 +387,16 @@ def test_command_never_contains_anything_strange(name: str, value: str) -> None:
     assert command == "" and len(problems) == 1
 
 
+def test_page_only_shows_how_to_remove(page: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(microsoft, "installed_version", lambda: "a" * 40)
+    text = browser.get(f"{page}/tenants/remove", timeout=20).text
+    (command,) = re.findall(r"<pre>(wget[^<]+)</pre>", text)
+    assert re.search(r" --remove-worker [0-9a-f-]{36}$", command) and command.count("a" * 40) == 1
+    assert "--delete-archive" not in command and "--delete-archive" in text
+    assert "<form" not in text.partition("<main")[2].partition("</main")[0]
+    assert post(page, "/tenants/remove").status_code == 405
+
+
 def test_command_for_a_domain_with_other_letters() -> None:
     assert "--domain xn--" in install_command({"domain": "čaj.example"})[0]
 

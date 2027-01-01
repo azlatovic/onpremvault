@@ -5,6 +5,7 @@
 #   ./install.sh --data /mnt/backup/onpremvault               install; it asks for the rest
 #   ./install.sh                                              run again: upgrade everything
 #   ./install.sh --new                                        add another tenant
+#   ./install.sh --remove-worker 102 --dry-run                show how a tenant would be removed
 #
 # There is one admin container (status page and mails, no access to archives) and one worker
 # container for each archive. An installation from before that, with everything in one container,
@@ -12,7 +13,8 @@
 #
 # What it changes on the host: it downloads a Debian template, creates unprivileged containers,
 # gives a new or empty data folder to the user of its container, and makes a Proxmox backup of an
-# older installation before it is split. A data folder with content is never changed. An existing
+# older installation before it is split. A data folder with content is never changed, except by
+# --remove-worker together with --delete-archive, after you have typed the ID of the archive. An existing
 # container is only used if this script has created it. Everything else happens inside the
 # containers, in setup.sh and split.sh next to this file.
 set -euo pipefail
@@ -65,6 +67,12 @@ Admin, one for all workers:
   --ssh-key FILE       also allow an SSH tunnel to the status page with this public key
                        (default: no SSH at all)
 
+Removing a tenant:
+  --remove-worker ID   disconnect this worker from the admin and delete its container. ID is the number
+                       of the container, or the ID of its archive as the status page shows it. The
+                       archive on the host stays. Only --dry-run and --yes can be used with it, and:
+  --delete-archive     delete the archive, too. You must type the start of its ID, also with --yes
+
 Both, only for new containers:
   --storage NAME       storage of the system disk       (default: local-lvm)
   --template-storage NAME   storage for the template    (default: local)
@@ -88,7 +96,7 @@ template_storage=local bridge=vmbr0 ip=dhcp gateway='' memory=2048 cores=2
 ref=main repo=https://github.com/azlatovic/onpremvault.git
 tenant='' client='' mailboxes='' sites='' web_allow='' ssh_key='' cert='' key=''
 admin='' admin_name=opv-admin admin_ip=dhcp admin_gateway='' backup_time=''
-backup_storage='' no_backup=''
+backup_storage='' no_backup='' remove='' delete_archive='' others=()
 readonly ADMIN_DISK=8 ADMIN_MEMORY=1024 ADMIN_CORES=2
 for_worker=() for_admin=() for_new=() for_one=() # options that need a new container, or just one
 
@@ -98,13 +106,15 @@ while [ $# -gt 0 ]; do
     case $option in
         --dry-run) dry_run=1; continue ;;
         --yes) yes=1; continue ;;
-        --new) add=1; continue ;;
-        --no-backup) no_backup=1; continue ;;
+        --new) add=1; others+=("$option"); continue ;;
+        --no-backup) no_backup=1; others+=("$option"); continue ;;
+        --delete-archive) delete_archive=1; continue ;;
         -h | --help) usage; exit 0 ;;
     esac
     [ $# -gt 0 ] || fail "$option is unknown or needs a value; see --help"
     value=$1
     shift
+    [ "$option" = --remove-worker ] || others+=("$option")
     case $option in
         --hostname | --disk | --ip | --gateway | --memory | --cores | --domain | --tenant-id | \
             --client-id | --mailboxes | --sites) for_worker+=("$option") ;;
@@ -141,6 +151,7 @@ while [ $# -gt 0 ]; do
         --admin-ip) admin_ip=$value ;;
         --admin-gateway) admin_gateway=$value ;;
         --backup-storage) backup_storage=$value ;;
+        --remove-worker) remove=${value,,} ;;
         *) fail "unknown option $option; see --help" ;;
     esac
 done
@@ -193,6 +204,12 @@ network_start() { # the first address of an IPv4 network
     start=$(($(to_number "${1%/*}") & (0xFFFFFFFF << (32 - bits)) & 0xFFFFFFFF))
     echo "$((start >> 24)).$((start >> 16 & 255)).$((start >> 8 & 255)).$((start & 255))"
 }
+if [ -n "$remove" ]; then
+    matches "$remove" '^[1-9][0-9]{2,8}$' || matches "$remove" "$GUID" ||
+        fail "--remove-worker needs the number of a container, or the ID of an archive"
+    [ ${#others[@]} -eq 0 ] || fail "${others[*]} cannot be used with --remove-worker"
+fi
+[ -z "$delete_archive" ] || [ -n "$remove" ] || fail "--delete-archive needs --remove-worker"
 matches "$disk$memory$cores" '^[0-9]+$' || fail "--disk, --memory and --cores need numbers"
 [ -z "$ctid" ] || matches "$ctid" '^[1-9][0-9]{2,8}$' || fail "--ctid needs a number from 100"
 [ -z "$admin" ] || matches "$admin" '^[1-9][0-9]{2,8}$' || fail "--admin-ctid needs a number from 100"
@@ -308,6 +325,268 @@ free_id() { # is this number free in the whole cluster?
     ! pct config "$1" >/dev/null 2>&1 && ! { command -v qm >/dev/null && qm config "$1" >/dev/null 2>&1; } &&
         [ "$(pvesh get /cluster/nextid --vmid "$1" 2>/dev/null)" = "$1" ]
 }
+
+# --- remove a worker; nothing else in this script runs then
+
+mounted='' paused='' begun=''
+readonly LXC=${OPV_TEST_LXC:-/var/lib/lxc}
+archive_in() { # archive_in FOLDER: the ID of the archive there, or nothing
+    sed -n 's/.*"archive_id": *"\([0-9a-f-]*\)".*/\1/p' "$1/.system/install.json" 2>/dev/null || true
+}
+
+leave_removal() {
+    local code=$?
+    trap - EXIT INT TERM HUP
+    set +e
+    [ -z "$mounted" ] || pct unmount "$remove" >/dev/null
+    if [ -n "$paused" ]; then
+        echo "Starting the schedule of worker $remove again ..." >&2
+        resume_worker
+    fi
+    [ -z "$begun" ] || [ "$code" = 0 ] ||
+        echo "The worker was not removed completely. You can run the same command again." >&2
+    exit "$code"
+}
+
+# Without the schedule and the service for the admin, nothing can start a backup any more.
+pause_worker() {
+    inside "$remove" sh -c 'cd /etc/systemd/system && for unit in opv-*.timer opv-worker.service; do
+        [ ! -e "$unit" ] || systemctl stop "$unit" || exit; done'
+}
+resume_worker() {
+    inside "$remove" sh -c 'cd /etc/systemd/system && for unit in opv-*.timer opv-worker.service; do
+        [ ! -e "$unit" ] || systemctl start "$unit"; done'
+}
+
+refuse_if_busy() {
+    local answer
+    answer=$(look_inside "$remove" sh -c 'id opv >/dev/null 2>&1 || { echo free; exit; }
+        pgrep -u opv -f "^/opt/onpremvault/.* (backup|reindex|gc)( |\$)" >/dev/null
+        case $? in 0) echo busy ;; 1) echo free ;; esac') || true
+    case $answer in
+        free) ;;
+        busy) fail "a backup of worker $remove is running. Wait until it has finished, or stop it on the" \
+            "status page. Nothing was removed" ;;
+        *) fail "cannot find out whether a backup of worker $remove is running. Nothing was removed" ;;
+    esac
+}
+
+read_worker() { # read_worker FILE: from the worker, also if it is stopped; or nothing
+    local path
+    if [ -z "$stopped" ]; then
+        look_inside "$remove" cat "$1" || true
+    elif [ -n "$mounted" ]; then
+        # A link in there must not lead to a file of the host.
+        path=$(realpath -e "$LXC/$remove/rootfs$1" 2>/dev/null) || return 0
+        case $path in "$(realpath "$LXC/$remove/rootfs")"/*) cat "$path" ;; esac
+    fi
+}
+
+check_archive_folder() { # may everything in it be deleted?
+    local each other path entry
+    [ -d "$folder" ] && [ -n "$(ls -A "$folder")" ] ||
+        fail "there is no archive in $folder. Is its disk mounted? Without --delete-archive, only the" \
+            "container is removed"
+    [ "$(realpath "$folder")" = "$folder" ] && [ ! -L "$folder/.system" ] &&
+        [ ! -L "$folder/.system/install.json" ] || fail "$folder contains a link where none may be"
+    [ -n "$archive" ] && [ "$(archive_in "$folder")" = "$archive" ] ||
+        fail "$folder is not the archive of worker $remove, or its install.json is damaged"
+    for each in $(pct list | awk 'NR > 1 { print $1 }'); do
+        [ "$each" != "$remove" ] || continue
+        for other in $(pct config "$each" | sed -n 's|^mp[0-9]*: *\(/[^,]*\).*|\1|p'); do
+            case $other/ in "$folder"/*) fail "container $each uses $other, which is in this archive" ;; esac
+            case $folder/ in "$other"/*) fail "container $each uses $other, which contains this archive" ;; esac
+        done
+    done
+    path=$(findmnt -rn -o TARGET | awk -v folder="$folder/" 'index($0, folder) == 1' | head -n 1)
+    [ -z "$path" ] || fail "another disk is mounted in the archive: $path"
+    for path in "$folder"/* "$folder"/.[!.]* "$folder"/..?*; do
+        entry=${path##*/}
+        [ -e "$path" ] || [ -L "$path" ] || continue
+        case $entry in
+            store | runs | .system) ;;
+            lost+found) ;; # of the filesystem; it stays
+            *) fail "$folder also contains something that is not part of the archive: $entry." \
+                "Move it away first" ;;
+        esac
+    done
+}
+
+delete_the_archive() {
+    # rm deletes a link itself and never what it points to. The ID goes last, so that this can be
+    # repeated if it stops halfway.
+    run rm -rf --one-file-system -- "$folder/store" "$folder/runs"
+    run rm -rf --one-file-system -- "$folder/.system"
+    if [ "$(findmnt -n -o TARGET -T "$folder")" != "$folder" ]; then run rmdir -- "$folder"; fi
+}
+
+list_backups() { # list_backups ID: the Proxmox backups of a container, protected ones marked
+    local place answer
+    for place in $(pvesm status --content backup | awk 'NR > 1 && $3 == "active" { print $1 }'); do
+        if ! answer=$(pvesh get "/nodes/localhost/storage/$place/content" --content backup \
+            --vmid "$1" --output-format json 2>/dev/null) ||
+            ! perl -MJSON::PP -e 'local $/; for (@{ decode_json(<STDIN>) }) {
+                print "  $_->{volid}", ($_->{protected} ? "  (protected)" : ""), "\n" }' <<<"$answer"
+        then echo "  $place: cannot be read; look there yourself"; fi
+    done
+}
+
+remove_worker() {
+    local each stopped='' role found='' admins=() archive='' folder more='' config print='' tenant='' \
+        text answer backups known=1
+    if matches "$remove" "$GUID"; then
+        for each in $(pct list | awk 'NR > 1 { print $1 }'); do
+            is_ours "$each" || continue
+            folder=$(mount_of "$each")
+            [ -n "$folder" ] && [ "$(archive_in "$folder")" = "$remove" ] || continue
+            [ -z "$found" ] || fail "containers $found and $each use this archive; name one by its number"
+            found=$each
+        done
+        [ -n "$found" ] || fail "no worker on this host has the archive $remove. If its disk is not" \
+            "mounted, use the number of the container"
+        remove=$found
+    fi
+    config=$(pct config "$remove" 2>/dev/null) || fail "there is no container $remove"
+    is_ours "$remove" || fail "container $remove was not created by this script"
+    folder=$(mount_of "$remove")
+    [ -n "$folder" ] || fail "container $remove is not a worker. The admin is never removed"
+    [[ $folder == /* ]] || fail "the archive is on a disk of the container itself, $folder. Deleting the" \
+        "container would delete it; this is not supported"
+    [ "$(pct status "$remove")" = "status: running" ] || stopped=1
+    role=$(find_role "$remove")
+    [ "$role" = worker ] || [ "$role" = unfinished ] ||
+        fail "container $remove also has the status page. Upgrade it first: run this script without options"
+    ! contains '^lock:' <<<"$config" ||
+        fail "container $remove is locked by Proxmox ($(sed -n 's/^lock: *//p' <<<"$config")). Try again later"
+    ! contains '^protection: *1' <<<"$config" ||
+        fail "container $remove is protected against removal in Proxmox (Options > Protection)"
+    [ -n "$stopped" ] || refuse_if_busy
+
+    for each in $(pct list | awk 'NR > 1 { print $1 }'); do
+        if is_ours "$each" && [ -z "$(mount_of "$each")" ]; then admins+=("$each"); fi
+    done
+    [ ${#admins[@]} -le 1 ] || fail "there are several admin containers: ${admins[*]}"
+    if [ ${#admins[@]} = 1 ]; then
+        [ "$(pct status "${admins[0]}")" = "status: running" ] ||
+            fail "admin ${admins[0]} is not running. It must forget the worker, so start it first"
+        look_inside "${admins[0]}" /usr/local/bin/opv unpair --help >/dev/null ||
+            fail "admin ${admins[0]} is too old for this. Upgrade first: run this script without options"
+    fi
+
+    trap leave_removal EXIT
+    trap 'exit 130' INT TERM HUP
+    if [ -z "$dry_run" ]; then
+        exec 9>"${OPV_TEST_RUN:-/run}/onpremvault-install.lock"
+        flock -n 9 || fail "this script is running already"
+    fi
+    if [ -n "$stopped" ]; then
+        # Not started: that could begin a backup.
+        if [ -n "$dry_run" ]; then
+            known=''
+        elif pct mount "$remove" >/dev/null 9>&-; then
+            mounted=1
+        else
+            known=''
+        fi
+    fi
+    text=$(read_worker "$settings")
+    archive=$(sed -n 's/^OPV_ARCHIVE_ID="\{0,1\}\([0-9a-f-]*\)"\{0,1\}$/\1/p' <<<"$text")
+    tenant=$(sed -n 's/^OPV_TENANT_ID="\{0,1\}\([0-9A-Fa-f-]*\)"\{0,1\}$/\1/p' <<<"$text")
+    [ -n "$archive" ] || archive=$(archive_in "$folder")
+    [ -z "$archive" ] || matches "$archive" "$GUID" || fail "the ID of the archive is damaged"
+    # Without the ID, the admin would go on asking for this worker, and send mails.
+    [ -n "$archive" ] || [ "$role" = unfinished ] || [ ${#admins[@]} -eq 0 ] ||
+        fail "cannot find out the ID of the archive of worker $remove, so the admin cannot forget it." \
+            "Start the container and try again"
+    print=$(read_worker /var/lib/onpremvault/secrets/cert.pem |
+        openssl x509 -noout -fingerprint -sha1 2>/dev/null | sed 's/.*=//; s/://g') || print=''
+    if [ -n "$mounted" ]; then
+        pct unmount "$remove" >/dev/null 9>&-
+        mounted=''
+    fi
+    [ -z "$delete_archive" ] || check_archive_folder
+    backups=$(list_backups "$remove")
+    more=$(grep -E '^(mp[1-9][0-9]*|unused[0-9]+): *[^/ ]' <<<"$config") || true
+
+    cat <<PLAN
+
+Remove worker $remove ($(sed -n 's/^hostname: *//p' <<<"$config"))
+  Tenant         ${tenant:-not known}
+  Archive        ${archive:-none} in $folder
+PLAN
+    if [ -n "$delete_archive" ]; then
+        echo "                 WILL BE DELETED, with $(find "$folder/runs" -mindepth 2 -maxdepth 2 \
+            -name run.json 2>/dev/null | wc -l) finished backups. There is no way back"
+    else
+        echo "                 stays as it is"
+    fi
+    if [ ${#admins[@]} = 1 ]; then
+        echo "  Admin ${admins[0]}      forgets this worker. Nothing else changes there"
+    else
+        echo "  Admin          there is none"
+    fi
+    echo "  Container      is stopped and deleted with its system disk, key and local history"
+    [ -z "$more" ] || printf '                 and with these disks:\n%s\n' "$more"
+    echo "  Other workers are not touched."
+    echo
+    if [ -n "$print" ]; then
+        echo "Afterwards, remove this certificate from the app in Microsoft Entra (thumbprint):"
+        echo "  $print"
+    elif [ -z "$known" ]; then
+        echo "The thumbprint of the certificate is not known, because the container is not running."
+    else
+        echo "The worker has no certificate that can be read."
+    fi
+    echo "Proxmox backups of container $remove. They stay, and contain its key:"
+    echo "${backups:-  none}"
+    echo
+
+    if [ -n "$delete_archive" ] && [ -z "$dry_run" ]; then
+        read -r -p "To DELETE the archive, type the first 8 characters of its ID ($archive): " answer || answer=''
+        [ "$answer" = "${archive:0:8}" ] || fail "not confirmed; nothing was removed"
+    fi
+    if [ -z "$yes" ] && [ -z "$dry_run" ]; then
+        read -r -p "Remove worker $remove? [y/N] " answer || answer=''
+        [ "$answer" = y ] || [ "$answer" = Y ] || fail "nothing was removed"
+    fi
+
+    if [ -z "$stopped" ]; then
+        [ -n "$dry_run" ] || paused=1
+        pause_worker || fail "the schedule of worker $remove cannot be stopped"
+        [ -n "$dry_run" ] || refuse_if_busy # one can have started in the meantime
+    fi
+    if [ ${#admins[@]} = 1 ] && [ -n "$archive" ]; then
+        inside "${admins[0]}" /usr/local/bin/opv unpair "$archive" \
+            ${delete_archive:+--forget-history} || fail "admin ${admins[0]} could not forget the worker"
+    fi
+    paused='' # from here on, it can only go forward
+    [ -n "$dry_run" ] || begun=1
+    [ -n "$stopped" ] || run pct stop "$remove"
+    [ -z "$delete_archive" ] || delete_the_archive
+    run pct destroy "$remove" --purge 1
+
+    echo
+    if [ -n "$dry_run" ]; then
+        echo "Dry run: nothing was changed."
+        return
+    fi
+    echo "Worker $remove is removed."
+    if [ -n "$delete_archive" ]; then
+        echo "Its archive in $folder is deleted."
+    else
+        echo "Its archive is still in $folder. To use it again: install.sh --data $folder"
+    fi
+    echo "Still to do in Microsoft Entra: remove the certificate ${print:-of this worker} from the app, or"
+    echo "delete the app if nothing else uses it."
+    if [ -n "$backups" ]; then
+        echo "The Proxmox backups listed above still contain the key. Delete them when you no longer need them;"
+        echo "protected ones must be unprotected first."
+    fi
+}
+if [ -n "$remove" ]; then
+    remove_worker
+    exit 0
+fi
 
 workers=() old='' found_admin='' admin_role=''
 declare -A folder_of
