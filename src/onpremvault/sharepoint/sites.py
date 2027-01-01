@@ -7,7 +7,7 @@ from typing import Any
 from urllib.parse import quote, unquote, urlsplit
 
 from onpremvault.config import SiteConfig, site_url
-from onpremvault.graph.client import GraphClient, GraphError
+from onpremvault.graph.client import LOCKED_STATUS, GraphClient, GraphError
 from onpremvault.storage.names import safe_name
 
 log = logging.getLogger(__name__)
@@ -33,20 +33,30 @@ class Site:
     @property
     def folder(self) -> str:
         """The name of its folder in the archive."""
-        return safe_name(self.name.strip("/").replace("/", "_") or "root")
+        return folder_name(self.name)
+
+
+def folder_name(path: str) -> str:
+    """Return the name of a site's folder in the archive."""
+    return safe_name(path.strip("/").replace("/", "_") or "root")
 
 
 @dataclass
 class SiteSelection:
-    """The sites to back up, and wanted ones that could not be found."""
+    """The sites to back up, and wanted ones that could not be found.
+
+    ``locked`` has the paths of wanted sites of which Graph only says that they are locked.
+    """
 
     sites: list[Site] = field(default_factory=list)
     problems: list[str] = field(default_factory=list)
+    locked: list[str] = field(default_factory=list)
 
 
 def select_sites(client: GraphClient, config: SiteConfig) -> SiteSelection:
     """Look up the configured sites and their subsites; needs ``Sites.Read.All``."""
     problems: list[str] = []
+    locked: list[str] = []
     found: dict[str, Site] = {}
     unused = set(config.excluded)
 
@@ -73,7 +83,10 @@ def select_sites(client: GraphClient, config: SiteConfig) -> SiteSelection:
         try:
             below = list(client.iter_items(f"/sites/{site.id}/sites"))
         except GraphError as error:
-            problems.append(f"{site.name}: cannot list its subsites: {error}")
+            if error.status == LOCKED_STATUS:  # the backup of the site reports it
+                log.info("%s: locked, so its subsites cannot be listed", site.name)
+            else:
+                problems.append(f"{site.name}: cannot list its subsites: {error}")
             return
         for subsite in below:
             add(subsite)
@@ -92,12 +105,15 @@ def select_sites(client: GraphClient, config: SiteConfig) -> SiteSelection:
             try:
                 add(client.get_json(_lookup(url)), listed=True)
             except GraphError as error:
+                if error.status == LOCKED_STATUS:
+                    locked.append(path)
+                    continue
                 missing = error.status == 404
                 reason = "there is no such site" if missing else f"cannot look up the site: {error}"
                 problems.append(f"{path}: {reason}")
     for url in sorted(unused):
         log.warning("OPV_SITE_EXCLUDE: %s matches no selected site", urlsplit(url).path or "/")
-    return SiteSelection(sorted(found.values(), key=lambda site: site.url), problems)
+    return SiteSelection(sorted(found.values(), key=lambda site: site.url), problems, locked)
 
 
 def _site(data: dict[str, Any]) -> Site:

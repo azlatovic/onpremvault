@@ -13,8 +13,8 @@ from datetime import datetime, timedelta
 from onpremvault.admin.answers import Status
 from onpremvault.admin.copy import Contact
 from onpremvault.causes import CONNECTION as CONNECTION_CAUSES
+from onpremvault.causes import LOCKED, cause_text
 from onpremvault.causes import PERMISSION as MISSING_PERMISSION
-from onpremvault.causes import cause_text
 from onpremvault.history.reader import FINISHED, Attempt, History, SignIn
 from onpremvault.storage.guard import size_text
 
@@ -27,9 +27,11 @@ ENOUGH_AGAIN = 1.1
 UNREACHABLE_AFTER = timedelta(minutes=30)
 
 # The beginnings of the keys. A key stands for one problem, for as long as it exists.
-FAILED, ERRORS, OVERDUE, SPACE, CERTIFICATE, HISTORY, CONNECTION, PERMISSION, UNREACHABLE = ALL = (
+FAILED, ERRORS, OVERDUE, SPACE, CERTIFICATE, HISTORY, CONNECTION, PERMISSION, UNREACHABLE, LOCK = (
+    ALL
+) = (
     *("failed", "errors", "overdue", "space", "certificate", "history"),
-    *("connection", "permission", "unreachable"),
+    *("connection", "permission", "unreachable", "locked"),
 )
 
 
@@ -74,13 +76,13 @@ def find_problems(
             raise sqlite3.DatabaseError("the worker cannot read it")
         if contact.status.waiting and history.last_success() is None:
             # A new tenant without its app yet: nothing can run, and somebody is working on it.
-            found.unknown |= {FAILED, ERRORS, OVERDUE, CONNECTION, PERMISSION}
+            found.unknown |= {FAILED, ERRORS, OVERDUE, LOCK, CONNECTION, PERMISSION}
         else:
             since = history.expected_since(watching_since, contact.status.settings_changed)
             _check_history(found, history, now, max_age, since)
     except sqlite3.Error as error:
         log.error("the history of backups cannot be read: %s", error)
-        found.unknown |= {FAILED, ERRORS, OVERDUE, CONNECTION, PERMISSION}
+        found.unknown |= {FAILED, ERRORS, OVERDUE, LOCK, CONNECTION, PERMISSION}
         found.problems[HISTORY] = (
             "The history of backups cannot be read, so failed backups are not noticed."
         )
@@ -155,7 +157,14 @@ def _check_errors(found: Findings, history: History, attempt: Attempt) -> None:
     permission = attempt.cause == MISSING_PERMISSION
     named = permission
     for part in history.parts(attempt.id):
-        if part.errors or not (part.complete or permission):
+        locked = part.cause == LOCKED
+        if locked:
+            found.problems[f"{LOCK}:{part.kind}:{part.key}"] = (
+                f"{_line(part.name)} is locked in Microsoft 365, for example because its user was "
+                f"blocked or has left. It was not backed up on {_time(attempt.started)} and later. "
+                "Its last state stays in the archive."
+            )
+        if part.errors or not (part.complete or permission or locked):
             named = True
             what = f"{part.errors} errors" if part.errors else "not complete"
             found.problems[f"{ERRORS}:{part.kind}:{part.key}"] = (
@@ -209,6 +218,7 @@ PLURALS = {"mailbox": "mailboxes", "site": "sites", "onedrive": "onedrives"}
 _NAMELESS = {
     ERRORS: "errors in the last backup, or not complete",
     OVERDUE: "no successful backup for too long",
+    LOCK: "locked in Microsoft 365, the last state is kept",
 }
 
 

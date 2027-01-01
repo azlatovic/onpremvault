@@ -461,7 +461,7 @@ def test_failing_site_does_not_stop_others(
     setup: SharePointSetup, sharepoint: FakeSharePoint, drive: FakeDrive
 ) -> None:
     sharepoint.site("/sites/Other").drive("d2").file("o", "o.txt")
-    sharepoint.failures["2a,2b/drives"] = graph_error(423, "notAllowed")
+    sharepoint.failures["2a,2b/drives"] = graph_error(403, "accessDenied")
     result = setup.back_up(added=3, errors=1)
     assert result.sites is not None
     assert [(site.name, site.errors) for site in result.sites] == [

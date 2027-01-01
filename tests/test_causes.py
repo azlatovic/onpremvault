@@ -71,7 +71,7 @@ def test_every_cause_has_a_text() -> None:
         if name.isupper() and not name.startswith("_") and isinstance(value, str)
     }
     texts = {cause_text(code) for code in codes}
-    assert len(codes) == len(texts) == 13
+    assert len(codes) == len(texts) == 14
     assert cause_text("from a newer version") == cause_text(None) == cause_text("other")
 
 

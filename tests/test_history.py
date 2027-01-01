@@ -459,6 +459,7 @@ class Past:
                     RunSummary("run", 1, 0, 0, 0, sum(errors.values())),
                     {part: (part.key, ScopeSummary(1, 5), errors[part.key]) for part in parts},
                     {"mailbox"} if options.get("skipped") else set(),
+                    {part: "locked" for part in parts if part.key in str(options.get("locked"))},
                 )
         recorder.finish(0, outcome, cause=options.get("cause"))
         recorder.close()
