@@ -3,7 +3,7 @@
 - Status: accepted
 - Date: 2026-12-31
 - API version: 1
-- Changed by: [ADR 0003](0003-export.md) (proposed), which gives the admin access to content, but only from
+- Changed by: [ADR 0003](0003-export.md), which gives the admin access to content, but only from
   workers that allow exports
 
 ## Context

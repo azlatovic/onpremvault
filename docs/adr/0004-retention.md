@@ -28,7 +28,7 @@ All of them are off by default and are set per tenant.
 | Old versions | N days after the run that recorded the newer one |
 | Departed users, deleted sites | N years after the owner was first found to be gone |
 
-- The shortest value is 30 days.
+- The shortest value is 30 days, for every rule.
 - **Legal hold** per mailbox, site or OneDrive wins over every rule. Nothing of it gets ripe, and nothing is redacted.
   It is bound to the ID, so a new address does not end it.
 - **Only confirmed exports:** with this option, an item is purged only if its key and its SHA-256 are in an
@@ -58,7 +58,7 @@ All of them are off by default and are set per tenant.
 
 There is no timer for step 4, and no call of the API for it. The page shows the command.
 
-It refuses if the newest run is unfinished, a backup or an export is running, a change list or manifest is
+It refuses if an earlier purge is unfinished, the newest run is unfinished, a backup or an export is running, a change list or manifest is
 damaged, or the index and the disk do not agree. With "only confirmed exports" it also refuses if the
 record of exports is damaged.
 
@@ -97,9 +97,17 @@ understand the history:
 3. Remove the content. Nothing refers to it any more, so it is exactly what `gc --delete` may remove already.
 4. Rebuild the index, replace its copies in `.system/`, and add the end to the log.
 
-If a purge is interrupted, the next writing command stops and says to run `opv gc --purge --continue`. The
-log of step 1 says what was decided, so continuing decides nothing new. A backup does not wait for this by
-itself: a purge that was interrupted must be noticed, so it is a problem with a mail.
+**An interrupted purge does not stop backups.** A missing backup would do more harm than content that is still there.
+
+- Backups continue. They never continue or finish the purge; only a person does, with
+  `opv gc --purge --continue`. The log of step 1 says what was decided, so this decides nothing new.
+- The page shows the unfinished purge, and there is **a mail every day** until it is finished. This is the one
+  exception from "one mail per problem".
+- No new purge and no `gc --delete` starts before it is finished, and no new list of ripe items is made.
+- For this, the archive must be valid at every point in between. The log of step 1 is the key to it: what it lists
+  counts as purged for every command, whether its line is redacted or its file removed already or not. It also
+  gets the old and the new `changes_sha256` of each run before that run is rewritten, and while the
+  purge is unfinished both are right.
 
 ### Format 3
 
@@ -124,6 +132,8 @@ document.** What can be said technically:
 - **Older logs of `gc --delete`** contain paths, and so possibly subjects. They are redacted in step 2, too.
 - **Outside our reach:** exports that were downloaded, views, second copies of the disk, snapshots, Proxmox backups,
   and what a disk or SSD still holds after a file was removed.
+- Keeping these addresses is intended: the records say who exported and changed what. Whether they must be redacted
+  for departed users, too, is a **question for a lawyer**; it is possible as a later option.
 - A legal hold can conflict with a request to delete. The software follows the hold and decides nothing.
 
 ## Consequences
@@ -150,7 +160,9 @@ document.** What can be said technically:
 - A new hold, a returned item and a changed rule between marking and purge.
 - After a purge, a search through all files of the archive and the index finds no subject, sender or path of a purged
   item, and everything else is unchanged and has the right hash.
-- A crash at every step, then `--continue`: the same result as without a crash.
+- A crash at every step, then backups, `reindex` and `view`, all without an error, then `--continue`: the same result
+  as without a crash.
+- While a purge is unfinished: one mail a day, no new purge, no `gc --delete`, and no backup that finishes it.
 - No call of the API changes a rule or starts a purge, and no timer does.
 - `reindex` after a purge equals the live index. Version 2 refuses format 3.
 
@@ -169,10 +181,3 @@ approved), a key that is stored in the worker, and the fixed host key of the tar
 - *Purging by a timer:* convenient, but an error in a rule would then remove content while nobody looks.
 - *Rules on the page:* then a taken-over admin could remove history, which ADR 0002 rules out.
 - *Deleting whole runs:* a run is not the unit that people think in, and its content is used by later runs.
-
-## Open questions
-
-1. Is 30 days as the shortest period and 7 days as the shortest grace period right?
-2. Should an interrupted purge stop backups until somebody continues it? The draft says yes, because the archive
-   is then in an unusual state. The alternative is that the next backup continues it.
-3. Should addresses of departed users be redacted in the other records, too? The draft leaves them.

@@ -1,6 +1,6 @@
 # 0003 — Exports: content that leaves the archive through the admin
 
-- Status: proposed
+- Status: accepted
 - Date: 2027-01-01
 - Changes: [ADR 0002](0002-worker-api.md) (API and trust), CLAUDE.md rule 7
 - Storage format: stays 2
