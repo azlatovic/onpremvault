@@ -36,6 +36,7 @@ from onpremvault.notify.smtp import MailError, send
 from onpremvault.notify.state import load_state
 from onpremvault.web.access import LOCAL, Access, host_name
 from onpremvault.web.charts import bar_chart, level_chart, number_text, size_text, slots
+from onpremvault.web.exports import ExportPages
 from onpremvault.web.login import Login, Password, Session
 from onpremvault.web.microsoft import MicrosoftPages
 from onpremvault.worker import launcher as launch
@@ -170,7 +171,7 @@ def _origin(request: Request) -> str:
     return f"{request.url.scheme}://{request.headers['host']}"
 
 
-def _client(request: Request) -> str:
+def client_of(request: Request) -> str:
     return request.client.host if request.client else ""
 
 
@@ -191,6 +192,7 @@ def create_app(
     login = Login(Password(secrets_dir), clock)
     pages = Pages(fleet, state, max_age, clock, login, MailStore(config_dir, secrets_dir))
     microsoft = MicrosoftPages(pages, Links(state, clock))
+    exports = ExportPages(pages, login)
     app = Starlette(
         routes=[
             Route("/", pages.overview),
@@ -212,6 +214,13 @@ def create_app(
             Route("/tenants/new", microsoft.new_tenant),
             Route("/tenants/new", microsoft.make_command, methods=["POST"]),
             Route("/tenants/remove", microsoft.remove_tenant),
+            Route("/export", exports.show),
+            Route("/export/check", exports.check, methods=["POST"]),
+            Route("/export/start", exports.start, methods=["POST"]),
+            Route("/export/{id}/file", exports.file),
+            Route("/export/{id}/unlock", exports.unlock, methods=["POST"]),
+            Route("/export/{id}/confirm", exports.confirm, methods=["POST"]),
+            Route("/export/{id}/cancel", exports.cancel, methods=["POST"]),
             Route("/login", pages.login),
             Route("/login", pages.log_in, methods=["POST"]),
             Route("/logout", pages.log_out, methods=["POST"]),
@@ -299,6 +308,9 @@ class Pages:
         if len(view.workers) > 1:
             parameters["worker"] = view.worker.archive_id
         return f"{path}?{urlencode(parameters)}" if parameters else path
+
+    def today(self) -> str:
+        return self._clock().astimezone().date().isoformat()
 
     def history_of(self, worker: Worker) -> History:
         return self._fleet.history(worker)
@@ -548,6 +560,18 @@ class Pages:
         self, request: Request, *, with_token: bool = True, longest: int = MAX_FORM
     ) -> dict[str, str] | None:
         """Return what a form of ours sent, or None if it was not one of ours."""
+        found = await self.fields(request, with_token=with_token, longest=longest)
+        return None if found is None else {name: values[0] for name, values in found.items()}
+
+    async def fields(
+        self,
+        request: Request,
+        *,
+        with_token: bool = True,
+        longest: int = MAX_FORM,
+        most: int = 50,
+    ) -> dict[str, list[str]] | None:
+        """Like ``form``, for fields that can be there several times."""
         if request.headers.get("origin") != _origin(request):
             return None
         body = b""
@@ -556,16 +580,15 @@ class Pages:
             if len(body) > longest:
                 return None
         try:
-            found = parse_qs(body.decode("ascii"), keep_blank_values=True, max_num_fields=50)
+            found = parse_qs(body.decode("ascii"), keep_blank_values=True, max_num_fields=most)
         except ValueError:
             return None
-        form = {name: values[0] for name, values in found.items()}
         if with_token:
             session: Session | None = request.scope["opv_session"]
-            token = form.get("token", "").encode()
+            token = found.get("token", [""])[0].encode()
             if session is None or not secrets.compare_digest(token, session.token.encode()):
                 return None
-        return form
+        return found
 
     # --- settings
 
@@ -691,12 +714,12 @@ class Pages:
         if form is None:
             return self.refused(request)
         secret, problem = await run_in_threadpool(
-            self._login.try_password, form.get("password", ""), _client(request)
+            self._login.try_password, form.get("password", ""), client_of(request)
         )
         if secret is None:
-            log.warning("status page: login from %s refused: %s", _client(request), problem)
+            log.warning("status page: login from %s refused: %s", client_of(request), problem)
             return self._login_page(request, 403, problem)
-        log.info("status page: login from %s", _client(request))
+        log.info("status page: login from %s", client_of(request))
         response = RedirectResponse("/", 303)
         response.set_cookie(_cookie_name(request), secret, **_cookie_options(request))
         return response

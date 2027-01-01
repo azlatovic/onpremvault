@@ -9,6 +9,7 @@ from onpremvault import __version__
 from onpremvault.archive_commands import parse_time, run_gc, run_init, run_reindex, run_view
 from onpremvault.backup_command import run_backup
 from onpremvault.check import run_check
+from onpremvault.export import commands as export_commands
 from onpremvault.managed import run_settings
 
 
@@ -166,6 +167,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--delete", action="store_true", help="delete the reported files, after a confirmation"
     )
     gc.add_argument("--yes", action="store_true", help="with --delete: do not ask")
+    export_commands.add_parsers(commands)
     return parser
 
 
@@ -219,6 +221,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return run_web_password(os.environ)
     if args.command == "view":
         return run_view(os.environ, args.date, args.folder)
+    if args.command in ("export", "export-confirm", "export-job"):
+        return export_commands.run(os.environ, args)
     if args.command == "reindex":
         return run_reindex(os.environ)
     if args.command == "gc":

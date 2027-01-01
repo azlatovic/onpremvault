@@ -202,6 +202,19 @@ is missing is named, and running the script again adds it.
 **Accept:** `--dry-run` changes nothing; a running backup is refused; after the removal there are no mails
 about this worker, the other workers and the admin go on; the archive can be used by a new worker.
 
+## M8 — Export (ADR 0003)
+
+- Mail as ZIP with `.eml` files or with one MBOX per folder, calendars and contacts as `.ics` and `.vcf`,
+  files of SharePoint and OneDrive as ZIP; as of a date, and for mail also everything ever archived
+- On the page, only for workers with `OPV_WORKER_EXPORTS=1`; `opv export` inside the worker
+- Password for every export, one mail for every export, and a record in the archive of what has left it
+- Only an export whose saved file was confirmed with its SHA-256 counts as exported
+
+**Accept:** off after the upgrade, and the page says how to turn it on; a mailbox as MBOX opens in
+Thunderbird with the same number of mails per folder; a library as of an earlier date has the files of that
+date; a download that was interrupted continues; a wrong hash is refused and the right one removes the file
+from the server; one mail per export; `opv reindex` reports no problem.
+
 ## Later
 
 - To Do tasks as JSON (feature `todo`, off by default). Needs `Tasks.Read.All`.
@@ -211,5 +224,5 @@ about this worker, the other workers and the admin go on; the archive can be use
 
 ## Not in phase 1
 
-Admin UI (except the status page), restore to M365, PST export, recover script for Proxmox,
+Admin UI (except the status page), restore to M365, PST export (M9), recover script for Proxmox,
 online archive mailbox, second-copy replication.

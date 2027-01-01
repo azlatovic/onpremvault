@@ -248,8 +248,10 @@ opv workers                      # does it answer?
 - `opv worker-token` creates a new token every time; the old one is invalid at once.
 - The rules between both, and what an attacker could do, are in [ADR 0002](docs/adr/0002-worker-api.md).
 
-- It has no access to the archive; it only asks the worker to start `opv backup`.
-- It shows names of mailboxes and sites and numbers, never subjects, senders or file names.
+- It has no access to the archive; it only asks the worker. Content reaches it only through exports, if the
+  worker allows them.
+- It shows names of mailboxes and sites and numbers, never subjects, senders or file names. Names of folders
+  appear only when you choose what to export.
 - It needs a password, which is set with `opv web-password`. Only a hash is stored. A login ends after
   12 hours, with a new password and when the page restarts. After five wrong passwords, that address has
   to wait for 1 to 15 minutes; after 20 within 15 minutes, all addresses have to.
@@ -286,6 +288,33 @@ opv settings mailboxes=all mailboxes_excluded=old@example.com
   `/etc/onpremvault/opv.env` of a server, the lock applies at once; to remove it, delete the line and
   run `systemctl restart opv-worker`. With another source of the environment, such as `.env`, restart
   `opv worker` after both.
+
+### Exports
+
+An export copies mail or files from the archive into one ZIP, without changing anything in the archive:
+
+```bash
+opv export mail user@example.com --to /tmp/out                     # state of today, .eml files
+opv export mail user@example.com --to /tmp/out --format mbox       # one .mbox per folder, for Thunderbird
+opv export mail all --to /tmp/out --date everything --pim          # also deleted mail, calendars, contacts
+opv export sharepoint "Site name" --to /tmp/out --date 2026-12-31 --folder "Documents/Contracts"
+sha256sum /path/to/the/copy.zip | opv export-confirm 2027-01-04_0912
+```
+
+The page "Export" does the same and lets you download the file. It is **off by default**, because whoever
+controls the page can then read the whole archive. Only the worker can turn it on: set
+`OPV_WORKER_EXPORTS="1"` in `/etc/onpremvault/opv.env`. It applies at once, also when you set it back to
+`"0"`, which is a good idea when nobody needs exports.
+
+- The password is asked for every export, and every export causes one mail.
+- The file waits for 4 hours (`OPV_EXPORT_HOURS`) in `/data/exports/`, which needs as much free space as
+  the export is large. It is removed when you confirm it, cancel it, or when the time is over.
+- To confirm it, run the PowerShell command that the page shows, and paste its output. Only a confirmed
+  export counts as exported.
+- What is missing or damaged in the archive is left out and listed in `export.txt` in the ZIP.
+- The archive records in `.system/exports.jsonl` who exported what, and for every export which items.
+
+The details are in [ADR 0003](docs/adr/0003-export.md).
 
 ### Mails about problems
 

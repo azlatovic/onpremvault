@@ -18,6 +18,7 @@
 {% set current = "Settings" if self.title() in ("Microsoft 365", "Add tenant") else self.title() %}
 {{ tab(link("/"), "Overview", current) }}
 {{ tab(link("/history"), "History", current) }}
+{{ tab(link("/export"), "Export", current) }}
 {{ tab(link("/system"), "System", current) }}
 {{ tab(link("/settings"), "Settings", current) }}
 </nav>

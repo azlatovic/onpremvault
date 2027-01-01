@@ -57,11 +57,17 @@ PRAGMA user_version = {SCHEMA_VERSION};
 """
 
 # Created whenever they are missing, so that an existing index does not have to be rebuilt.
-# content_meta has the CONTENT_META fields of contents that have any.
+# content_meta has the CONTENT_META fields of contents that have any. exported has the items of all
+# confirmed exports, and exports says which of them are in it already.
 _LATER = """
 CREATE INDEX IF NOT EXISTS items_scope ON items (scope, key) WHERE valid_to_run IS NULL;
 CREATE TABLE IF NOT EXISTS content_meta (store TEXT PRIMARY KEY, meta TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS exports (export TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS exported (key TEXT, sha256 TEXT, PRIMARY KEY (key, sha256))
+    WITHOUT ROWID;
 """
+
+_EXPORTS = ("exports", "exported")
 
 # State of the run in progress; temporary tables vanish with the connection.
 _SCRATCH = f"""
@@ -134,7 +140,7 @@ class Index:
 
     def clear(self) -> None:
         """Remove everything, inside the current transaction."""
-        for table in ("items", "contents", "content_meta", "loaded", "runs", "delta"):
+        for table in ("items", "contents", "content_meta", "loaded", "runs", "delta", *_EXPORTS):
             self._db.execute(f"DELETE FROM {table}")
 
     def backup(self, target: Path) -> None:
@@ -292,6 +298,20 @@ class Index:
         cursor = self._db.cursor()
         cursor.row_factory = sqlite3.Row
         return cursor.execute(f"SELECT * FROM contents WHERE {where}", values)
+
+    # --- confirmed exports
+
+    def known_exports(self) -> set[str]:
+        return {row[0] for row in self._db.execute("SELECT export FROM exports")}
+
+    def add_export(self, export: str, items: Iterable[tuple[str, str]]) -> None:
+        self._db.executemany("INSERT OR IGNORE INTO exported VALUES (?, ?)", items)
+        self._db.execute("INSERT INTO exports VALUES (?)", (export,))
+
+    def is_exported(self, key: str, sha256: str) -> bool:
+        """Tell whether somebody confirmed an export with exactly this content of an item."""
+        found = self._value("SELECT 1 FROM exported WHERE key = ? AND sha256 = ?", key, sha256)
+        return found is not None
 
     # --- items
 

@@ -40,6 +40,7 @@ log = logging.getLogger(__name__)
 FILE = "worker.json"
 CLIENT_ID = "client_id"
 LOCKED = "OPV_WORKER_SETTINGS_LOCKED"
+EXPORTS = "OPV_WORKER_EXPORTS"
 # The file from which the environment of the services comes on a server; see is_locked.
 ENV_FILE = "OPV_ENV_FILE"
 DEFAULT_ENV_FILE = "/etc/onpremvault/opv.env"
@@ -59,7 +60,6 @@ MAIL_FEATURES = frozenset({"mail", "calendar", "contacts"})
 MAX_ENTRIES = 10_000
 MAX_LENGTH = 1000
 
-_LOCK_LINE = re.compile(rf"\s*(?:export\s+)?{LOCKED}\s*=(.*)")
 _GUID = re.compile(r"[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
 
 Value = str | list[str]
@@ -165,16 +165,38 @@ def is_locked(env: Mapping[str, str]) -> bool:
 
 
 def _is_locked_in_file(env: Mapping[str, str]) -> bool:
+    try:
+        value = _value_in_file(env, LOCKED)
+    except OSError as error:
+        log.error("the settings count as locked, because their file cannot be read: %s", error)
+        return True
+    return (value or "") not in ("", "0")
+
+
+def exports_allowed(env: Mapping[str, str]) -> bool:
+    """Tell whether the admin may ask for exports. Only 1 allows them.
+
+    If the settings came from a file, only what is there now counts, so that turning exports off
+    needs no restart. Without the file, or if it cannot be read, see ``is_locked``.
+    """
+    try:
+        value = _value_in_file(env, EXPORTS)
+    except OSError as error:
+        log.error("exports are off, because the settings cannot be read: %s", error)
+        return False
+    return (env.get(EXPORTS, "").strip() if value is None else value) == "1"
+
+
+def _value_in_file(env: Mapping[str, str], name: str) -> str | None:
+    """Return what the file of the environment says now: empty if nothing, None without a file."""
     path = Path(env.get(ENV_FILE, "").strip() or DEFAULT_ENV_FILE)
     try:
         lines = path.read_text("utf-8", errors="replace").splitlines()
     except (FileNotFoundError, NotADirectoryError):
-        return False  # the environment comes from somewhere else
-    except OSError as error:
-        log.error("%s cannot be read, so the settings count as locked: %s", path, error)
-        return True
-    values = [match[1] for line in lines if (match := _LOCK_LINE.match(line))]
-    return bool(values) and values[-1].strip().strip("\"'").strip() not in ("", "0")
+        return None  # the environment comes from somewhere else
+    line_of = re.compile(rf"\s*(?:export\s+)?{name}\s*=(.*)")
+    values = [match[1] for line in lines if (match := line_of.match(line))]
+    return values[-1].strip().strip("\"'").strip() if values else ""
 
 
 def try_sign_in(env: Mapping[str, str]) -> None:

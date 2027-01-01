@@ -7,7 +7,7 @@ from collections.abc import Mapping
 from ipaddress import ip_address
 
 from onpremvault.commands import show_progress
-from onpremvault.config import ConfigError, load_worker_config
+from onpremvault.config import ConfigError, load_worker_config, state_folder
 from onpremvault.history import Recorder
 from onpremvault.local import secrets_folder
 from onpremvault.serving import INSTALL, check_certificate, serve
@@ -28,11 +28,15 @@ def run_worker(env: Mapping[str, str]) -> int:
         # Brings a history file of an earlier version up to date.
         Recorder.from_env(env).close()
         from onpremvault.worker.api import create_api
+        from onpremvault.worker.exports import Exports
+
+        exports = Exports(env, state_folder(env))
+        exports.watch()
 
         serve(
             config.host,
             config.port,
-            create_api(env, config, folder),
+            create_api(env, config, folder, exports=exports),
             cert_file,
             key_file,
             lambda address: print(f"Worker: {address}", flush=True),

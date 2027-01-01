@@ -1,6 +1,8 @@
 """The API of a worker: everything that the admin can see and do; see docs/adr/0002.
 
-There is no call for keys, names or content of archived items, paths, or deleting anything.
+There is no call for keys, paths, or deleting anything. Names of folders and the content of archived
+items are only in the calls for exports, which a worker refuses unless it allows them; see
+docs/adr/0003.
 """
 
 import json
@@ -20,7 +22,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import Headers
 from starlette.exceptions import HTTPException
 from starlette.requests import Request
-from starlette.responses import JSONResponse
+from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 from starlette.types import ASGIApp, Receive, Scope, Send
 
@@ -28,6 +30,7 @@ from onpremvault import __version__
 from onpremvault.causes import SETTINGS
 from onpremvault.check import EXIT_CANNOT_CHECK, check_connection
 from onpremvault.config import ConfigError, WorkerConfig, load_storage_config, state_folder
+from onpremvault.export.selection import SOURCES, Selection, WrongSelection, read_selection
 from onpremvault.graph.auth import AuthError, load_certificate
 from onpremvault.graph.client import GraphClient
 from onpremvault.graph.connection import connect
@@ -47,10 +50,13 @@ from onpremvault.managed import (
     try_sign_in,
 )
 from onpremvault.sharepoint.onedrive import measure
-from onpremvault.storage import ArchiveError
+from onpremvault.storage import ArchiveError, NotEnoughSpace
+from onpremvault.storage.errors import describe_error
 from onpremvault.storage.guard import check_identity, check_mount
 from onpremvault.web.access import to_address
 from onpremvault.worker import launcher as launch
+from onpremvault.worker.exports import Busy, Exports, Gone, NotAllowed
+from onpremvault.worker.handover import send_file
 from onpremvault.worker.identity import is_token
 from onpremvault.worker.launcher import Launcher
 from onpremvault.worker.sizes import Measurement
@@ -132,11 +138,15 @@ def create_api(
     sign_in: Callable[[Mapping[str, str]], None] = try_sign_in,
     connect: Callable[[Mapping[str, str]], GraphClient] = connect,
     clock: Callable[[], float] = time.monotonic,
+    exports: Exports | None = None,
 ) -> ASGIApp:
     """Build the application. ``env`` is what a started backup gets."""
     state = state_folder(env)
     history = History(state)
-    calls = _Calls(env, history, launcher or Launcher(env, state, history), sign_in, connect, clock)
+    calls = _Calls(
+        *(env, history, launcher or Launcher(env, state, history), sign_in, connect, clock),
+        exports or Exports(env, state),
+    )
     app = Starlette(
         routes=[
             Route("/v1/info", calls.info),
@@ -149,14 +159,26 @@ def create_api(
             Route("/v1/backup/stop", calls.stop, methods=["POST"]),
             Route("/v1/certificate", calls.certificate),
             Route("/v1/onedrive/sizes", calls.sizes, methods=["GET", "POST"]),
+            Route("/v1/folders", calls.folders),
+            Route("/v1/exports", calls.exports, methods=["GET"]),
+            Route("/v1/exports", calls.start_export, methods=["POST"]),
+            Route("/v1/exports/preview", calls.preview_export, methods=["POST"]),
+            Route("/v1/exports/{id}/cancel", calls.cancel_export, methods=["POST"]),
+            Route("/v1/exports/{id}/confirm", calls.confirm_export, methods=["POST"]),
+            Route("/v1/exports/{id}/file", calls.export_file),
         ],
         exception_handlers={
             HTTPException: calls.http_error,
             sqlite3.Error: calls.unreadable_history,
             ConfigError: calls.wrong_settings,
+            **dict.fromkeys(_EXPORT_ERRORS, calls.export_error),
         },
     )
     return Protection(app, secrets_dir, config.admin, clock)
+
+
+# What the calls for exports raise, besides errors of the settings.
+_EXPORT_ERRORS = (NotAllowed, Busy, Gone, WrongSelection, NotEnoughSpace, ArchiveError, OSError)
 
 
 class _Calls:
@@ -168,8 +190,10 @@ class _Calls:
         sign_in: Callable[[Mapping[str, str]], None],
         connect: Callable[[Mapping[str, str]], GraphClient],
         clock: Callable[[], float],
+        exports: Exports,
     ) -> None:
         self._env = env
+        self._exports = exports
         self._history = history
         self._launcher = launcher
         self._sign_in = sign_in
@@ -206,6 +230,7 @@ class _Calls:
             certificate_expires=self._certificate_expires(),
             settings_locked=is_locked(self._env),
             waiting=is_waiting(self._env),
+            exports=self._exports.allowed(),
             settings_changed=changed.isoformat() if changed else None,
         )
 
@@ -357,7 +382,77 @@ class _Calls:
             return self._reply(result=result)
         return self._error(409, result)
 
+    # --- exports
+
+    def folders(self, request: Request) -> JSONResponse:
+        """Return the mailboxes, sites or users in the archive, or the folders of one."""
+        query = request.query_params
+        source, owner = query.get("source", ""), query.get("owner")
+        if source not in SOURCES:
+            raise WrongSelection("The source is not known.")
+        if owner is None:
+            return self._reply(owners=self._exports.owners(source))
+        text = {"owners": [owner], "folders": None, "received": [None, None], "format": "zip"}
+        chosen = read_selection(
+            text | {"source": source, "state": query.get("state"), "pim": False}
+        )
+        return self._reply(folders=self._exports.folders(chosen))
+
+    def exports(self, request: Request) -> JSONResponse:
+        return self._reply(allowed=self._exports.allowed(), exports=self._exports.recent())
+
+    async def preview_export(self, request: Request) -> JSONResponse:
+        data = await _body(request) or {}
+        chosen = read_selection(data.get("selection"))
+        return self._reply(**await run_in_threadpool(self._exports.preview, chosen))
+
+    async def start_export(self, request: Request) -> JSONResponse:
+        data = await _body(request) or {}
+        chosen: Selection = read_selection(data.get("selection"))
+        client = to_address(str(data.get("client", "")))
+        if client is None:
+            return self._error(400, "request", "'client' must be the address of the browser.")
+        admin = request.client.host if request.client else ""
+        id = await run_in_threadpool(self._exports.start, chosen, admin, str(client))
+        return self._reply(id=id)
+
+    def cancel_export(self, request: Request) -> JSONResponse:
+        self._exports.cancel(request.path_params["id"])
+        return self._reply(result="cancelled")
+
+    async def confirm_export(self, request: Request) -> JSONResponse:
+        sha256 = (await _body(request) or {}).get("sha256")
+        if not isinstance(sha256, str) or len(sha256) != 64:
+            return self._error(400, "request", "Send 'sha256' with 64 characters.")
+        id = request.path_params["id"]
+        return self._reply(confirmed=await run_in_threadpool(self._exports.confirm, id, sha256))
+
+    def export_file(self, request: Request) -> Response:
+        id = request.path_params["id"]
+        file = self._exports.open_file(id)
+        who = {
+            "X-Opv-Archive": self._env["OPV_ARCHIVE_ID"].strip(),
+            "X-Opv-Tenant": self._env["OPV_TENANT_ID"].strip(),
+        }
+        return send_file(
+            request, file, id, who, lambda start, end: self._exports.handed_over(id, start, end)
+        )
+
     # --- problems
+
+    async def export_error(self, request: Request, error: Exception) -> Response:
+        if isinstance(error, NotAllowed):
+            return self._error(409, "exports-off")
+        if isinstance(error, Busy):
+            return self._error(409, "export-active")
+        if isinstance(error, Gone):
+            return self._error(404, "no-export")
+        if isinstance(error, WrongSelection):
+            return self._error(422, "refused", str(error))
+        if isinstance(error, NotEnoughSpace):
+            return self._error(409, "space")
+        log.error("an export is not possible: %s", describe_error(error))
+        return self._error(503, "archive", "The archive or its index cannot be used now.")
 
     async def http_error(self, request: Request, error: Exception) -> JSONResponse:
         assert isinstance(error, HTTPException)

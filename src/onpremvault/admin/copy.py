@@ -215,6 +215,7 @@ def _status_data(status: Status) -> dict[str, Any]:
         "settings_locked": status.settings_locked,
         "waiting": status.waiting,
         "settings_changed": _text(status.settings_changed),
+        "exports": status.exports,
     }
 
 

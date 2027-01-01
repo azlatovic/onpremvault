@@ -6,7 +6,9 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
+from onpremvault.export.selection import Selection, WrongSelection, read_selection
 from onpremvault.history.reader import PART_FIELDS, SAMPLE_FIELDS, SIGN_IN_FIELDS
+from onpremvault.storage.format import RUN_ID
 
 HIGHEST = 2**63 - 1
 MAX_TEXT = 1000
@@ -120,6 +122,7 @@ class Status:
     settings_locked: bool = False
     waiting: bool = False  # for the client ID of a new tenant
     settings_changed: datetime | None = None
+    exports: bool | None = None  # None: the worker is too old for them
 
 
 def read_status(answer: dict[str, Any]) -> Status:
@@ -147,7 +150,103 @@ def read_status(answer: dict[str, Any]) -> Status:
         flag(answer.get("settings_locked")),
         flag(answer.get("waiting", False)),  # these two are newer than the first version
         moment(changed) if (changed := answer.get("settings_changed")) is not None else None,
+        flag(exports) if (exports := answer.get("exports")) is not None else None,
     )
+
+
+# --- exports
+
+EXPORT_STATES = ("running", "ready", "confirmed", "expired", "cancelled", "failed")
+
+
+@dataclass(frozen=True)
+class Export:
+    """One export of a worker. Numbers are None as long as they are not known."""
+
+    id: str
+    state: str
+    downloaded: bool
+    by: str  # admin, or shell for 'opv export'
+    client: str  # address of the browser, as the admin reported it then
+    requested: datetime
+    expires: datetime | None
+    selection: Selection | None
+    planned_items: int | None
+    planned_size: int | None
+    items: int | None
+    left_out: int | None
+    size: int | None
+    reason: str | None
+    phase: str | None
+    percent: int | None
+
+
+@dataclass(frozen=True)
+class Preview:
+    """What a selection would export."""
+
+    run: str | None  # None for everything ever archived
+    items: int
+    size: int
+    fits: bool
+    free: int | None
+    keep: int
+
+
+def read_exports(answer: dict[str, Any]) -> tuple[bool, list[Export]]:
+    """Return whether exports are on, and the newest exports first."""
+    return flag(answer.get("allowed")), [_export(record(e)) for e in rows(answer.get("exports"))]
+
+
+def _export(row: dict[str, Any]) -> Export:
+    chosen, progress = row.get("selection"), row.get("progress")
+    phase, percent = None, None
+    if progress is not None:
+        found = record(progress)
+        phase, whole = text(found.get("phase"), 50), number(found.get("all_size"))
+        percent = min(100, 100 * number(found.get("size")) // whole) if whole else None
+    try:
+        selection = read_selection(chosen) if chosen is not None else None
+    except WrongSelection as error:
+        raise BadAnswer("a selection is not valid") from error
+    return Export(
+        id=export_id(row.get("id")),
+        state=one_of(row.get("state"), EXPORT_STATES),
+        downloaded=flag(row.get("downloaded")),
+        by=one_of(row.get("by"), ("admin", "shell")),
+        client=text(row.get("client"), 100),
+        requested=moment(row.get("requested")),
+        expires=moment(row["expires"]) if row.get("expires") is not None else None,
+        selection=selection,
+        reason=text_or_none(row.get("reason"), 50),
+        phase=phase,
+        percent=percent,
+        **{
+            name: number_or_none(row.get(name))
+            for name in ("planned_items", "planned_size", "items", "left_out", "size")
+        },
+    )
+
+
+def export_id(value: object) -> str:
+    if not RUN_ID.fullmatch(found := text(value, 50)):
+        raise BadAnswer("the ID of an export is not valid")
+    return found
+
+
+def read_preview(answer: dict[str, Any]) -> Preview:
+    return Preview(
+        text_or_none(answer.get("run"), 50),
+        number(answer.get("items")),
+        number(answer.get("size")),
+        flag(answer.get("fits")),
+        number_or_none(answer.get("free")),
+        number(answer.get("keep")),
+    )
+
+
+def texts(value: object) -> list[str]:
+    return [text(each, 2000) for each in rows(value)]
 
 
 # --- settings

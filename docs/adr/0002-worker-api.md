@@ -3,6 +3,8 @@
 - Status: accepted
 - Date: 2026-12-31
 - API version: 1
+- Changed by: [ADR 0003](0003-export.md), which gives the admin access to content, but only from
+  workers that allow exports
 
 ## Context
 
@@ -47,7 +49,7 @@ taken over by an attacker.
 | | Worker | Admin |
 | --- | --- | --- |
 | Graph key and certificate | yes | no, only the public certificate |
-| Archive | writes | no access |
+| Archive | writes | no access, except exports if the worker allows them (ADR 0003) |
 | Schedule | yes | no |
 | Settings for Microsoft 365 | stores and checks them | proposes changes |
 | Web page, login, mails | no | yes |
@@ -113,7 +115,9 @@ backup is running or waiting already, this backup cannot be stopped here, the se
 have changed in the meantime; 429 too often; 503 the
 archive cannot be used now.
 
-**There is no call** for keys or the token, names or content of archived items, paths, free commands,
+The calls for exports are in [ADR 0003](0003-export.md). A worker declines them unless it allows exports.
+
+**There is no other call** for keys or the token, names or content of archived items, paths, free commands,
 `gc`, `reindex`, `init`, the schedule, retention, or deleting anything. Names of mailboxes, sites
 and users with a OneDrive do appear, as on today's status page. Subjects, senders, and names of files and folders do not.
 
@@ -174,7 +178,8 @@ and users with a OneDrive do appear, as on today's status page. Subjects, sender
 - Lines are only added, never changed or removed, and there is no call to read or delete them.
 - Before writing, the worker checks the mount and the identity of the archive, as for a backup. The
   file has its own lock, because a backup may hold the lock of the archive for hours.
-- This is the only thing that the API writes to the data disk. It contains no secrets.
+- Apart from exports (ADR 0003), this is the only thing that the API writes to the data disk. It contains no
+  secrets.
 
 This adds a file to the layout in [ADR 0001](0001-storage-format.md). No command needs it for reading
 the archive, so the format version stays 2.
@@ -225,7 +230,9 @@ data of another.
   be changed only inside the worker
 - suppress or fake mails and the page
 
-They could not read, change or delete anything archived, get a Graph key, stop the schedule, stop
+If a worker allows exports, they can also read everything in its archive; see ADR 0003.
+
+They could not read anything archived otherwise, change or delete anything, get a Graph key, stop the schedule, stop
 backups completely, or change settings without a trace.
 
 **Someone takes over a worker.** They have the Graph key of this tenant, with read access, and can

@@ -27,8 +27,9 @@ Full concept (Croatian): `docs/concept-hr.md`. Current work plan: `docs/PHASE1.m
    snapshots. Hardlinks are an optional optimisation with a copy fallback. Must work on
    ext4, XFS, ZFS, Btrfs and NFS.
 7. **Files are the source of truth, the SQLite index is a cache.** Everything in the index
-   must be rebuildable from `store/` + `runs/` (`opv reindex`). SQLite lives on a local
-   disk only, never on a network filesystem.
+   must be rebuildable from `store/` + `runs/`, and for exports from `.system/exports.jsonl` +
+   `.system/exports/` (`opv reindex`). SQLite lives on a local disk only, never on a
+   network filesystem.
 8. **Open, readable formats:** mail `.eml` (MIME), calendar/contacts JSON (+ `.ics`/`.vcf`),
    documents as original files, manifests JSONL (gzip-compressed).
 9. **No telemetry.** The software never contacts anything except Microsoft endpoints

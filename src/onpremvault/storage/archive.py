@@ -18,6 +18,7 @@ from onpremvault.storage.errors import (
     WrongArchive,
     describe_error,
 )
+from onpremvault.storage.exports import export_lock, read_exports, read_keys
 from onpremvault.storage.format import (
     MANIFEST,
     RunInfo,
@@ -278,7 +279,14 @@ class Archive:
         Raises ``ArchiveError`` without deleting anything if the archive is not in order.
         """
         with self._writing(tenant=True):
-            return delete_garbage(self._disk, self._data, self._index_folder, report, self._clock())
+            lock = export_lock(self._data)
+            lock.acquire()  # an export reads content for hours
+            try:
+                return delete_garbage(
+                    self._disk, self._data, self._index_folder, report, self._clock()
+                )
+            finally:
+                lock.release()
 
     def reindex(self) -> ReindexReport:
         """Rebuild the index from ``runs/`` and check that all content exists."""
@@ -294,6 +302,7 @@ class Archive:
                     gap = self._reindex_run(index, run_id, gap, report)
                     report.runs += 1
                 self._load_unfinished(index)
+                report.problems += self._load_exports(index)
                 report.items = index.item_count()
             for row in index.all_contents():
                 path = self._data / "store" / row["store"]
@@ -400,6 +409,8 @@ class Archive:
             raise ArchiveError(f"{error}. Run 'opv reindex'.") from error
         with index:
             self._load_unfinished(index)
+            for problem in self._load_exports(index):
+                self._warn(problem)
         return index
 
     def _load_unfinished(self, index: Index) -> None:
@@ -413,6 +424,18 @@ class Archive:
                     if change.entry:
                         index.add_content(change.entry)
             index.set_loaded(run_id)
+
+    def _load_exports(self, index: Index) -> list[str]:
+        """Make the items of confirmed exports known; a damaged list counts as not exported."""
+        problems = []
+        known = index.known_exports()
+        for export, record in read_exports(self._data).items():
+            if record.counts and export not in known:
+                try:
+                    index.add_export(export, read_keys(self._data, record))
+                except DamagedFile as error:
+                    problems.append(f"{error}. Its items count as not exported.")
+        return problems
 
     def _clean_up(self) -> None:
         """Remove temporary files if the previous run was interrupted."""

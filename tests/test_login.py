@@ -17,7 +17,7 @@ from web_tools import PASSWORD, browser, cheap_hashes, log_in, serve, token
 from onpremvault.cli import main
 from onpremvault.config import ConfigError
 from onpremvault.local import config_folder, secrets_folder, write_private
-from onpremvault.web import login
+from onpremvault.web import login, password_command
 from onpremvault.web.login import Login, Password
 
 PAGES = ("/", "/history", "/runs/1", "/system", "/progress", "/missing", "/static/app.js")
@@ -258,7 +258,7 @@ def test_command_with_a_terminal(
 ) -> None:
     monkeypatch.setattr("sys.stdin.isatty", lambda: True, raising=False)
     answers = iter([PASSWORD, PASSWORD + "x", PASSWORD, PASSWORD])
-    monkeypatch.setattr("onpremvault.web.password_command.getpass", lambda _: next(answers))
+    monkeypatch.setattr(password_command, "getpass", lambda _: next(answers))
     assert main(["web-password"]) == 2
     assert "different" in capsys.readouterr().err and not password.path.exists()
     assert main(["web-password"]) == 0
